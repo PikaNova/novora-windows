@@ -44,8 +44,17 @@ try {
     if ($match.Success) { $port = [int]$match.Groups[1].Value }
   }
   $oldFiles = @(Get-NovoraPayloadFiles $InstallRoot)
+  $componentPointer = Join-Path $InstallRoot 'updater\components.json'
+  if ((Test-Path -LiteralPath $componentPointer -PathType Leaf) -and ($oldFiles -notcontains 'updater\components.json')) { $oldFiles += 'updater\components.json' }
   $snapshot = Join-Path $DataRoot 'install-recovery\files'
   if (Test-Path -LiteralPath $snapshot) { throw '存在未处理的安装快照，请检查 install-recovery 后再重试。' }
+  $recoveryEngine = Join-Path $DataRoot 'install-recovery\engine'
+  if (Test-Path -LiteralPath $recoveryEngine) { Remove-Item -LiteralPath $recoveryEngine -Recurse -Force }
+  New-Item -ItemType Directory -Force -Path $recoveryEngine | Out-Null
+  foreach ($engineFile in @('operation-progress.ps1', 'install-recovery.ps1', 'restore-install-services.ps1', 'payload-files.json')) {
+    $source = Join-Path $PSScriptRoot $engineFile
+    if (Test-Path -LiteralPath $source -PathType Leaf) { Copy-Item -LiteralPath $source -Destination (Join-Path $recoveryEngine $engineFile) -Force }
+  }
   $bytes = 0L
   foreach ($name in $oldFiles) { $bytes += (Get-Item -LiteralPath (Resolve-NovoraPayloadFile $InstallRoot $name)).Length }
   $drive = New-Object IO.DriveInfo([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($DataRoot)))
@@ -57,7 +66,7 @@ try {
   $state = [ordered]@{
     attemptId = $journal.attemptId
     installRoot = [IO.Path]::GetFullPath($InstallRoot)
-    recoverySource = [IO.Path]::GetFullPath($PSScriptRoot)
+    recoverySource = [IO.Path]::GetFullPath((Join-Path $DataRoot 'install-recovery\engine'))
     recoveryPhase = if ($payloadIncludesPostgres -and $hasExistingCluster) { 'database-backup' } else { 'program-snapshot' }
     databaseProtected = $false
     backupInProgress = $payloadIncludesPostgres -and $hasExistingCluster

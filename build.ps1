@@ -1,5 +1,6 @@
 ﻿[CmdletBinding()]
 param(
+  [string]$SourceRoot = $env:NOVORA_SOURCE_ROOT,
   [string]$OutputRoot,
   [string]$NodeVersion = "24.18.0",
   [ValidatePattern('^\d+\.\d+(?:\.\d+)?$')][string]$PostgresVersion = "16.10",
@@ -8,7 +9,10 @@ param(
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $scriptRoot = Split-Path -Parent $PSCommandPath
-$repoRoot = (Resolve-Path (Join-Path $scriptRoot "..\..")).Path
+$repoRoot = (Resolve-Path $scriptRoot).Path
+if ([string]::IsNullOrWhiteSpace($SourceRoot)) { throw 'Pass -SourceRoot or set NOVORA_SOURCE_ROOT to a Novora source checkout.' }
+$sourceRoot = (Resolve-Path -LiteralPath $SourceRoot -ErrorAction Stop).Path
+if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot 'package.json'))) { throw "SourceRoot is not a Novora source checkout: $sourceRoot" }
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) { $OutputRoot = Join-Path $repoRoot "artifacts\windows" }
 $OutputRoot = if ([IO.Path]::IsPathRooted($OutputRoot)) { [IO.Path]::GetFullPath($OutputRoot) } else { [IO.Path]::GetFullPath((Join-Path (Get-Location) $OutputRoot)) }
 function Assert-BuildDirectory([string]$Path) {
@@ -38,14 +42,14 @@ New-Item -ItemType Directory -Force -Path $stage, "$stage\runtime", "$stage\serv
 
 # package.json is the only release-version source: it is stamped into the staged scripts and
 # passed to Inno Setup, so no installer artifact carries a hand-maintained version.
-$releaseVersion = [string]([IO.File]::ReadAllText((Join-Path $repoRoot "package.json")) | ConvertFrom-Json).version
+$releaseVersion = [string]([IO.File]::ReadAllText((Join-Path $sourceRoot "package.json")) | ConvertFrom-Json).version
 if ($releaseVersion -notmatch '^\d+\.\d+\.\d+$') { throw "package.json version must be major.minor.patch, got: $releaseVersion" }
 $commit = 'unknown'
-try { $commit = (& git -C $repoRoot rev-parse --short=12 HEAD 2>$null).Trim(); if (-not $commit) { $commit = 'unknown' } } catch { }
+try { $commit = (& git -C $sourceRoot rev-parse --short=12 HEAD 2>$null).Trim(); if (-not $commit) { $commit = 'unknown' } } catch { }
 $sourceDirty = $false
-try { $sourceDirty = @(& git -C $repoRoot status --porcelain 2>$null).Count -gt 0 } catch { }
+try { $sourceDirty = @(& git -C $sourceRoot status --porcelain 2>$null).Count -gt 0 } catch { }
 
-Push-Location $repoRoot
+Push-Location $sourceRoot
 try {
   npm ci
   if ($LASTEXITCODE -ne 0) { throw "npm ci failed." }
@@ -56,10 +60,10 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "Server build failed." }
 } finally { Pop-Location }
 
-Copy-Item "$repoRoot\dist" "$stage\dist" -Recurse
-Copy-Item "$repoRoot\server-build\*" "$stage\server-build" -Recurse -Force
-Copy-Item "$repoRoot\package.json" "$stage\package.json"
-Copy-Item "$repoRoot\package-lock.json" "$stage\package-lock.json"
+Copy-Item "$sourceRoot\dist" "$stage\dist" -Recurse
+Copy-Item "$sourceRoot\server-build\*" "$stage\server-build" -Recurse -Force
+Copy-Item "$sourceRoot\package.json" "$stage\package.json"
+Copy-Item "$sourceRoot\package-lock.json" "$stage\package-lock.json"
 npm ci --omit=dev --prefix $stage
 if ($LASTEXITCODE -ne 0) { throw "Publishing Windows payload failed." }
 

@@ -91,14 +91,14 @@ try {
         $findings.Add('Windows 服务 NovoraPostgreSQL 指向其它数据目录；未更改服务。')
       }
       $expectedAccount = 'NT AUTHORITY\NetworkService'
-      if (-not [string]::Equals($service.ServiceAccount, $expectedAccount, [StringComparison]::OrdinalIgnoreCase)) {
-        $findings.Add("Windows 服务 $serviceName 运行账户为 $($service.ServiceAccount)，预期为 $expectedAccount；未更改服务。")
+      if (-not [string]::Equals($service.StartName, $expectedAccount, [StringComparison]::OrdinalIgnoreCase)) {
+        $findings.Add("Windows 服务 $serviceName 运行账户为 $($service.StartName)，预期为 $expectedAccount；未更改服务。")
       }
     }
     elseif ($serviceName -eq 'Novora') {
       $expectedAccount = 'NT AUTHORITY\LocalService'
-      if (-not [string]::Equals($service.ServiceAccount, $expectedAccount, [StringComparison]::OrdinalIgnoreCase)) {
-        $findings.Add("Windows 服务 $serviceName 运行账户为 $($service.ServiceAccount)，预期为 $expectedAccount；未更改服务。")
+      if (-not [string]::Equals($service.StartName, $expectedAccount, [StringComparison]::OrdinalIgnoreCase)) {
+        $findings.Add("Windows 服务 $serviceName 运行账户为 $($service.StartName)，预期为 $expectedAccount；未更改服务。")
       }
     }
   }

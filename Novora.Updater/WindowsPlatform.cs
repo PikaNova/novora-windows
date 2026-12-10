@@ -4,7 +4,7 @@ using Novora.Update;
 
 namespace Novora.Updater;
 
-public sealed class WindowsPlatform(string root, string data, IProgress<UpdateProgress> progress) : IUpdatePlatform
+public sealed class WindowsPlatform(string root, string data, IProgress<UpdateProgress> progress) : IUpdatePlatform, IFastApplicationPlatform
 {
     public bool ServiceWasRunning { get; private set; } = true;
     private static async Task<string> RunAsync(string executable, IEnumerable<string> arguments, TimeSpan timeout, Dictionary<string, string>? environment = null, string? input = null)
@@ -93,6 +93,32 @@ public sealed class WindowsPlatform(string root, string data, IProgress<UpdatePr
         if (!node.Trim().StartsWith("v24.", StringComparison.Ordinal)) throw new InvalidOperationException("需要 Node.js 24，请使用完整安装包升级。");
         if (new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace < 5L * 1024 * 1024 * 1024) throw new IOException("应用磁盘至少需要 5 GB 可用空间。");
         if (ServiceWasRunning && !await HealthyAsync(UpdateEngine.ReadActive(root).Version)) throw new InvalidOperationException("当前版本健康检查未通过，请先修复服务。");
+    }
+    public async Task PreflightApplicationFastAsync()
+    {
+        if (!Environment.Is64BitProcess) throw new InvalidOperationException("更新程序需要 Windows x64。");
+        if (File.Exists(ComponentVersionState.PathFor(root)))
+            throw new InvalidOperationException("当前安装使用独立 Web/API 组件版本，不能应用服务器快速更新；请使用完整安装包。");
+        var database = Database();
+        var environment = EnvironmentPreflight.Scan(root, data, OperationProfile.ApplicationFast, ReadApplicationPort(data), database.Uri.Port);
+        if (environment.Findings.Any(finding => finding.Severity == EnvironmentSeverity.Blocking))
+            throw new InvalidOperationException("应用快速更新预检未通过：" + environment.Summary);
+        await ValidateDatabaseIdentityAsync(database);
+        var serviceState = await PowerShell("$s=Get-Service Novora; if ($s.Status -notin @('Running','Stopped')) { throw 'Novora 服务正在切换状态，请稍后重试。' }; $s.Status.ToString()");
+        ServiceWasRunning = serviceState.Trim() == "Running";
+        await PowerShell("if ((Get-Service NovoraPostgreSQL).Status -ne 'Running') { throw '请先启动 Novora PostgreSQL 服务。' }");
+        var node = await RunAsync(Path.Combine(root, "runtime", "node.exe"), new[] { "--version" }, TimeSpan.FromSeconds(10));
+        if (!node.Trim().StartsWith("v24.", StringComparison.Ordinal)) throw new InvalidOperationException("应用快速更新要求现有 Node.js 24；请使用完整安装包。");
+        if (new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace < 512L * 1024 * 1024)
+            throw new IOException("应用磁盘至少需要 512 MB 可用空间。");
+        if (ServiceWasRunning && !await HealthyAsync(UpdateEngine.ReadActive(root).Version))
+            throw new InvalidOperationException("当前版本健康检查未通过，请先修复服务。");
+    }
+    public async Task ConfirmApplicationProcessesStoppedAsync()
+    {
+        var escapedRoot = Path.GetFullPath(root).TrimEnd('\\', '/').Replace("'", "''", StringComparison.Ordinal) + "\\";
+        var output = await PowerShell($"$prefix='{escapedRoot}'; Get-CimInstance Win32_Process | Where-Object {{ $_.Name -in @('NovoraServiceHost.exe','node.exe') -and $_.ExecutablePath.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) }} | Select-Object -ExpandProperty ProcessId");
+        if (!string.IsNullOrWhiteSpace(output)) throw new IOException("安装目录中的 Node/ServiceHost 进程仍在运行，已安全停止更新。");
     }
     public async Task BackupAsync()
     {

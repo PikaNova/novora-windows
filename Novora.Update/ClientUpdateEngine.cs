@@ -10,8 +10,14 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
     public string StatePath => Path.Combine(root, "updater", "client-state.json");
 
     public async Task ApplyAsync(string source, UpdateTrust trust, string? restartLauncher, string? restartTray,
-        int? waitingForProcessId, CancellationToken token)
+        int? waitingForProcessId, string? attemptId, string? acknowledgment, CancellationToken token)
     {
+        if (!Guid.TryParse(attemptId, out var parsedAttempt) || parsedAttempt == Guid.Empty || acknowledgment is null ||
+            Path.GetFileName(acknowledgment) != $"client-ack-{parsedAttempt:N}.json")
+            throw new InvalidDataException("客户端更新尝试或回执参数无效。");
+        var acknowledgmentRoot = Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Novora", "updates")) + Path.DirectorySeparatorChar;
+        if (!Path.GetFullPath(acknowledgment).StartsWith(acknowledgmentRoot, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("客户端更新回执路径必须位于当前用户更新目录。");
         var launcher = restartLauncher ?? Path.Combine(root, "NovoraLauncher.exe");
         var environment = EnvironmentPreflight.Scan(root, root, OperationProfile.ClientUpdate);
         if (environment.HasBlockingFindings) throw new InvalidOperationException("客户端更新环境预检未通过：" + environment.Summary);
@@ -28,15 +34,15 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
         var preserveBackup = false;
         try
         {
-            WriteState("preparing", manifest.Version, current, "准备客户端文件替换");
+            WriteState("preparing", manifest.Version, current, "准备客户端文件替换", attemptId: parsedAttempt.ToString());
             progress?.Report(new("正在验证客户端更新包"));
             Directory.CreateDirectory(staging);
             File.Copy(Path.Combine(source, "payload.zip"), payload);
             await UpdatePackage.VerifyPayloadAsync(payload, manifest, token);
             UpdatePackage.ExtractPayload(payload, extracted, progress, token, UpdatePackage.ClientPayload);
-            WriteState("verified", manifest.Version, current, "客户端签名与文件摘要验证通过");
+            WriteState("verified", manifest.Version, current, "客户端签名与文件摘要验证通过", attemptId: parsedAttempt.ToString());
             progress?.Report(new("正在等待控制中心和托盘退出"));
-            await WaitForClientsAsync(waitingForProcessId, token);
+            await WaitForClientsAsync(root, waitingForProcessId, token);
             progress?.Report(new("正在备份客户端文件"));
             Directory.CreateDirectory(backup);
             foreach (var file in Directory.EnumerateFiles(extracted, "*", SearchOption.AllDirectories))
@@ -50,7 +56,7 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
                 if (existed) File.Copy(target, old, true);
                 files.Add((relative, target, existed));
             }
-            WriteState("switching", manifest.Version, current, "正在替换客户端文件", backup,
+            WriteState("switching", manifest.Version, current, "正在替换客户端文件", backup, parsedAttempt.ToString(),
                 files.Select(x => x.Relative).ToArray(), files.Where(x => x.Existed).Select(x => x.Relative).ToArray());
             progress?.Report(new("正在替换客户端文件", 0, files.Count));
             for (var index = 0; index < files.Count; index++)
@@ -66,18 +72,12 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
             }
             if (UpdatePackage.ReadClientVersion(launcher) != manifest.Version)
                 throw new InvalidDataException("替换后的客户端版本与目标版本不一致。");
-            var acknowledgmentRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Novora", "updates");
-            Directory.CreateDirectory(acknowledgmentRoot);
-            var acknowledgment = Path.Combine(acknowledgmentRoot, "client-ack-" + Guid.NewGuid().ToString("N") + ".json");
-            progress?.Report(new("正在启动新版控制中心"));
-            RestartAsUser(launcher, manifest.Version, acknowledgment);
-            progress?.Report(new("正在等待新版控制中心确认"));
-            await WaitForAcknowledgmentAsync(acknowledgment, manifest.Version, token);
-            progress?.Report(new("正在恢复托盘"));
-            Restart(restartTray, null);
-            WriteState("succeeded", manifest.Version, current, "新版控制中心已启动并报告目标客户端版本", backup,
+            WriteState("verifying", manifest.Version, current, "正在等待新版控制中心确认", backup, parsedAttempt.ToString(),
                 files.Select(x => x.Relative).ToArray(), files.Where(x => x.Existed).Select(x => x.Relative).ToArray());
-            try { File.Delete(acknowledgment); } catch { }
+            progress?.Report(new("正在等待新版控制中心确认"));
+            await WaitForAcknowledgmentAsync(acknowledgment, manifest.Version, parsedAttempt.ToString(), token);
+            WriteState("succeeded", manifest.Version, current, "新版控制中心已启动并报告目标客户端版本", backup, parsedAttempt.ToString(),
+                files.Select(x => x.Relative).ToArray(), files.Where(x => x.Existed).Select(x => x.Relative).ToArray());
         }
         catch (Exception error)
         {
@@ -96,12 +96,12 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
             if (rollbackError is not null)
             {
                 preserveBackup = true;
-                WriteState("repair-required", manifest.Version, current, "客户端文件回滚未完成；可从 Windows 设置独立恢复", backup,
+                WriteState("repair-required", manifest.Version, current, "客户端文件回滚未完成；可从 Windows 设置独立恢复", backup, parsedAttempt.ToString(),
                     files.Select(x => x.Relative).ToArray(), files.Where(x => x.Existed).Select(x => x.Relative).ToArray());
                 throw new ClientUpdateRecoveryException("客户端文件回滚未完成，请检查更新记录并使用保留的旧文件备份修复。", new AggregateException(error, rollbackError));
             }
             progress?.Report(new("旧版客户端已恢复"));
-            WriteState("failed", manifest.Version, current, "客户端文件替换失败，旧版已恢复");
+            WriteState("failed", manifest.Version, current, "客户端文件替换失败，旧版已恢复", attemptId: parsedAttempt.ToString());
             throw;
         }
         finally
@@ -115,9 +115,9 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
         ? System.Text.Json.JsonSerializer.Deserialize<UpdateState>(File.ReadAllText(StatePath), UpdatePackage.Json) : null;
 
     private void WriteState(string phase, string target, string previous, string detail, string? backup = null,
-        string[]? files = null, string[]? previousFiles = null) =>
+        string? attemptId = null, string[]? files = null, string[]? previousFiles = null) =>
         UpdatePackage.WriteAtomic(StatePath, new UpdateState(phase, target, new ActiveVersion(previous, "."), detail,
-            DateTimeOffset.Now, ClientBackupDirectory: backup, ClientFiles: files, ClientPreviousFiles: previousFiles));
+            DateTimeOffset.Now, AttemptId: attemptId, ClientBackupDirectory: backup, ClientFiles: files, ClientPreviousFiles: previousFiles));
 
     public async Task RecoverAsync(int? parentProcessId, CancellationToken token)
     {
@@ -128,11 +128,11 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
         var backup = Path.GetFullPath(state.ClientBackupDirectory);
         var backupRoot = Path.GetFullPath(Path.Combine(root, "updater")) + Path.DirectorySeparatorChar;
         if (!backup.StartsWith(backupRoot, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("客户端备份路径无效。");
-        await WaitForClientsAsync(parentProcessId, token);
+        await WaitForClientsAsync(root, parentProcessId, token);
         try
         {
             progress?.Report(new("正在恢复上一客户端版本"));
-            WriteState("rolling-back", state.TargetVersion, state.Previous.Version, "正在恢复上一客户端版本", backup, state.ClientFiles, state.ClientPreviousFiles);
+            WriteState("rolling-back", state.TargetVersion, state.Previous.Version, "正在恢复上一客户端版本", backup, state.AttemptId, state.ClientFiles, state.ClientPreviousFiles);
             var previous = state.ClientPreviousFiles.ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (var relative in state.ClientFiles.Reverse())
             {
@@ -142,13 +142,13 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
             }
             if (UpdatePackage.ReadClientVersion(Path.Combine(root, "NovoraLauncher.exe")) != state.Previous.Version)
                 throw new InvalidDataException("恢复后的客户端版本与原版本不一致。");
-            WriteState("rolled-back", state.TargetVersion, state.Previous.Version, "客户端文件已独立恢复", backup, state.ClientFiles, state.ClientPreviousFiles);
+            WriteState("rolled-back", state.TargetVersion, state.Previous.Version, "客户端文件已独立恢复", backup, state.AttemptId, state.ClientFiles, state.ClientPreviousFiles);
             progress?.Report(new("客户端旧版已恢复"));
             try { Directory.Delete(backup, true); } catch { }
         }
         catch (Exception error)
         {
-            WriteState("repair-required", state.TargetVersion, state.Previous.Version, "客户端恢复未完成，旧文件备份仍保留", backup, state.ClientFiles, state.ClientPreviousFiles);
+            WriteState("repair-required", state.TargetVersion, state.Previous.Version, "客户端恢复未完成，旧文件备份仍保留", backup, state.AttemptId, state.ClientFiles, state.ClientPreviousFiles);
             throw new ClientUpdateRecoveryException("客户端恢复未完成，备份已保留，请使用完整安装包修复。", error);
         }
     }
@@ -163,13 +163,14 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
         return target;
     }
 
-    private static async Task WaitForClientsAsync(int? parentId, CancellationToken token)
+    private static async Task WaitForClientsAsync(string root, int? parentId, CancellationToken token)
     {
+        var installRoot = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         var processes = Process.GetProcesses().Where(p => p.Id != Environment.ProcessId &&
-            (p.ProcessName.Equals("NovoraLauncher", StringComparison.OrdinalIgnoreCase) || p.ProcessName.Equals("NovoraTray", StringComparison.OrdinalIgnoreCase) || p.Id == parentId)).ToArray();
+            (p.ProcessName.Equals("NovoraLauncher", StringComparison.OrdinalIgnoreCase) || p.ProcessName.Equals("NovoraTray", StringComparison.OrdinalIgnoreCase) || p.Id == parentId) &&
+            IsCurrentInstallProcess(p, installRoot)).ToArray();
         try
         {
-            foreach (var process in processes) { try { process.CloseMainWindow(); } catch { } }
             var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(15);
             while (DateTime.UtcNow < deadline && processes.Any(p => !p.HasExited)) { token.ThrowIfCancellationRequested(); await Task.Delay(100, token); }
             if (processes.Any(p => !p.HasExited)) throw new IOException("客户端仍在运行或文件被占用；未强制关闭进程，请退出客户端后重试。");
@@ -177,35 +178,40 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
         finally { foreach (var process in processes) process.Dispose(); }
     }
 
-    private static void RestartAsUser(string path, string version, string acknowledgment)
+    private static int SafeSession(Process process)
     {
-        var args = $"\"{path}\" --updates --update-target-version {version} --update-ack-file \"{acknowledgment}\"";
-        Process.Start(new ProcessStartInfo("explorer.exe", args) { UseShellExecute = true });
+        try { return process.SessionId; }
+        catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception) { return -1; }
     }
 
-    private static async Task WaitForAcknowledgmentAsync(string path, string version, CancellationToken token)
+    private static bool IsCurrentInstallProcess(Process process, string installRoot)
     {
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        try
+        {
+            var path = process.MainModule?.FileName;
+            return path is not null && Path.GetFullPath(path).StartsWith(installRoot, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException or ArgumentException)
+        { return false; }
+    }
+
+    private static async Task WaitForAcknowledgmentAsync(string path, string version, string attemptId, CancellationToken token)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(45);
         while (DateTime.UtcNow < deadline)
         {
             token.ThrowIfCancellationRequested();
             if (File.Exists(path))
             {
-                var ack = System.Text.Json.JsonSerializer.Deserialize<ClientUpdateAcknowledgment>(File.ReadAllText(path), UpdatePackage.Json);
-                if (ack?.Version == version) return;
-                throw new InvalidDataException("新版控制中心回报的版本与更新目标不一致。");
+                var ack = System.Text.Json.JsonSerializer.Deserialize<ClientUpdateAcknowledgment>(UpdatePackage.ReadBounded(path, 4096), UpdatePackage.Json);
+                if (ack?.Version == version && ack.AttemptId == attemptId) return;
+                throw new InvalidDataException("新版控制中心回报的版本或更新尝试与目标不一致。");
             }
             await Task.Delay(200, token);
         }
         throw new TimeoutException("等待新版控制中心启动与版本回执超时。");
     }
 
-    private sealed record ClientUpdateAcknowledgment(string Version);
+    private sealed record ClientUpdateAcknowledgment(string Version, string AttemptId);
 
-    private static Process? Restart(string? path, string? argument)
-    {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
-        var args = argument is null ? $"\"{path}\"" : $"\"{path}\" {argument}";
-        return Process.Start(new ProcessStartInfo("explorer.exe", args) { UseShellExecute = true });
-    }
 }

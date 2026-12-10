@@ -1,18 +1,26 @@
-# Novora Windows Installer
+# Novora Windows Development
+
+This repository contains only Novora's Windows installer, service host, tray, control center, updater, maintenance host, and Windows-specific tests and scripts. The Novora web/API application remains in [PikaNova/Novora](https://github.com/PikaNova/Novora) and is supplied as an external source checkout when building an installer.
+
+## Build
+
+On a Windows x64 build machine, install Node.js 24, .NET 10 SDK, PowerShell 5.1+, and Inno Setup 6. Build the matching Novora source checkout first, then run:
+
+```powershell
+./build.ps1 -SourceRoot G:/Documents/Codex/Novora-Develop/Novora-development/novora-main-latest
+```
+
+The source checkout must contain the release `package.json`, `package-lock.json`, `dist/`, and `server-build/`. The Windows repository does not copy or vendor the main application's source. Build output and downloaded runtimes are written under `artifacts/windows/` and are ignored by Git.
+
+`NOVORA_SOURCE_ROOT` may be set instead of passing `-SourceRoot`.
+
+## Windows Installer
 
 The Windows release is a self-contained x64 installer. School computers do not need Node.js, PostgreSQL, Docker, .NET, or the Visual C++ runtime installed. The installer payload includes the Novora production dependencies, Node.js runtime, PostgreSQL 16 binaries, Visual C++ Redistributable, and a self-contained Windows Service host.
 
 **Development target:** WPF + C# + .NET 10 LTS, with Windows 10 as the minimum supported operating system. The release-chain projects now target .NET 10; their self-contained publish and Windows 10 runtime matrix remain to be verified. The separate WinUI experiment is not in the installer build chain and currently fails in Windows App SDK packaging.
 
-## Build
-
-Run from the repository root on a Windows x64 build machine with Node.js 24, .NET 10 SDK, PowerShell 5.1+, and Inno Setup 6 installed:
-
-```powershell
-npm run windows:package
-```
-
-The build downloads pinned Node.js and PostgreSQL binary archives, builds Novora, the Windows Service host, the tray app, and the Windows launcher, stages production-only dependencies, and invokes Inno Setup. The release version has one source: `package.json`. `build.ps1` reads it, stamps it into the staged `operation-progress.ps1` (the marker line is `$script:NovoraProductVersion`; a staged copy without exactly one marker fails the build) and passes it to Inno as `/DAppVersion`, so `Novora-Setup-<version>.exe` is written under `artifacts/windows/installer`. `Novora.iss` refuses to compile without `/DAppVersion`, and scripts read the version from the payload (`active-version.json`, then `package.json`, then the stamped value) instead of a literal. First PostgreSQL archive is about 320 MB, so the final installer is large; later builds reuse valid downloaded archives.
+The build reads the release version and builds the web/server payload from the external Novora source checkout, then builds the Windows Service host, tray app, control center, updater, and maintenance host from this repository. It stages production-only dependencies and invokes Inno Setup. `build.ps1` stamps the source version into the staged `operation-progress.ps1` and passes it to Inno as `/DAppVersion`, so `Novora-Setup-<version>.exe` is written under `artifacts/windows/installer`. `Novora.iss` refuses to compile without `/DAppVersion`; scripts read the version from the payload (`active-version.json`, then `package.json`, then the stamped value) instead of a literal. First PostgreSQL archive is about 320 MB, so the final installer is large; later builds reuse valid downloaded archives.
 
 The release builder requires internet access. The resulting installer itself is offline: it contains all application runtimes and only needs Windows during installation.
 
@@ -92,7 +100,7 @@ The new WPF project is `Novora.ControlCenter`; it publishes as `NovoraLauncher.e
 
 ## Software updates
 
-Software updates is its own left-hand destination rather than the tail of the Windows settings page, so the initialization wizard can never show it and operators do not have to scroll past the settings form to reach it. See [UPDATES.md](UPDATES.md) for trust, author-service recommendation, signed application packages, offline import, recovery and production activation requirements. Application update code is implemented; the production channel is not enabled by this source change.
+Software updates is its own left-hand destination rather than the tail of the Windows settings page, so the initialization wizard can never show it and operators do not have to scroll past the settings form to reach it. Ordinary compatible server updates use the independent application-fast window and journaled in-place file snapshot; runtime changes, repair, recovery and destructive migrations retain the full Maintenance transaction. See [UPDATES.md](UPDATES.md) for trust, signed packages, offline import, recovery and activation requirements. The production channel is not enabled by this source change.
 
 The update page groups version/channel status, online check/download/install, offline import, history/cache and optional telemetry into separate cards. Download and install actions appear only for the current stage; result messages explain trust setup, package compatibility, verification, cancellation and recovery. Installation still requires a fresh initialization/service-health check. History shows up to 50 entries with local time, previous/target versions, source and outcome; clearing downloads requires confirmation. Anonymous update telemetry defaults off and sends nothing until the user explicitly enables it. The choice persists under the user's local application data across app upgrades, and disabling telemetry clears its pending queue. Missing trust disables checking/import without affecting history access.
 
@@ -116,24 +124,24 @@ Full installation also writes `DataRoot\config\windows-install-state.json` atomi
 
 Backup and restore validate the configured database identity and actual data directory, estimate free space and verify archives before publishing them. Incomplete output uses `.partial` files. Installation, update and restore protection backups are excluded from normal automatic retention. Log refresh skips unchanged files; backup refresh uses a single directory snapshot and avoids rebinding unchanged results. Operation results use explicit UTF-8 JSON, and exported logs include a UTF-8 BOM. Newly generated administrator passwords are 12 characters, and the completion dialog copies only the password; existing passwords are preserved.
 
-The application updater applies the same database boundary: before backup, preflight and SQL migration it makes a bounded local `psql` identity query and requires the `novora` role, configured port and `DataRoot\postgres-data` directory. A PostgreSQL service on another local port is not treated as Novora's database.
+The application-fast updater validates the installed Novora database identity as a preflight ownership check, but does not create a database backup or stop PostgreSQL. It rejects a role, port or `DataRoot\postgres-data` mismatch. Full Maintenance keeps the protection-backup flow for runtime changes, repair, recovery and destructive migrations.
 
-Run `powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/smoke-full-install.ps1` and `pwsh -NoProfile -File packaging/windows/smoke-staged-deploy.ps1` for disposable full-install recovery and staged-deployment checks. These mock SCM and HTTP; the database smoke tests use real isolated PostgreSQL clusters. The checks do not execute an actual setup or validate real UAC/SCM failure behavior. Target-machine overwrite installation and visual review of Chinese text remain acceptance checks.
+Run `powershell -NoProfile -ExecutionPolicy Bypass -File smoke-full-install.ps1` and `pwsh -NoProfile -File smoke-staged-deploy.ps1` for disposable full-install recovery and staged-deployment checks. These mock SCM and HTTP; the database smoke tests use real isolated PostgreSQL clusters. The checks do not execute an actual setup or validate real UAC/SCM failure behavior. Target-machine overwrite installation and visual review of Chinese text remain acceptance checks.
 
 ```powershell
-dotnet run --project packaging/windows/Novora.ControlCenter.Tests -c Release
-dotnet run --project packaging/windows/Novora.Update.Tests -c Release
-pwsh -NoProfile -File packaging/windows/smoke-full-install.ps1
-pwsh -NoProfile -File packaging/windows/smoke-staged-deploy.ps1
-pwsh -NoProfile -File packaging/windows/smoke-install-progress.ps1 -InstallRoot artifacts/windows/stage
-powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/smoke-controlcenter.ps1 -Executable artifacts/windows/stage/NovoraLauncher.exe
-powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/smoke-install-runner.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/smoke-install-progress.ps1 -InstallRoot artifacts/windows/stage
-powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/smoke-initialize-services.ps1 -InstallRoot artifacts/windows/stage
-pwsh -NoProfile -File packaging/windows/smoke-backups.ps1 -InstallRoot artifacts/windows/stage
-pwsh -NoProfile -File packaging/windows/smoke-updates.ps1 -InstallRoot artifacts/windows/stage
-powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/smoke-maintenance-guards-residue.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File packaging/windows/Novora.ServiceHost/verify-servicehost.ps1
+dotnet run --project Novora.ControlCenter.Tests -c Release
+dotnet run --project Novora.Update.Tests -c Release
+pwsh -NoProfile -File smoke-full-install.ps1
+pwsh -NoProfile -File smoke-staged-deploy.ps1
+pwsh -NoProfile -File smoke-install-progress.ps1 -InstallRoot artifacts/windows/stage
+powershell -NoProfile -ExecutionPolicy Bypass -File smoke-controlcenter.ps1 -Executable artifacts/windows/stage/NovoraLauncher.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File smoke-install-runner.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File smoke-install-progress.ps1 -InstallRoot artifacts/windows/stage
+powershell -NoProfile -ExecutionPolicy Bypass -File smoke-initialize-services.ps1 -InstallRoot artifacts/windows/stage
+pwsh -NoProfile -File smoke-backups.ps1 -InstallRoot artifacts/windows/stage
+pwsh -NoProfile -File smoke-updates.ps1 -InstallRoot artifacts/windows/stage
+powershell -NoProfile -ExecutionPolicy Bypass -File smoke-maintenance-guards-residue.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File Novora.ServiceHost/verify-servicehost.ps1
 ```
 
 `smoke-maintenance-guards-residue.ps1` runs on Windows PowerShell 5.1 against a disposable fake InstallRoot/DataRoot with stubbed service control, firewall, Task Scheduler and process APIs. It refuses backup and restore while `updater\state.json` reports an unfinished phase, refuses both while another operation holds the maintenance lock, and checks that uninstall reports locked or denied leftovers and exits nonzero. It never touches the machine's installed instance.

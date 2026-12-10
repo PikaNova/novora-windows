@@ -8,7 +8,7 @@ using Microsoft.Win32;
 
 namespace Novora.Update;
 
-public enum OperationProfile { FullInstall, FullUpdate, ClientUpdate }
+public enum OperationProfile { FullInstall, FullUpdate, ApplicationFast, ClientUpdate }
 public enum EnvironmentSeverity { Blocking, Recoverable, Warning, Info }
 public sealed record EnvironmentFinding(string Code, EnvironmentSeverity Severity, string Message, string? Path = null);
 public sealed record EnvironmentPreflightResult(OperationProfile Operation, IReadOnlyList<EnvironmentFinding> Findings)
@@ -41,10 +41,15 @@ public static class EnvironmentPreflight
         if (operation == OperationProfile.ClientUpdate) Processes(root, findings, false);
         else
         {
-            Services(root, data, findings); ExternalServiceHints(findings); ExternalInstalledRuntimeHints(root, findings); Processes(root, findings, true);
-            ExternalRuntimeHints(root, findings);
+            Services(root, data, findings);
+            if (operation != OperationProfile.ApplicationFast)
+            {
+                ExternalServiceHints(findings); ExternalInstalledRuntimeHints(root, findings);
+                ExternalRuntimeHints(root, findings);
+            }
+            Processes(root, findings, operation != OperationProfile.ApplicationFast);
             Port(applicationPort, "application-port", root, findings);
-            Port(postgresPort, "postgres-port", root, findings);
+            if (operation != OperationProfile.ApplicationFast) Port(postgresPort, "postgres-port", root, findings);
         }
         return new(operation, findings);
     }
@@ -274,9 +279,10 @@ public static class EnvironmentPreflight
         Service("NovoraPostgreSQL", Join(root, "postgres/bin/pg_ctl.exe"), Join(data, "postgres-data"), "NT AUTHORITY\\NetworkService", f);
     }
 
-    public static bool IsServiceRegistrationOwned(string imagePath, string? dataDirectory, string account,
+    public static bool IsServiceRegistrationOwned(string? imagePath, string? dataDirectory, string? account,
         string expectedExecutable, string? expectedDataDirectory, string expectedAccount)
     {
+        if (string.IsNullOrWhiteSpace(imagePath) || string.IsNullOrWhiteSpace(account)) return false;
         var executable = ParseExecutable(Environment.ExpandEnvironmentVariables(imagePath.Trim()));
         var dataMatches = expectedDataDirectory is null ||
             (dataDirectory is { } actualData && SamePath(actualData, expectedDataDirectory));
@@ -295,7 +301,7 @@ public static class EnvironmentPreflight
             var account = service.GetValue("ObjectName") as string;
             if (string.IsNullOrWhiteSpace(image) || string.IsNullOrWhiteSpace(account))
             {
-                Add(f, "service-registration-unreadable", EnvironmentSeverity.Warning, $"无法读取 {name} 服务注册信息；不会修改服务。");
+                Add(f, "service-registration-unreadable", EnvironmentSeverity.Blocking, $"无法读取 {name} 服务注册信息；拒绝更新或修改服务。", name);
                 return;
             }
 

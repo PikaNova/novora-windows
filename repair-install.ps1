@@ -3,6 +3,7 @@ param(
   [string]$InstallRoot = "$env:ProgramFiles\Novora",
   [string]$DataRoot = "$env:ProgramData\Novora",
   [string]$StagingRoot,
+  [string]$TargetVersion,
   [switch]$LockAlreadyHeld,
   [switch]$Rollback
 )
@@ -181,7 +182,7 @@ try {
       Restore-RepairSnapshot ([string[]]$marker.files)
       Restore-RepairServiceRegistration ([string]$marker.servicePathBefore)
     }
-    Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'repair-rolled-back' -AttemptId ([string]$marker.attemptId) -LastError '' | Out-Null
+    Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'rolled-back' -AttemptId ([string]$marker.attemptId) -LastError '' | Out-Null
     Remove-Item -LiteralPath $markerPath -Force
     if (Test-Path -LiteralPath $snapshotRoot) { Remove-Item -LiteralPath $snapshotRoot -Recurse -Force }
     Write-NovoraProgress -Stage repair -Item '修复回退完成' -Status succeeded -Current 1 -Total 1
@@ -189,8 +190,8 @@ try {
     return
   }
   if (Test-Path -LiteralPath $markerPath -PathType Leaf) { throw '上次修复尚未完成，请先使用 -RepairOnly -Rollback 恢复。' }
+  Assert-NovoraRepairVersion $InstallRoot $TargetVersion
   $entries = @(Get-RepairManifestEntries $stage)
-  if (-not (Test-Path -LiteralPath (Join-Path $InstallRoot 'NovoraServiceHost.exe') -PathType Leaf)) { throw '缺少 Novora 服务宿主，无法修复服务注册。' }
   $existingService = Get-OwnedNovoraServiceRegistration
   $servicePathBefore = if ($existingService) { [string]$existingService.PathName } else { '' }
   $attemptId = [Guid]::NewGuid().ToString('N')
@@ -204,7 +205,7 @@ try {
   Write-NovoraProgress -Stage repair -Item '修复 Novora 服务注册（不启动服务）' -Current $entries.Count -Total $entries.Count
   Repair-NovoraServiceRegistration
   Set-RepairMarkerPhase 'repair-completed'
-  Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'repair-completed' -AttemptId $attemptId -LastError '' | Out-Null
+  Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'completed' -AttemptId $attemptId -LastError '' | Out-Null
   try {
     if (Test-Path -LiteralPath $snapshotRoot) { Remove-Item -LiteralPath $snapshotRoot -Recurse -Force }
     Remove-Item -LiteralPath $markerPath -Force

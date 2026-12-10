@@ -7,8 +7,15 @@ param(
   [switch]$Rollback
 )
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'operation-progress.ps1')
-. (Join-Path $PSScriptRoot 'install-recovery.ps1')
+$persistentOperation = Join-Path $DataRoot 'install-recovery\engine\operation-progress.ps1'
+$persistentRecovery = Join-Path $DataRoot 'install-recovery\engine\install-recovery.ps1'
+if ((Test-Path -LiteralPath (Join-Path $DataRoot 'config\windows-install-recovery.json') -PathType Leaf) -and (Test-Path -LiteralPath $persistentOperation) -and (Test-Path -LiteralPath $persistentRecovery)) {
+  . $persistentOperation
+  . $persistentRecovery
+} else {
+  . (Join-Path $PSScriptRoot 'operation-progress.ps1')
+  . (Join-Path $PSScriptRoot 'install-recovery.ps1')
+}
 $maintenance = $null
 $transcribing = $false
 $terminalWritten = $false
@@ -47,6 +54,8 @@ function Remove-NovoraRecoveryArtifacts {
   # between these operations, a terminal journal lets the next invocation retry.
   if (Test-Path -LiteralPath $Snapshot) { Remove-Item -LiteralPath $Snapshot -Recurse -Force }
   if (Test-Path -LiteralPath $StatePath) { Remove-Item -LiteralPath $StatePath -Force }
+  $engine = Join-Path $DataRoot 'install-recovery\engine'
+  if (Test-Path -LiteralPath $engine) { Remove-Item -LiteralPath $engine -Recurse -Force }
 }
 
 try {
@@ -61,7 +70,9 @@ try {
   $journal = if (Test-Path -LiteralPath $journalPath -PathType Leaf) { [IO.File]::ReadAllText($journalPath) | ConvertFrom-Json } else { $null }
   if ($journal -and $journal.attemptId -and $state.attemptId -and $journal.attemptId -ne $state.attemptId) { throw '安装恢复记录与 journal 尝试编号不一致。' }
   # A failed preflight must never roll back a recovery record from an earlier setup.
-  if ($CurrentAttemptOnly -and [string]$state.recoverySource -ne [IO.Path]::GetFullPath($PSScriptRoot)) { return }
+  $allowedRecoverySources = @([IO.Path]::GetFullPath($PSScriptRoot), [IO.Path]::GetFullPath((Join-Path $DataRoot 'install-recovery\engine')))
+  if ($CurrentAttemptOnly -and [string]$state.recoverySource -notin $allowedRecoverySources) { return }
+  if ([string]$state.recoverySource -notin $allowedRecoverySources) { throw '安装恢复记录的恢复引擎路径无效。' }
   if (-not ([string]$state.installRoot).Equals([IO.Path]::GetFullPath($InstallRoot), [StringComparison]::OrdinalIgnoreCase)) { throw '安装恢复记录与安装目录不匹配。' }
   $snapshot = Join-Path $DataRoot 'install-recovery\files'
   if ($journal -and $journal.attemptId -eq $state.attemptId -and $journal.phase -in @('completed', 'rolled-back')) {
@@ -86,9 +97,11 @@ try {
         Request-NovoraService $name stop
         Wait-NovoraService $name Stopped recovery ("停止 " + $name) 45
       }
+      if ($name -eq 'Novora') { Stop-NovoraOwnedProcessTrees -InstallRoot $InstallRoot | Out-Null }
     }
     # Remove only files shipped by this installer. Unknown user files are retained.
-    $manifest = Join-Path $PSScriptRoot 'payload-files.json'
+    $manifest = Join-Path ([string]$state.recoverySource) 'payload-files.json'
+    if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { $manifest = Join-Path $PSScriptRoot 'payload-files.json' }
     if (Test-Path -LiteralPath $manifest) {
       foreach ($name in ([IO.File]::ReadAllText($manifest) | ConvertFrom-Json)) {
         $path = Resolve-NovoraPayloadFile $InstallRoot $name
@@ -110,6 +123,8 @@ try {
     # Root payload is now the active application. Old version directories remain recoverable.
     $pointer = Join-Path $InstallRoot 'active-version.json'
     if (Test-Path -LiteralPath $pointer) { Remove-Item -LiteralPath $pointer -Force }
+    $componentPointer = Join-Path $InstallRoot 'updater\components.json'
+    if (Test-Path -LiteralPath $componentPointer -PathType Leaf) { Remove-Item -LiteralPath $componentPointer -Force }
     $manifestPath = Join-Path $InstallRoot 'payload-files.json'
     $oldManifest = Join-Path $snapshot 'payload-files.json'
     if ((Test-Path -LiteralPath $manifestPath) -and (Test-Path -LiteralPath $oldManifest)) {

@@ -12,7 +12,7 @@ public sealed record ReleaseManifest(int Format, string Version, string MinimumV
     ComponentRequirement[]? Requires = null);
 public sealed record SetupAsset(string Url, long Size, string Sha256);
 public sealed record UpdateTrust(string Repository, string PublicKeyPem, string? AuthorBaseUrl = null);
-public sealed record UpdateProgress(string Item, long Current = 0, long? Total = null);
+public sealed record UpdateProgress(string Item, long Current = 0, long? Total = null, string? AttemptId = null);
 public sealed record ComponentRequirement(string Component, string MinimumVersion, string? MaximumVersion = null);
 
 public static class UpdatePackage

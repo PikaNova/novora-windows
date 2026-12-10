@@ -10,6 +10,7 @@ namespace Novora.ControlCenter;
 
 public partial class App : Application
 {
+    internal bool ApplicationUpdateExitRequested { get; private set; }
     private Mutex? instanceMutex;
     private bool ownsMutex;
     private readonly CancellationTokenSource lifetime = new();
@@ -81,17 +82,21 @@ public partial class App : Application
     {
         var targetIndex = Array.IndexOf(args, "--update-target-version");
         var fileIndex = Array.IndexOf(args, "--update-ack-file");
-        if (targetIndex < 0 && fileIndex < 0) return;
-        if (targetIndex < 0 || fileIndex < 0 || targetIndex + 1 >= args.Length || fileIndex + 1 >= args.Length)
+        var attemptIndex = Array.IndexOf(args, "--update-attempt-id");
+        if (targetIndex < 0 && fileIndex < 0 && attemptIndex < 0) return;
+        if (targetIndex < 0 || fileIndex < 0 || attemptIndex < 0 || targetIndex + 1 >= args.Length || fileIndex + 1 >= args.Length || attemptIndex + 1 >= args.Length)
             throw new ArgumentException("客户端更新回执参数无效。");
         var targetVersion = args[targetIndex + 1];
+        var attemptId = args[attemptIndex + 1];
+        if (!Guid.TryParseExact(attemptId, "D", out var parsedAttempt) || parsedAttempt == Guid.Empty)
+            throw new ArgumentException("客户端更新尝试编号无效。");
         var runningVersion = UpdatePackage.ReadClientVersion(Environment.ProcessPath!);
         if (runningVersion != targetVersion) throw new InvalidOperationException("启动的客户端版本与更新目标不匹配。");
         var path = Path.GetFullPath(args[fileIndex + 1]);
         var acknowledgmentRoot = Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Novora", "updates")) + Path.DirectorySeparatorChar;
-        if (!path.StartsWith(acknowledgmentRoot, StringComparison.OrdinalIgnoreCase) || !Path.GetFileName(path).StartsWith("client-ack-", StringComparison.Ordinal))
+        if (!path.StartsWith(acknowledgmentRoot, StringComparison.OrdinalIgnoreCase) || Path.GetFileName(path) != $"client-ack-{parsedAttempt:N}.json")
             throw new ArgumentException("客户端更新回执路径无效。");
-        UpdatePackage.WriteAtomic(path, new { version = runningVersion });
+        UpdatePackage.WriteAtomic(path, new { version = runningVersion, attemptId = parsedAttempt.ToString("D") });
     }
 
     private void ConfigureTaskbarTasks()
@@ -186,7 +191,10 @@ public partial class App : Application
         }
         var page = request.ToString().Trim();
         ControlCenterLog.Info($"activation request: {page}");
-        await Dispatcher.InvokeAsync(() => window.ShowPage(page));
+        if (page == ClientUpdateIpc.ExitForUpdate)
+            await Dispatcher.InvokeAsync(() => { ApplicationUpdateExitRequested = true; window.Close(); });
+        else
+            await Dispatcher.InvokeAsync(() => window.ShowPage(page));
     }
 
     private static string ResolvePage(string[] args)

@@ -125,7 +125,7 @@ public partial class MainWindow : Window
         timer.Tick += async (_, _) => { if (IsVisible && WindowState != WindowState.Minimized && !busy && !UpdatesView.OperationRunning) { Theme.Apply(Theme.SystemPrefersDark()); await RefreshAsync(); } };
         searchTimer.Tick += (_, _) => { searchTimer.Stop(); FilterLogs(); };
         StateChanged += async (_, _) => { if (WindowState == WindowState.Minimized) timer.Stop(); else { UpdateRefreshInterval(); timer.Start(); await RefreshAsync(); } };
-        Closing += (_, e) => { if (busy) { e.Cancel = true; MessageText.Text = "操作正在执行，请等待结果后关闭。"; } };
+        Closing += (_, e) => { if (busy && !((App)Application.Current).ApplicationUpdateExitRequested) { e.Cancel = true; MessageText.Text = "操作正在执行，请等待结果后关闭。"; } };
         Closed += (_, _) =>
         {
             timer.Stop(); searchTimer.Stop(); progressTimer.Stop();

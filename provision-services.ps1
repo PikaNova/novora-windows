@@ -274,7 +274,8 @@ if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
   }
   if ($changed.ReturnValue -ne 0) { throw "无法更新 Novora 服务路径（代码 $($changed.ReturnValue)）。" }
 } else {
-  New-Service -Name $serviceName -BinaryPathName $binPath -DisplayName "Novora School Server" -Description "Novora school LAN server" -StartupType $ServiceStartupType | Out-Null
+  $credential = New-Object Management.Automation.PSCredential('NT AUTHORITY\LocalService', (New-Object Security.SecureString))
+  New-Service -Name $serviceName -BinaryPathName $binPath -DisplayName "Novora School Server" -Description "Novora school LAN server" -StartupType $ServiceStartupType -Credential $credential | Out-Null
 }
 $recovery = Invoke-NovoraNative "$env:SystemRoot\System32\sc.exe" @('failure', $serviceName, 'reset=', '86400', 'actions=', 'restart/10000/restart/30000/restart/60000')
 if ($recovery.ExitCode -ne 0) { throw "无法设置 Novora 故障恢复策略（退出码 $($recovery.ExitCode)）：$($recovery.Output)" }

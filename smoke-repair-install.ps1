@@ -14,6 +14,7 @@ Copy-Item "$PSScriptRoot\operation-progress.ps1", "$PSScriptRoot\install-recover
 [IO.File]::WriteAllText((Join-Path $install 'runtime\node.exe'), 'node')
 [IO.File]::WriteAllText((Join-Path $install 'server-build\server\serve.js'), 'old-entry')
 [IO.File]::WriteAllText((Join-Path $install 'app.txt'), 'old-program')
+  [IO.File]::WriteAllText((Join-Path $install 'package.json'), '{"version":"2.8.4"}')
 [IO.File]::WriteAllText((Join-Path $stage 'app.txt'), 'repaired-program')
 [IO.File]::WriteAllText((Join-Path $stage 'postgres\bin\postgres.exe'), 'repair-must-not-touch')
 [IO.File]::WriteAllText((Join-Path $stage 'payload-files.json'), (@('app.txt','postgres/bin/postgres.exe') | ConvertTo-Json))
@@ -35,12 +36,17 @@ function Invoke-NovoraNative { param($FilePath, $Arguments); return @{ ExitCode 
 function New-Service { param($Name, $BinaryPathName, $DisplayName, $Description, $StartupType, $Credential); return [pscustomobject]@{ Name = $Name } }
 '@, (New-Object Text.UTF8Encoding($false)))
 try {
-  & "$scripts\repair-install.ps1" -InstallRoot $install -DataRoot $data -StagingRoot $stage -LockAlreadyHeld
+  $wrongVersionRejected = $false
+  try { & "$scripts\repair-install.ps1" -InstallRoot $install -DataRoot $data -StagingRoot $stage -TargetVersion '2.8.3' -LockAlreadyHeld } catch { $wrongVersionRejected = $true }
+  Assert $wrongVersionRejected 'repair refuses a package that does not exactly match the active application version'
+  & "$scripts\repair-install.ps1" -InstallRoot $install -DataRoot $data -StagingRoot $stage -TargetVersion '2.8.4' -LockAlreadyHeld
   Assert ($LASTEXITCODE -eq 0 -or $null -eq $LASTEXITCODE) 'repair exits successfully in the isolated fixture'
   Assert ([IO.File]::ReadAllText((Join-Path $install 'app.txt')) -eq 'repaired-program') 'managed program file is restored from the repair payload'
   Assert ([IO.File]::ReadAllText((Join-Path $install 'postgres\bin\postgres.exe')) -eq 'installed-postgres') 'PostgreSQL program file is not touched by repair'
   foreach($entry in $sentinels.GetEnumerator()){ Assert ([IO.File]::ReadAllText($entry.Key) -eq $entry.Value) "repair preserves sentinel $($entry.Key)" }
   Assert (-not (Test-Path (Join-Path $data 'config\windows-install-repair.json'))) 'successful repair clears its marker'
+  $repairJournal = [IO.File]::ReadAllText((Join-Path $data 'config\windows-install-state.json')) | ConvertFrom-Json
+  Assert ($repairJournal.phase -eq 'completed') 'successful repair records a reusable terminal install journal phase'
   Assert ($global:RepairSmokePostgresServiceQueries -eq 0) 'repair never queries or changes PostgreSQL service registration'
 
   [IO.File]::WriteAllText((Join-Path $install 'app.txt'), 'old-again')
@@ -48,7 +54,7 @@ try {
   Remove-Item -LiteralPath (Join-Path $data 'config\windows-install-state.json') -Force -ErrorAction SilentlyContinue
   [IO.File]::AppendAllText((Join-Path $scripts 'operation-progress.ps1'), "`r`nfunction Invoke-CimMethod { throw 'simulated service registration failure' }`r`n", (New-Object Text.UTF8Encoding($false)))
   $failed = $false
-  try { & "$scripts\repair-install.ps1" -InstallRoot $install -DataRoot $data -StagingRoot $stage -LockAlreadyHeld } catch { $failed = $true }
+  try { & "$scripts\repair-install.ps1" -InstallRoot $install -DataRoot $data -StagingRoot $stage -TargetVersion '2.8.4' -LockAlreadyHeld } catch { $failed = $true }
   Assert $failed 'service registration failure returns a failed repair result'
   Assert ([IO.File]::ReadAllText((Join-Path $install 'app.txt')) -eq 'old-again') 'failed repair restores the previous program file'
   Assert (Test-Path (Join-Path $data 'config\windows-install-repair.json')) 'failed repair retains a recovery marker'

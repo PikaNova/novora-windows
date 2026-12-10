@@ -9,6 +9,7 @@ $data = Join-Path $root 'data'
 function Assert($Condition, $Description) { if (-not $Condition) { throw $Description }; Write-Output "PASS: $Description" }
 New-Item -ItemType Directory -Force -Path $scripts, $install, $data | Out-Null
 Copy-Item "$PSScriptRoot/operation-progress.ps1", "$PSScriptRoot/install-recovery.ps1", "$PSScriptRoot/prepare-install.ps1", "$PSScriptRoot/restore-install-services.ps1" $scripts
+[IO.File]::WriteAllText((Join-Path $scripts 'payload-files.json'), '[]')
 # These overrides live only in disposable copies. No SCM or HTTP call reaches the machine.
 [IO.File]::AppendAllText((Join-Path $scripts 'operation-progress.ps1'), @'
 
@@ -26,9 +27,21 @@ function Wait-NovoraHealth { param($Port, $TimeoutSeconds) if ($global:NovoraFix
 $global:NovoraFixtureServices = @{Novora='Running'; NovoraPostgreSQL='Running'}
 $global:NovoraFixtureFailHealth = $false
 try {
+  [IO.File]::WriteAllText((Join-Path $install 'package.json'), '{"version":"2.8.4"}')
+  New-Item -ItemType Directory -Force -Path (Join-Path $install 'updater') | Out-Null
+  $componentPointer = Join-Path $install 'updater\components.json'
+  [IO.File]::WriteAllText($componentPointer, '{"web":{"version":"2.8.5","directory":"versions/web/2.8.5"},"api":{"version":"2.8.4","directory":"versions/api/2.8.4"}}')
+  $componentDowngradeRejected = $false
+  try { Assert-NovoraFullInstall $install -TargetVersion '2.8.4' } catch { $componentDowngradeRejected = $true }
+  Assert $componentDowngradeRejected 'full installer refuses a component-version downgrade'
+  $componentPathRejected = $false
+  [IO.File]::WriteAllText($componentPointer, '{"web":{"version":"2.8.4","directory":"../web"},"api":{"version":"2.8.4","directory":"versions/api/2.8.4"}}')
+  try { Assert-NovoraFullInstall $install -TargetVersion '2.8.4' } catch { $componentPathRejected = $true }
+  Assert $componentPathRejected 'full installer refuses an invalid component directory'
+  Remove-Item -LiteralPath (Join-Path $install 'package.json'), $componentPointer -Force
   [IO.File]::WriteAllText((Join-Path $install 'package.json'), '{"version":"2.8.3"}')
   [IO.File]::WriteAllText((Join-Path $install 'active-version.json'), '{"version":"2.8.3","directory":"versions/2.8.3"}')
-  New-Item -ItemType Directory -Path (Join-Path $install 'updater') | Out-Null
+  New-Item -ItemType Directory -Force -Path (Join-Path $install 'updater') | Out-Null
   [IO.File]::WriteAllText((Join-Path $install 'updater\NovoraUpdater.exe'), 'old updater')
   [IO.File]::WriteAllText((Join-Path $install 'updater\history.json'), 'retained history')
   [IO.File]::WriteAllText((Join-Path $install 'old.txt'), 'old program')
@@ -36,6 +49,7 @@ try {
   [IO.File]::WriteAllText((Join-Path $install 'uninstall.ps1'), 'old uninstall script')
   [IO.File]::WriteAllText((Join-Path $install 'unins000.exe'), 'installer-owned uninstaller')
   [IO.File]::WriteAllText((Join-Path $install 'payload-files.json'), '["package.json","old.txt","payload-files.json"]')
+  [IO.File]::WriteAllText((Join-Path $install 'updater\components.json'), '{"web":{"version":"2.8.4","directory":"versions/web/2.8.4"},"api":{"version":"2.8.4","directory":"versions/api/2.8.4"}}')
   [IO.File]::WriteAllText((Join-Path $scripts 'payload-files.json'), '["package.json","new.txt","uninstall.ps1","updater/NovoraUpdater.exe","payload-files.json"]')
   New-Item -ItemType Directory -Path (Join-Path $data 'postgres-data') | Out-Null
   [IO.File]::WriteAllText((Join-Path $data 'postgres-data\sentinel'), 'retained database')
@@ -48,6 +62,7 @@ try {
   try { & "$scripts/prepare-install.ps1" -InstallRoot $install -DataRoot $data -LockAlreadyHeld } catch { $retryRejected = $true }
   Assert $retryRejected 'retry cannot overwrite original running state'
   $statePath = Join-Path $data 'config\windows-install-recovery.json'
+  Assert ((Test-Path (Join-Path $data 'install-recovery\engine\restore-install-services.ps1')) -and ((([IO.File]::ReadAllText($statePath) | ConvertFrom-Json).recoverySource) -eq [IO.Path]::GetFullPath((Join-Path $data 'install-recovery\engine')))) 'recovery scripts are persisted under ProgramData before deployment begins'
   $originalState = [IO.File]::ReadAllText($statePath)
   $otherAttempt = $originalState | ConvertFrom-Json
   $otherAttempt.recoverySource = 'C:\another-install-attempt'
@@ -65,11 +80,12 @@ try {
   try { & "$scripts/restore-install-services.ps1" -InstallRoot $install -DataRoot $data -LockAlreadyHeld } catch { $rejected = $true }
   Assert $rejected 'failed new health retains recovery state'
   $global:NovoraFixtureFailHealth = $false
-  & "$scripts/restore-install-services.ps1" -InstallRoot $install -DataRoot $data -Rollback -LockAlreadyHeld
+  & (Join-Path $data 'install-recovery\engine\restore-install-services.ps1') -InstallRoot $install -DataRoot $data -Rollback -LockAlreadyHeld
   $journal = [IO.File]::ReadAllText($journalPath) | ConvertFrom-Json
   Assert ($journal.phase -eq 'rolled-back' -and $journal.attemptId) 'rollback journal records terminal recovery phase'
   Assert (([IO.File]::ReadAllText((Join-Path $install 'package.json')) | ConvertFrom-Json).version -eq '2.8.3') 'rollback restores old payload'
   Assert (Test-Path (Join-Path $install 'active-version.json')) 'rollback restores independent active version'
+  Assert (Test-Path (Join-Path $install 'updater\components.json')) 'rollback restores the independent web/api component pointer'
   Assert ([IO.File]::ReadAllText((Join-Path $install 'updater\NovoraUpdater.exe')) -eq 'old updater') 'old updater restored'
   Assert ([IO.File]::ReadAllText((Join-Path $install 'updater\history.json')) -eq 'retained history') 'updater history retained'
   Assert ([IO.File]::ReadAllText((Join-Path $install 'uninstall.ps1')) -eq 'old uninstall script') 'application uninstall script is included in snapshot'
@@ -82,11 +98,13 @@ try {
   Copy-Item (Join-Path $scripts 'payload-files.json') $install -Force
   & "$scripts/restore-install-services.ps1" -InstallRoot $install -DataRoot $data -LockAlreadyHeld
   Assert (-not (Test-Path (Join-Path $install 'active-version.json'))) 'full install switches from active update to root payload'
+  Assert (-not (Test-Path (Join-Path $install 'updater\components.json'))) 'full install returns web/api component pointers to the root payload'
   Assert (([IO.File]::ReadAllText((Join-Path $install 'package.json')) | ConvertFrom-Json).version -eq '2.8.4') 'successful commit retains the new application manifest'
   Assert (-not (Test-Path (Join-Path $install 'old.txt'))) 'obsolete manifest-owned file removed'
   Assert ([IO.File]::ReadAllText((Join-Path $install 'custom.txt')) -eq 'user file') 'unknown user file preserved'
   Assert ([IO.File]::ReadAllText((Join-Path $data 'postgres-data\sentinel')) -eq 'retained database') 'database directory untouched by commit and rollback'
   Assert (-not (Test-Path (Join-Path $data 'config\windows-install-recovery.json'))) 'successful installation clears recovery marker'
+  Assert (-not (Test-Path (Join-Path $data 'install-recovery\engine'))) 'successful installation clears its persisted recovery engine'
   $journal = [IO.File]::ReadAllText($journalPath) | ConvertFrom-Json
   Assert ($journal.phase -eq 'completed') 'successful installation records completed journal phase'
   . "$scripts/operation-progress.ps1"

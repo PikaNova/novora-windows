@@ -1,7 +1,7 @@
 ﻿#define AppName "Novora School Server"
 #define AppId "4B9F8E0C-7A58-4F2D-BF62-4E9E7F5E8C12"
 #ifndef AppVersion
-  #error build.ps1 must pass /DAppVersion with the repository package.json version (npm run windows:package)
+  #error build.ps1 must pass /DAppVersion with the external Novora source package.json version
   #define AppVersion "0.0.0"
 #endif
 #ifndef PayloadDir

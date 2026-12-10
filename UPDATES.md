@@ -10,7 +10,8 @@
 
 - 普通 Windows 设置页提供检查、下载、取消下载/检查、离线导入、安装、未完成更新恢复、最近 50 条结果、下载缓存清理及默认关闭的匿名统计开关。只有用户主动开启后才会发送统计。初始化向导不嵌入更新入口。
 - 下载/检查/导入均不停止业务服务。下载按字节显示真实进度，支持经 Content-Range 验证的续传；安装和未知耗时阶段显示项目与等待时间。
-- 独立提权 `updater/NovoraUpdater.exe` 完成预检查、签名及摘要验证、独立解压、数据库保护备份、停服、兼容迁移、版本切换和 90 秒 HTTP/实际版本验证。
+- 独立提权 `updater/NovoraUpdater.exe` 为普通兼容服务端更新提供 application-fast：更新包在服务运行时完成签名、大小、SHA256 和 payload 校验及暂存；预检安装路径、服务归属、空间和文件占用后，仅短停 Novora，确认本安装目录 Node/ServiceHost 已退出，PostgreSQL 保持运行。它快照并逐文件替换受管应用文件（不含 updater、配置、运行时或 PostgreSQL），只执行清单声明的向后兼容迁移，再启动服务验证 `/api/health` 的实际版本。失败恢复旧文件和原服务状态；恢复失败保留 repair-required 快照；成功后的暂存清理失败只记录后台清理，不改变成功结果。
+- 现有 `--install` 完整 Maintenance 事务继续保留给 runtime/full setup、repair、recovery、破坏性迁移和需要人工修复的情况，继续执行数据库保护备份和完整恢复流程。带 `updater/components.json` 的独立 Web/API 版本安装会阻断 application-fast，须使用完整安装包迁移回根目录应用布局。
 - 签名清单采用 RSA（至少 2048 位）/SHA256/PKCS#1，公钥来自安装目录内管理员维护的 `updater/trust.json`。信任配置缺失、仓库/作者端地址或公钥无效时禁用检查、下载和离线导入/安装；离线包同样必须验证签名。
 - 签名清单可包含 `setup:{url,size,sha256}`。设置页只下载并校验完整安装包，然后在资源管理器中定位，不执行安装程序。应用包不满足 Node、最低应用/更新器版本或数据库兼容要求时禁止安装，可展示完整包入口。
 - 生产签名密钥已生成并保存在发行环境的秘密存储（不提交仓库、不进入安装包）；公钥尚未配置到作者端，首个生产签名 Release 也尚未上传。在线通道在完成这两步前保持关闭。
@@ -33,7 +34,7 @@ Windows 更新器、维护宿主、服务宿主和恢复脚本属于独立的 Wi
 
 当前阶段 8 实现状态：`web/api` 签名契约、分类型打包、主系统静态根和组件版本报告、Windows 侧业务版本指针及 ServiceHost 读取已具备；更新发现、组件下载/执行/journal/回滚和控制中心展示尚未接入。现有在线/离线安装入口仍只执行 legacy `server` 或 `client` payload。不得把组件包可打出或版本指针可读取当作已支持组件更新。
 
-应用更新状态保存在 `updater/state.json`，以原子写入作为本次操作 journal。公共阶段为 `preparing -> downloading/verified (client) -> backing-up (server) -> stopping (仅原运行服务) -> migrating (server) -> switching -> verifying (仅原运行服务) -> succeeded`；失败进入 `rolling-back`，验证恢复成功后为 `rolled-back`，无法恢复为 `repair-required`；在发生切换前失败为 `failed`。状态保存 attempt、目标与前一版本、服务原始状态、当前阶段、脱敏结果和时间。终态允许重试；`stopping`、`migrating`、`switching`、`verifying`、`rolling-back`、`repair-required` 未恢复前禁止新操作。客户端替换使用同目录临时文件及旧文件备份，只有全文件替换和启动验证成功才提交，journal 恢复时先还原旧客户端。
+应用更新状态保存在 `updater/state.json`，以原子写入作为本次操作 journal；`updater/progress.json` 同样携带 attemptId，供独立更新窗口显示本次进度。application-fast 阶段为 `preparing -> verified -> stopping (仅原运行服务) -> switching -> migrating (仅清单声明时) -> verifying (仅原运行服务) -> succeeded`；失败进入 `rolling-back`，验证恢复成功后为 `rolled-back`，无法恢复为 `repair-required`；切换前失败为 `failed`。fast journal 保留受管文件快照路径及目标/旧文件清单，恢复流程据此还原旧版并保持原服务运行状态。完整 Maintenance 路径仍使用既有 `backing-up` 和完整程序快照事务。状态保存 attempt、目标与前一版本、服务原始状态、当前阶段、脱敏结果和时间。终态允许重试；`stopping`、`migrating`、`switching`、`verifying`、`rolling-back`、`repair-required` 未恢复前禁止新操作。客户端替换使用同目录临时文件及旧文件备份，只有全文件替换和启动验证成功才提交，journal 恢复时先还原旧客户端。
 
 `NovoraUpdater.exe` 退出码固定为：`0` 成功；`1` 操作失败且旧版本/原服务状态已保留或恢复；`2` 恢复未完成，需人工修复；`3` 更新/维护互斥锁繁忙；`64` 参数、信任或 payload 契约无效。Windows UAC 对话框被用户拒绝时系统不会启动更新器（Shell 错误 `1223`），视为取消，不写入服务状态、不替换文件。客户端更新启动失败按失败处理，旧客户端回滚后不自动循环启动。
 
@@ -80,7 +81,7 @@ Windows 更新器、维护宿主、服务宿主和恢复脚本属于独立的 Wi
 从已完成生产构建的 Windows stage 创建旧版合并 `server` 更新包：
 
 ```powershell
-powershell -NoProfile -File packaging/windows/build-update.ps1 `
+powershell -NoProfile -File build-update.ps1 `
   -Stage artifacts/windows/stage -Output artifacts/windows-update/2.8.2 `
   -Repository PikaNova/Novora -MinimumVersion 2.8.1 `
   -NotesFile release-notes.txt -SigningKeyFile C:/release-secrets/windows-update-private.pem
@@ -128,7 +129,7 @@ stage 的 `package.json` 必须已经是目标版本；目标必须高于最低�
 
 首期应用更新只接受 `databaseMode=backward-compatible`，运行时要求 Node 24、Windows x64、更新程序版本满足 minimumUpdater。破坏性迁移或运行时不兼容必须使用专门升级流程/完整安装包。
 
-完整安装包可把应用内更新后的活动版本迁移回安装根目录。预检查先比较安装包版本与活动版本、根目录包版本，拒绝降级或无效指针；通过后，在停止服务前创建数据库保护备份并校验 PostgreSQL 主版本，然后快照受安装器管理的程序文件、活动版本指针和服务原运行状态。Inno 部署结束后清除 `active-version.json`，以新根目录程序作为活动版本，删除新旧 payload 清单之间已废弃的受管文件，恢复原服务状态并检查 HTTP 健康。失败时恢复旧程序文件、活动指针和服务状态；配置、数据库目录及学校数据保持在 `%ProgramData%/Novora`，不从备份覆盖数据库。更新目录中的旧应用版本会保留，不参与此次回退快照。不要手工删除活动指针或使用低版本安装包降级。
+完整安装包可把版本化应用更新迁移回安装根目录。预检查先比较安装包版本与活动版本、根目录包版本，拒绝降级或无效指针；通过后，在停止服务前创建数据库保护备份并校验 PostgreSQL 主版本，然后快照受安装器管理的程序文件、活动版本指针和服务原运行状态。Inno 部署结束后清除 `active-version.json`，以新根目录程序作为活动版本，删除新旧 payload 清单之间已废弃的受管文件，恢复原服务状态并检查 HTTP 健康。失败时恢复旧程序文件、活动指针和服务状态；配置、数据库目录及学校数据保持在 `%ProgramData%/Novora`，不从备份覆盖数据库。fast 更新使用根目录的原位受管文件快照，不写入版本目录指针；其快照仅在健康验证提交成功后清理。更新目录中的旧应用版本会保留，不参与此次回退快照。不要手工删除活动指针或使用低版本安装包降级。
 
 完整安装另外原子更新 `%ProgramData%/Novora/config/windows-install-state.json`，记录 `attemptId`、阶段、服务原状态、数据库保护与程序快照标记及脱敏错误；恢复记录与 journal 编号不一致时拒绝回退。阶段含预检查、数据库已保护、服务已停止、快照就绪、部署、提交/回退及终态，可区分断电/强制退出后的未完成操作。Inno 先将完整 payload 解包到程序目录下 `.novora-staging/<版本>`，部署脚本全量验证 manifest 和目标路径后逐文件切入正式目录；临时替换文件位于目标文件同目录。当前实现是逐文件部署，不是整目录原子交换；中途断电依靠旧程序快照和 journal 回退。不要把“旧目录改名、新目录再改名”视为原子交换：两个独立重命名之间存在安装根目录缺失的窗口，且中断后仍需判定哪棵目录是权威版本。
 
@@ -142,11 +143,11 @@ stage 的 `package.json` 必须已经是目标版本；目标必须高于最低�
 
 更新程序通过 `psql -X --single-transaction -v ON_ERROR_STOP=1` 执行清单指定 SQL，使用 `public.novora_windows_updates` 记录成功版本，避免中断重试重复执行。迁移文件须是事务内 SQL，不能包含 `BEGIN/COMMIT/ROLLBACK`、psql 元命令或需要事务外执行的 DDL。跨版本兼容性仍须由发布测试验证，签名不能证明 SQL 与旧业务代码兼容。
 
-完整安装的 staged deploy smoke：`pwsh -NoProfile -File packaging/windows/smoke-staged-deploy.ps1`。验证整份 manifest 预检、已有文件替换、缺失文件拒绝与路径穿越拒绝，不访问真实安装目录或服务。
+完整安装的 staged deploy smoke：`pwsh -NoProfile -File smoke-staged-deploy.ps1`。验证整份 manifest 预检、已有文件替换、缺失文件拒绝与路径穿越拒绝，不访问真实安装目录或服务。
 
 备份名为 `novora-before-update-*.dump`，先写 `.partial`，pg_dump 成功且 pg_restore --list 通过才提交。保护备份与恢复前保护备份一样不参与普通保留数量清理。需要足够备份空间；首期固定最低检查为应用盘 5 GB、备份盘 1 GB，不能保证所有大型数据库空间足够，实际写入失败将中止更新。
 
-更新/备份/恢复/安装共用 `Global\Novora.DatabaseMaintenance` 排他锁。数据库连接必须指向安装器管理的本机 `novora` 库，明确拒绝本机 5432 实例。应用更新在预检、备份和 SQL 迁移前用限时 `psql` 查询实际角色、端口和 `DataRoot\postgres-data`，避免配置端口误连到本机另一套 PostgreSQL。更新一般不停止 PostgreSQL。
+application-fast、完整 Maintenance、备份和恢复共用 `Global\Novora.DatabaseMaintenance` 排他锁。两种应用更新都会用限时 `psql` 查询实际角色、端口和 `DataRoot\postgres-data`，避免误连到本机另一套 PostgreSQL；application-fast 不创建数据库保护备份、不停止 PostgreSQL。只有完整 Maintenance 事务创建 `novora-before-update-*.dump` 保护备份。
 
 新版启动或健康失败时恢复上一应用指向，再启动验证；数据库保持兼容迁移后的状态，不自动用备份覆盖可能已产生的新数据。旧版也无法恢复时显示 `repair-required`，保留应用、状态与保护备份。
 
@@ -166,8 +167,8 @@ stage 的 `package.json` 必须已经是目标版本；目标必须高于最低�
 ## 验证与剩余验收
 
 ```powershell
-dotnet run --project packaging/windows/Novora.Update.Tests -c Release
-pwsh -NoProfile -File packaging/windows/smoke-updates.ps1 -InstallRoot artifacts/windows-2.8.1/stage
+dotnet run --project Novora.Update.Tests -c Release
+pwsh -NoProfile -File smoke-updates.ps1 -InstallRoot artifacts/windows-2.8.1/stage
 ```
 
 核心测试覆盖作者端原始清单字节验签、无推荐不兜底、网络/超时/408/429/5xx 兜底、409及坏清单不兜底、取消、GitHub 错签名/标签不匹配、完整包下载与篡改、匿名开关/JSON/队列上限/失败重试/时限、UAC身份传递，以及签名篡改、错误密钥、降级、跨仓库、不兼容安装、ZIP 越界、配置覆盖、损坏包、备份失败、健康失败回退/重试、迁移失败、回退失败、掉电恢复和活动目录边界。真实签名打包（含 setup 元数据）→离线导入→隔离安装链同样覆盖。密钥仅为测试临时生成，打包检查后删除测试私钥。

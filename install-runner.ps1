@@ -235,7 +235,7 @@ if ($DeployStagedOnly) {
 } elseif ($RepairOnly) {
   if (-not $StagingRoot -and -not $Rollback) { throw '修复缺少暂存目录。' }
   $repairScript = Join-Path $PSScriptRoot 'repair-install.ps1'
-  $repairArguments = @('-InstallRoot', $InstallRoot, '-DataRoot', $DataRoot, '-LockAlreadyHeld')
+  $repairArguments = @('-InstallRoot', $InstallRoot, '-DataRoot', $DataRoot, '-TargetVersion', $TargetVersion, '-LockAlreadyHeld')
   if ($StagingRoot) { $repairArguments += @('-StagingRoot', $StagingRoot) }
   if ($Rollback) { $repairArguments += '-Rollback' }
   $argumentList = ($repairArguments | ForEach-Object { Quote $_ }) -join ','
@@ -291,6 +291,8 @@ function Start-Step {
       $guard += 'Assert-NovoraFullInstall ' + (Quote $InstallRoot)
       if ($TargetVersion) { $guard += ' -TargetVersion ' + (Quote $TargetVersion) }
       $guard += '; '
+    } elseif ($RepairOnly -and -not $Rollback) {
+      $guard += 'Assert-NovoraRepairVersion ' + (Quote $InstallRoot) + ' -TargetVersion ' + (Quote $TargetVersion) + '; '
     }
     if (-not $PrepareOnly -and -not $RepairOnly -and -not $UninstallOnly -and -not $ClearStagingOnly -and -not $QuarantineStagingOnly -and (-not $FullInstall -or $script:step -gt 0)) { $guard += 'Update-NovoraInstallJournal -DataRoot ' + (Quote $DataRoot) + ' -Phase deploying | Out-Null; ' }
   }

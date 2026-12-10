@@ -33,6 +33,8 @@ Check(EnvironmentPreflight.IsServiceRegistrationOwned($"\"{servicePgCtl}\" runse
     "PostgreSQL service registration accepts matching executable, data directory and account");
 Check(!EnvironmentPreflight.IsServiceRegistrationOwned($"\"{servicePgCtl}\" runservice -N \"NovoraPostgreSQL\" -D \"C:\\OtherPostgres\\data\" -w", @"C:\OtherPostgres\data", "LocalSystem", servicePgCtl, serviceData, "NT AUTHORITY\\NetworkService"),
     "Mismatched PostgreSQL service registration is rejected");
+Check(!EnvironmentPreflight.IsServiceRegistrationOwned(null, serviceData, "NT AUTHORITY\\NetworkService", servicePgCtl, serviceData, "NT AUTHORITY\\NetworkService"),
+    "Unreadable service registration fails closed");
 Check(EnvironmentPreflight.IsProcessOwnedByInstall(Path.Combine(serviceRoot, "runtime", "node.exe"), serviceRoot) &&
     !EnvironmentPreflight.IsProcessOwnedByInstall(Path.Combine(serviceRoot + "-old", "runtime", "node.exe"), serviceRoot),
     "Port listener ownership distinguishes current and old Novora roots");
@@ -172,6 +174,14 @@ try
     var incompatiblePlatform = new FakePlatform();
     await Reject(() => new UpdateEngine(Installation("incompatible"), incompatiblePlatform).InstallAsync(incompatibleSource, trust, default), "Incompatible release cannot start install or backup");
     Check(incompatiblePlatform.Calls.Count == 0, "Incompatible application update leaves services untouched");
+
+    var componentInstall = Installation("component-pointer-fast-gate");
+    Directory.CreateDirectory(Path.GetDirectoryName(ComponentVersionState.PathFor(componentInstall))!);
+    File.WriteAllText(ComponentVersionState.PathFor(componentInstall), "{}");
+    var componentPlatform = new FakePlatform();
+    await Reject(() => new UpdateEngine(componentInstall, componentPlatform).InstallApplicationFastAsync(valid.Source, trust, default),
+        "Fast application update refuses installations with independent Web/API pointers");
+    Check(componentPlatform.Calls.Count == 0, "Component pointer gate runs before service preflight");
     var bad = Fixture("traversal", zip => { using var writer = new StreamWriter(zip.CreateEntry("../outside.txt").Open()); writer.Write("bad"); });
     await Reject(() => Sync(() => UpdatePackage.ExtractPayload(Path.Combine(bad.Source, "payload.zip"), Path.Combine(testRoot, "extracted"), null, default)), "ZIP traversal denied before extraction");
     Check(!Directory.Exists(Path.Combine(testRoot, "extracted")), "Invalid archive leaves no files");
@@ -207,6 +217,58 @@ try
     Check(engine.ReadActive().Version == "2.8.2" && engine.ReadState()?.Phase == "succeeded", "Successful version switch persisted");
     Check(platform.Calls.SequenceEqual(new[] { "preflight", "backup", "stop", "migrate", "start", "health:2.8.2" }), "Backup precedes stop, migration precedes switch health");
     Check(File.Exists(Path.Combine(installRoot, "package.json")), "Original application retained");
+
+    platform = new FakePlatform();
+    installRoot = Installation("fast-success");
+    Directory.CreateDirectory(Path.Combine(installRoot, "dist"));
+    File.WriteAllText(Path.Combine(installRoot, "dist", "index.html"), "old-web");
+    engine = new UpdateEngine(installRoot, platform);
+    await engine.InstallApplicationFastAsync(valid.Source, trust, default, attemptId, "offline");
+    Check(engine.ReadState() is { Phase: "succeeded", AttemptId: var fastAttempt } && fastAttempt == attemptId &&
+        File.ReadAllText(Path.Combine(installRoot, "dist", "index.html")) == "test" &&
+        platform.Calls.SequenceEqual(new[] { "fast-preflight", "stop", "processes-stopped", "start", "health:2.8.2" }),
+        "Fast application update prevalidates, avoids database backup, replaces files and verifies health");
+
+    platform = new FakePlatform { FailNewHealth = true };
+    installRoot = Installation("fast-health-rollback");
+    Directory.CreateDirectory(Path.Combine(installRoot, "dist"));
+    File.WriteAllText(Path.Combine(installRoot, "dist", "index.html"), "old-web");
+    engine = new UpdateEngine(installRoot, platform);
+    await Reject(() => engine.InstallApplicationFastAsync(valid.Source, trust, default, attemptId), "Fast health failure reports rollback");
+    Check(engine.ReadState()?.Phase == "rolled-back" && File.ReadAllText(Path.Combine(installRoot, "dist", "index.html")) == "old-web" &&
+        platform.Calls.TakeLast(3).SequenceEqual(new[] { "stop", "start", "health:2.8.1" }),
+        "Fast health failure restores old files and original running state");
+
+    platform = new FakePlatform();
+    installRoot = Installation("fast-replace-rollback");
+    File.WriteAllText(Path.Combine(installRoot, "dist"), "blocks-directory-create");
+    engine = new UpdateEngine(installRoot, platform);
+    await Reject(() => engine.InstallApplicationFastAsync(valid.Source, trust, default), "Fast file deployment failure reports rollback");
+    Check(engine.ReadState()?.Phase == "rolled-back" && File.ReadAllText(Path.Combine(installRoot, "dist")) == "blocks-directory-create" &&
+        engine.ReadActive().Version == "2.8.1", "Fast deployment failure keeps the old application intact");
+
+    platform = new FakePlatform { ServiceWasRunning = false, FailNewHealth = true };
+    installRoot = Installation("fast-stopped-health");
+    Directory.CreateDirectory(Path.Combine(installRoot, "dist"));
+    File.WriteAllText(Path.Combine(installRoot, "dist", "index.html"), "old-web");
+    engine = new UpdateEngine(installRoot, platform);
+    await engine.InstallApplicationFastAsync(valid.Source, trust, default);
+    Check(engine.ReadState() is { Phase: "succeeded", ServiceWasRunning: false } && !platform.Calls.Contains("start") &&
+        File.ReadAllText(Path.Combine(installRoot, "dist", "index.html")) == "test" && platform.Calls.Contains("processes-stopped"),
+        "Fast update preserves an originally stopped Novora service");
+
+    platform = new FakePlatform { FailNewHealth = true, FailOldHealth = true };
+    installRoot = Installation("fast-repair-required");
+    Directory.CreateDirectory(Path.Combine(installRoot, "dist"));
+    File.WriteAllText(Path.Combine(installRoot, "dist", "index.html"), "old-web");
+    engine = new UpdateEngine(installRoot, platform);
+    await Reject(() => engine.InstallApplicationFastAsync(valid.Source, trust, default, attemptId), "Fast rollback failure reported for repair");
+    Check(engine.ReadState() is { Phase: "repair-required", FastSnapshotDirectory: not null, FastFiles: not null, FastPreviousFiles: not null } &&
+        Directory.Exists(engine.ReadState()!.FastSnapshotDirectory), "Fast rollback failure retains repair entry and exact snapshot metadata");
+    platform.FailOldHealth = false;
+    await engine.RecoverAsync();
+    Check(engine.ReadState()?.Phase == "rolled-back" && File.ReadAllText(Path.Combine(installRoot, "dist", "index.html")) == "old-web",
+        "Fast repair recovery restores retained old files and verifies old version");
 
     platform = new FakePlatform { ServiceWasRunning = false };
     engine = new UpdateEngine(Installation("stopped-service"), platform);
@@ -353,13 +415,15 @@ try
 }
 finally { /* Retain isolated artifacts for inspection; no installed services/databases were touched. */ }
 
-sealed class FakePlatform : IUpdatePlatform
+sealed class FakePlatform : IUpdatePlatform, IFastApplicationPlatform
 {
     public List<string> Calls { get; } = [];
     public bool FailBackup, FailNewHealth, FailOldHealth, FailMigration;
     public bool ServiceWasRunning { get; set; } = true;
     bool IUpdatePlatform.ServiceWasRunning => ServiceWasRunning;
     public Task PreflightAsync() { Calls.Add("preflight"); return Task.CompletedTask; }
+    public Task PreflightApplicationFastAsync() { Calls.Add("fast-preflight"); return Task.CompletedTask; }
+    public Task ConfirmApplicationProcessesStoppedAsync() { Calls.Add("processes-stopped"); return Task.CompletedTask; }
     public Task BackupAsync() { Calls.Add("backup"); if (FailBackup) throw new IOException("Simulated backup error"); return Task.CompletedTask; }
     public Task StopAsync() { Calls.Add("stop"); return Task.CompletedTask; }
     public Task StartAsync() { Calls.Add("start"); return Task.CompletedTask; }

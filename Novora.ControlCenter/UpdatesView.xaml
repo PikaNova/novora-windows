@@ -32,6 +32,7 @@
       <Button x:Name="CheckButton" Style="{DynamicResource PrimaryButton}" Content="检查更新" Click="Check_Click" Margin="0,0,8,8" />
       <Button x:Name="DownloadButton" Style="{DynamicResource PrimaryButton}" Content="下载更新" Click="Download_Click" IsEnabled="False" Visibility="Collapsed" Margin="0,0,8,8" />
       <Button x:Name="InstallButton" Style="{DynamicResource PrimaryButton}" Content="安装已下载更新" Click="Install_Click" IsEnabled="False" Visibility="Collapsed" Margin="0,0,8,8" />
+      <Button x:Name="LaterButton" Content="稍后安装" Click="Later_Click" IsEnabled="False" Visibility="Collapsed" Margin="0,0,8,8" />
       <Button x:Name="SetupButton" Content="下载完整安装包" Click="Setup_Click" IsEnabled="False" Visibility="Collapsed" Margin="0,0,8,8" />
       <Button x:Name="RecoverButton" Content="恢复未完成更新" Click="Recover_Click" Visibility="Collapsed" Margin="0,0,8,8" />
      </WrapPanel>

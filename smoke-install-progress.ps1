@@ -117,6 +117,16 @@ try {
   $upgradeAllowed = $true
   try { Assert-NovoraFullInstall $root -TargetVersion '2.9.0' } catch { $upgradeAllowed = $false }
   Assert $upgradeAllowed 'full installer accepts a newer installer version over the existing root package'
+  New-Item -ItemType Directory -Force -Path (Join-Path $root 'updater') | Out-Null
+  $componentState = '{"web":{"version":"2.8.5","directory":"versions/web/2.8.5"},"api":{"version":"2.8.4","directory":"versions/api/2.8.4"}}'
+  [IO.File]::WriteAllText((Join-Path $root 'updater\components.json'), $componentState)
+  $componentDowngradeRejected = $false
+  try { Assert-NovoraFullInstall $root -TargetVersion '2.8.4' } catch { $componentDowngradeRejected = $true }
+  Assert $componentDowngradeRejected 'full installer refuses downgrade against either active component version'
+  $componentUpgradeAllowed = $true
+  try { Assert-NovoraFullInstall $root -TargetVersion '2.8.5' } catch { $componentUpgradeAllowed = $false }
+  Assert $componentUpgradeAllowed 'full installer accepts a root payload at the active component version'
+  [IO.File]::Delete((Join-Path $root 'updater\components.json'))
   # Get-NovoraProductVersion reads the payload package.json, so an omitted target falls back
   # to the installer's own stamped version and never to a hard-coded release.
   Assert ((Get-NovoraProductVersion $root) -eq '2.8.2') 'product version comes from the payload package.json'

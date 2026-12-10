@@ -1,0 +1,9 @@
+artifacts/
+**/bin/
+**/obj/
+.tmp/
+.tmp-*/
+*.log
+*.user
+*.suo
+

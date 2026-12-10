@@ -224,6 +224,21 @@ static class UpdateContractTests
             Check(File.ReadAllBytes(setupPath).SequenceEqual(setupBytes), "Full setup downloaded and hash verified without execution");
             Check(handler.Requests.Single().Url == setup.Url, "Installer uses the exact author-signed Gitee URL");
         }
+        var persistentCache = Path.Combine(root, "persistent-cache");
+        var cachedRelease = full with { Source = "author" };
+        await UpdateDownloadCache.SaveReleaseAsync(cachedRelease, persistentCache, default);
+        File.Copy(setupPath, Path.Combine(persistentCache, "setup.exe"));
+        File.Copy(Path.Combine(root, "valid/source/payload.zip"), Path.Combine(persistentCache, "payload.zip"));
+        var restored = await UpdateDownloadCache.ReadAsync(persistentCache, trust, "2.8.1", "2.8.1", default);
+        Check(restored.SetupReady && restored.PayloadReady && restored.Release.Manifest.Version == "2.8.2" && restored.Release.Source == "author",
+            "Persistent package and setup cache re-verify the signed manifest and hashes");
+        File.WriteAllBytes(Path.Combine(persistentCache, "setup.exe"), setupBytes.Select(x => (byte)(x ^ 1)).ToArray());
+        await Reject(() => UpdateDownloadCache.ReadAsync(persistentCache, trust, "2.8.1", "2.8.1", default),
+            "Persistent setup cache rejects a mismatched installer hash");
+        File.WriteAllBytes(Path.Combine(persistentCache, "setup.exe"), setupBytes);
+        File.AppendAllText(Path.Combine(persistentCache, "payload.zip"), "tampered");
+        await Reject(() => UpdateDownloadCache.ReadAsync(persistentCache, trust, "2.8.1", "2.8.1", default),
+            "Persistent package cache rejects a mismatched payload hash");
         File.Delete(setupPath);
         var mirrorManifest = manifest with { PackageUrl = "https://downloads.example.org/app.zip?download=1" };
         var mirrorBytes = JsonSerializer.SerializeToUtf8Bytes(mirrorManifest, UpdatePackage.Json);
@@ -359,6 +374,10 @@ static class UpdateContractTests
         }
         var invocation = UpdateInvocation.Parse(["--install", root, "--installation-id", passedInstallation, "--attempt-id", attempt]);
         Check(invocation.InstallationId == passedInstallation && invocation.AttemptId == attempt, "Six-argument updater invocation retains installation and attempt IDs");
+        var ackPath = Path.Combine(Path.GetTempPath(), $"client-ack-{Guid.Parse(attempt):N}.json");
+        invocation = UpdateInvocation.Parse(["--install-client", root, "--attempt-id", attempt, "--client-ack-file", ackPath]);
+        Check(invocation.Client && invocation.ClientAcknowledgment == ackPath, "Client observer binds worker acknowledgement to the attempt ID");
+        await Reject(() => Task.Run(() => UpdateInvocation.Parse(["--install-client", root, "--attempt-id", attempt, "--client-ack-file", Path.Combine(Path.GetTempPath(), "client-ack-other.json")])), "Client acknowledgement filename cannot target another attempt");
         invocation = UpdateInvocation.Parse(["--install", root, "--installation-id", passedInstallation, "--attempt-id", attempt, "--source", "github"]);
         Check(invocation.Source == "github" && UpdateInvocation.Parse(["--recover", "--installation-id", passedInstallation]).Recover, "Source and recovery consent survive UAC arguments");
         await Reject(() => { UpdateInvocation.Parse(["--install", root, "--installation-id", "../../escape"]); return Task.CompletedTask; }, "Invalid installation identifier rejected before paths");

@@ -35,6 +35,9 @@ public partial class UpdatesView : UserControl
     private bool loadingSettings;
     private UpdateTelemetry? telemetry;
     private string? setupDownload;
+    private string serverVersion = "";
+    private bool restoredCache;
+    private bool requiresFullSetup;
 
     private void ShowResult(string title, string hint, string tone = "info")
     {
@@ -104,19 +107,29 @@ public partial class UpdatesView : UserControl
     private void RefreshInstallAvailability()
     {
         var clientReady = release?.Manifest.PayloadType == UpdatePackage.ClientPayload;
-        var ready = clientReady || installationReady && CanInstallUpdateAsync is not null;
+        InstallButton.Content = clientReady ? "重启并安装客户端更新" : "重启并安装 Novora 更新";
+        LaterButton.Content = "稍后安装";
+        InstallReadinessHint.Text = requiresFullSetup
+            ? "当前安装使用独立 Web/API 组件版本，请下载并运行完整安装包完成回根升级。"
+            : "安装前需完成初始化，并确认业务服务、数据库服务运行且健康检查通过。";
+        var ready = clientReady || !requiresFullSetup && installationReady && CanInstallUpdateAsync is not null;
         InstallReadinessHint.Visibility = ready || trust is null ? Visibility.Collapsed : Visibility.Visible;
-        DownloadButton.Visibility = release is not null && downloaded is null ? Visibility.Visible : Visibility.Collapsed;
+        DownloadButton.Visibility = release is not null && downloaded is null && !restoredCache ? Visibility.Visible : Visibility.Collapsed;
         InstallButton.Visibility = downloaded is not null ? Visibility.Visible : Visibility.Collapsed;
+        LaterButton.Visibility = downloaded is not null ? Visibility.Visible : Visibility.Collapsed;
         ImportButton.IsEnabled = trust is not null && !OperationRunning;
         ClearCacheButton.IsEnabled = !OperationRunning;
         CheckButton.ToolTip = trust is null ? "需先安装带可信公钥的完整安装包。" : "优先检查作者端推荐；不可达时检查 GitHub。";
         ImportButton.ToolTip = trust is null ? "需先配置信任公钥才能验证离线包。" : "选择 .nvu 文件，校验后手动安装。";
-        InstallButton.ToolTip = release is not null && version.Length > 0 && !UpdatePackage.SupportsApplicationUpdate(release.Manifest, version) && !UpdatePackage.SupportsClientUpdate(release.Manifest, version)
+        InstallButton.ToolTip = requiresFullSetup
+            ? InstallReadinessHint.Text
+            : release is not null && version.Length > 0 && !UpdatePackage.SupportsApplicationUpdate(release.Manifest, serverVersion) && !UpdatePackage.SupportsClientUpdate(release.Manifest, version)
             ? "当前环境不满足应用包兼容要求，请使用完整安装包。"
-            : ready ? "确认后备份数据库并安装。" : InstallReadinessHint.Text;
+            : ready ? "应用更新将短暂停止 Novora 服务，不创建数据库保护备份。" : InstallReadinessHint.Text;
         InstallButton.IsEnabled = ready && trust is not null && downloaded is not null && release is not null && version.Length > 0 &&
-            (UpdatePackage.SupportsApplicationUpdate(release.Manifest, version) || UpdatePackage.SupportsClientUpdate(release.Manifest, version));
+            (clientReady || !requiresFullSetup) &&
+            (UpdatePackage.SupportsApplicationUpdate(release.Manifest, serverVersion) || UpdatePackage.SupportsClientUpdate(release.Manifest, version));
+        LaterButton.IsEnabled = downloaded is not null && release is not null;
     }
 
     private async Task<bool> RequireInstallationReadyAsync()
@@ -135,7 +148,9 @@ public partial class UpdatesView : UserControl
         try
         {
             version = UpdatePackage.ReadClientVersion(Path.Combine(Runtime.Root, "NovoraLauncher.exe"));
-            CurrentVersion.Text = version;
+            requiresFullSetup = File.Exists(ComponentVersionState.PathFor(Runtime.Root));
+            serverVersion = ComponentVersionState.Read(Runtime.Root).Api.Version;
+            CurrentVersion.Text = $"客户端 {version} · 服务端 {serverVersion}";
             var trustPath = Path.Combine(Runtime.Root, "updater", "trust.json");
             trust = File.Exists(trustPath) ? JsonSerializer.Deserialize<UpdateTrust>(File.ReadAllText(trustPath), UpdatePackage.Json) : null;
             if (trust is null || string.IsNullOrWhiteSpace(trust.PublicKeyPem)) throw new InvalidDataException("更新通道尚未启用：发布方需要配置可信签名公钥。可使用完整安装包升级。");
@@ -180,6 +195,68 @@ public partial class UpdatesView : UserControl
             UpdateBar.Visibility = Visibility.Visible; UpdateBar.IsIndeterminate = true; elapsed.Restart();
         }
         RefreshInstallAvailability();
+        RestoreCachedUpdate();
+    }
+
+    private async void RestoreCachedUpdate()
+    {
+        if (trust is null || OperationRunning || restoredCache) return;
+        restoredCache = true;
+        try
+        {
+            foreach (var kind in new[] { UpdatePackage.ServerPayload, UpdatePackage.ClientPayload })
+            {
+                var directory = Path.Combine(cache, kind, "latest");
+                if (!Directory.Exists(directory)) continue;
+                CachedUpdate cached;
+                try { cached = await UpdateDownloadCache.ReadAsync(directory, trust, version, serverVersion, CancellationToken.None); }
+                catch (Exception error) when (error is IOException or JsonException or InvalidDataException or UnauthorizedAccessException) { continue; }
+                if (!cached.PayloadReady) continue;
+                release = cached.Release;
+                downloaded = cached.Directory;
+                ReleaseNotes.Text = $"缓存更新 {release.Manifest.Version} · {SourceLabel(release.Source)}\n{release.Manifest.Notes}";
+                ReleaseNotes.Visibility = Visibility.Visible;
+                if (release.SetupDownload is not null)
+                {
+                    SetupButton.Content = "下载完整安装包";
+                    SetupButton.Visibility = Visibility.Visible;
+                    SetupButton.IsEnabled = true;
+                }
+                ShowResult("已恢复已校验更新", $"版本 {release.Manifest.Version} · 签名及文件摘要已重新验证，可稍后安装。", "success");
+                ProgressText.Text = "下载与校验已完成，Novora 服务继续运行。";
+                RefreshInstallAvailability();
+                break;
+            }
+            if (release is null)
+            {
+                var setupRoot = Path.Combine(cache, "setups");
+                if (Directory.Exists(setupRoot))
+                {
+                    foreach (var directory in Directory.EnumerateDirectories(setupRoot))
+                    {
+                        try
+                        {
+                            var cached = await UpdateDownloadCache.ReadAsync(directory, trust, version, serverVersion, CancellationToken.None);
+                            if (!cached.SetupReady) continue;
+                            release = cached.Release;
+                            setupDownload = Path.Combine(directory, "setup.exe");
+                            ReleaseNotes.Text = $"完整安装包 {release.Manifest.Version}\n{release.Manifest.Notes}";
+                            ReleaseNotes.Visibility = Visibility.Visible;
+                            SetupButton.Content = "打开已校验安装包";
+                            SetupButton.Visibility = Visibility.Visible;
+                            SetupButton.IsEnabled = true;
+                            ShowResult("已恢复已校验完整安装包", $"版本 {release.Manifest.Version} · 签名和 SHA256 已重新验证，可择时运行。", "success");
+                            break;
+                        }
+                        catch (Exception error) when (error is IOException or JsonException or InvalidDataException or UnauthorizedAccessException) { }
+                    }
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or JsonException or InvalidDataException or UnauthorizedAccessException)
+        {
+            ShowResult("缓存更新不可用", error.Message + " 可重新检查并下载。", "warning");
+        }
     }
     private static bool UpdaterRunning()
     {
@@ -243,7 +320,7 @@ public partial class UpdatesView : UserControl
     private async void Check_Click(object sender, RoutedEventArgs e) => await ExecuteAsync(async token =>
     {
         if (trust is null) return;
-        downloaded = null; release = null; InstallButton.IsEnabled = DownloadButton.IsEnabled = false;
+        downloaded = null; release = null; restoredCache = true; InstallButton.IsEnabled = DownloadButton.IsEnabled = false;
         SetupButton.Visibility = ReleaseNotes.Visibility = Visibility.Collapsed; SetupButton.IsEnabled = false;
         ReleaseNotes.Text = "";
         RefreshInstallAvailability();
@@ -256,7 +333,7 @@ public partial class UpdatesView : UserControl
         using var client = new UpdateClient();
         try
         {
-            var result = await client.CheckAsync(trust, version, token);
+            var result = await client.CheckAsync(trust, version, serverVersion, token);
             if (!result.Available || result.Release is null)
             {
                 ShowResult(result.Source == "github" ? "GitHub 未发现较新版本" : "当前没有推荐更新",
@@ -272,14 +349,20 @@ public partial class UpdatesView : UserControl
             if (release.Manifest.Setup is { } setup)
             {
                 SetupButton.Visibility = Visibility.Visible; SetupButton.IsEnabled = true;
-                if (!UpdatePackage.SupportsApplicationUpdate(release.Manifest, version) && !UpdatePackage.SupportsClientUpdate(release.Manifest, version))
+                if (requiresFullSetup && release.Manifest.PayloadType == UpdatePackage.ServerPayload)
+                    ReleaseNotes.Text += "\n当前安装使用独立 Web/API 组件版本，请使用完整安装包完成回根升级。";
+                if (!UpdatePackage.SupportsApplicationUpdate(release.Manifest, serverVersion) && !UpdatePackage.SupportsClientUpdate(release.Manifest, version))
                     ReleaseNotes.Text += "\n当前环境不满足应用包兼容条件，请下载完整安装包。";
             }
-            else if (!UpdatePackage.SupportsApplicationUpdate(release.Manifest, version) && !UpdatePackage.SupportsClientUpdate(release.Manifest, version))
+            else if (!UpdatePackage.SupportsApplicationUpdate(release.Manifest, serverVersion) && !UpdatePackage.SupportsClientUpdate(release.Manifest, version))
                 ReleaseNotes.Text += "\n当前环境不满足应用包兼容条件，请联系发布方提供完整安装包。";
-            DownloadButton.IsEnabled = UpdatePackage.SupportsApplicationUpdate(release.Manifest, version) || UpdatePackage.SupportsClientUpdate(release.Manifest, version);
+            restoredCache = false;
+            DownloadButton.IsEnabled = UpdatePackage.SupportsClientUpdate(release.Manifest, version) ||
+                !requiresFullSetup && UpdatePackage.SupportsApplicationUpdate(release.Manifest, serverVersion);
             RefreshInstallAvailability();
-            if (!DownloadButton.IsEnabled) ShowResult("需要完整安装包", "当前环境不满足应用包兼容条件，请下载完整安装包或联系发布方。", "warning");
+            if (!DownloadButton.IsEnabled) ShowResult("需要完整安装包", requiresFullSetup
+                ? "当前安装使用独立 Web/API 组件版本，请下载完整安装包完成回根升级。"
+                : "当前环境不满足应用包兼容条件，请下载完整安装包或联系发布方。", "warning");
             ProgressText.Text = DownloadButton.IsEnabled ? "发现已验签更新，可下载后择时安装。" : "请按提示使用完整安装包或联系管理员。";
         }
         catch (Exception error)
@@ -295,10 +378,11 @@ public partial class UpdatesView : UserControl
     private async void Download_Click(object sender, RoutedEventArgs e) => await ExecuteAsync(async token =>
     {
         if (release is null) return;
-        var directory = Path.Combine(cache, release.Manifest.Version);
+        var kind = release.Manifest.PayloadType == UpdatePackage.ClientPayload ? UpdatePackage.ClientPayload : UpdatePackage.ServerPayload;
+        var directory = Path.Combine(cache, kind, "latest");
         using var client = new UpdateClient();
         await client.DownloadAsync(release, directory, Progress(), token);
-        downloaded = directory; RefreshInstallAvailability();
+        downloaded = directory; restoredCache = true; RefreshInstallAvailability();
         ShowResult("下载与校验完成", "签名和 SHA256 校验通过。请在方便暂停服务时确认安装。", "success");
         ProgressText.Text = InstallButton.IsEnabled ? "下载和校验完成，业务服务继续运行。" : "下载和校验完成；请先完成初始化并确认服务健康，再安装更新。";
         if (TelemetryOptIn.IsChecked == true)
@@ -308,16 +392,23 @@ public partial class UpdatesView : UserControl
     private async void Setup_Click(object sender, RoutedEventArgs e)
     {
         if (release?.SetupDownload is not { } setup || OperationRunning) return;
+        if (setupDownload is not null && File.Exists(setupDownload))
+        {
+            Process.Start(new ProcessStartInfo("explorer.exe") { UseShellExecute = false, ArgumentList = { "/select,", setupDownload } });
+            return;
+        }
         await ExecuteAsync(async token =>
         {
-            var filename = $"Novora-Setup-{release.Manifest.Version}.exe";
-            setupDownload = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Novora", "updates", filename);
+            var setupDirectory = Path.Combine(cache, "setups", release.Manifest.Version);
+            setupDownload = Path.Combine(setupDirectory, "setup.exe");
+            await UpdateDownloadCache.SaveReleaseAsync(release, setupDirectory, token);
             Directory.CreateDirectory(Path.GetDirectoryName(setupDownload)!);
             using var client = new UpdateClient();
             await client.DownloadSetupAsync(setup, setupDownload, Progress(), token);
+            SetupButton.Content = "打开已校验安装包";
             ShowResult("完整安装包已校验", "文件所在位置已打开，请择时手动运行安装程序。", "success");
-            ProgressText.Text = File.Exists(Path.Combine(Runtime.Root, "active-version.json"))
-                ? "完整安装包下载且校验通过。此安装已切换应用版本，请使用支持活动版本迁移的完整升级流程，避免旧安装器保留旧指针。"
+            ProgressText.Text = File.Exists(Path.Combine(Runtime.Root, "active-version.json")) || requiresFullSetup
+                ? "完整安装包下载且校验通过。安装器会在完整维护事务中将版本化应用迁移回根目录，并处理原有版本指针。"
                 : "完整安装包下载且校验通过，可择时运行安装程序。";
             Process.Start(new ProcessStartInfo("explorer.exe") { UseShellExecute = false, ArgumentList = { "/select,", setupDownload } });
         });
@@ -367,42 +458,97 @@ public partial class UpdatesView : UserControl
             ShowResult("正在校验离线包", "验证发布签名和文件完整性，导入不会自动安装。");
             checkAttemptId = Guid.NewGuid().ToString();
             var directory = Path.Combine(cache, "import-" + Guid.NewGuid().ToString("N"));
+            var importedDirectory = directory;
             var progress = Progress();
-            release = await Task.Run(() => UpdateClient.ImportAsync(dialog.FileName, directory, trust, version, progress, token), token);
+            release = await Task.Run(() => UpdateClient.ImportAsync(dialog.FileName, directory, trust, version, progress, token, serverVersion), token);
+            var importCache = Path.Combine(cache, release.Manifest.PayloadType == UpdatePackage.ClientPayload ? UpdatePackage.ClientPayload : UpdatePackage.ServerPayload, "latest");
+            Directory.CreateDirectory(importCache);
+            File.Move(Path.Combine(importedDirectory, "payload.zip"), Path.Combine(importCache, "payload.zip"), true);
+            Directory.Delete(importedDirectory, true);
+            directory = importCache;
+            await UpdateDownloadCache.SaveReleaseAsync(release, directory, token);
             downloaded = directory; RefreshInstallAvailability();
             ReleaseNotes.Visibility = Visibility.Visible;
             ShowResult("离线包校验通过", $"版本 {release.Manifest.Version} · {release.Manifest.Size / 1024d / 1024:0.##} MB · 离线导入 · 请手动确认安装", "success");
-            if (!UpdatePackage.SupportsApplicationUpdate(release.Manifest, version) && !UpdatePackage.SupportsClientUpdate(release.Manifest, version))
+            if (release.SetupDownload is not null)
+            {
+                SetupButton.Content = "下载完整安装包";
+                SetupButton.Visibility = Visibility.Visible;
+                SetupButton.IsEnabled = true;
+            }
+            if (requiresFullSetup && release.Manifest.PayloadType == UpdatePackage.ServerPayload)
+            {
+                ShowResult("需要完整安装包", "此安装使用独立 Web/API 组件版本；离线应用包不能将它们迁回根目录。", "warning");
+            }
+            else if (!UpdatePackage.SupportsApplicationUpdate(release.Manifest, serverVersion) && !UpdatePackage.SupportsClientUpdate(release.Manifest, version))
                 ShowResult("离线包需要完整安装包升级", "签名已验证，但当前环境不满足应用包兼容要求。", "warning");
             ReleaseNotes.Text = $"离线更新 {release.Manifest.Version}\n{release.Manifest.Notes}";
-            ProgressText.Text = !(UpdatePackage.SupportsApplicationUpdate(release.Manifest, version) || UpdatePackage.SupportsClientUpdate(release.Manifest, version))
+            if (requiresFullSetup && release.Manifest.PayloadType == UpdatePackage.ServerPayload)
+                ReleaseNotes.Text += "\n当前安装使用独立 Web/API 组件版本，请使用完整安装包完成回根升级。";
+            ProgressText.Text = requiresFullSetup && release.Manifest.PayloadType == UpdatePackage.ServerPayload
+                ? "请使用此发布附带的完整安装包完成 Web/API 组件版本迁移。"
+                : !(UpdatePackage.SupportsApplicationUpdate(release.Manifest, serverVersion) || UpdatePackage.SupportsClientUpdate(release.Manifest, version))
                 ? "离线包已验签，但当前环境不满足应用包兼容要求，请使用完整安装包。"
                 : InstallButton.IsEnabled ? "离线包签名和完整性校验通过，可安装。" : "离线包已校验；请先完成初始化并确认服务健康，再安装更新。";
             await ReportEventAsync(new(Guid.NewGuid().ToString(), GetInstallationId(), checkAttemptId, "verified", version, release.Manifest.Version, Source: "offline"));
+            restoredCache = true;
         });
     }
     private async void Install_Click(object sender, RoutedEventArgs e)
     {
         if (downloaded is null || release is null || OperationRunning) return;
+        if (release.Manifest.PayloadType == UpdatePackage.ClientPayload)
+        {
+            var clientVersion = release.Manifest.Version;
+            var clientPrompt = $"重启并安装客户端 {clientVersion}？\n\n控制中心和托盘会退出，独立更新器窗口会持续显示进度，并在完成后重新启动它们；Novora 业务服务和 PostgreSQL 保持运行。";
+            if (MessageBox.Show(Window.GetWindow(this), clientPrompt, "Novora 软件更新", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+            { ShowResult("已取消安装", "已校验的更新包仍保留，可稍后安装。", "warning"); return; }
+            var clientArguments = new[] { "--install-client", downloaded, "--parent-pid", Environment.ProcessId.ToString(), "--restart-launcher", Path.Combine(Runtime.Root, "NovoraLauncher.exe"), "--restart-tray", Path.Combine(Runtime.Root, "tray", "NovoraTray.exe") };
+            try
+            {
+                await RunUpdaterAsync(clientArguments, clientUpdate: true);
+                ShowResult("客户端更新已启动", "独立更新器窗口将持续显示进度；控制中心和托盘会在完成后重新启动。", "success");
+                ProgressText.Text = "客户端更新进行中，请查看独立更新器窗口。";
+                downloaded = null; release = null;
+                RefreshInstallAvailability();
+            }
+            catch (Exception error)
+            {
+                ShowResult("客户端更新未启动", error.Message, "error");
+            }
+            return;
+        }
         await ExecuteAsync(async _ =>
         {
             item = "检查初始化状态与服务健康";
-            var clientUpdate = release.Manifest.PayloadType == UpdatePackage.ClientPayload;
-            if (!clientUpdate && !await RequireInstallationReadyAsync()) return;
-            var prompt = clientUpdate
-                ? $"安装客户端 {release.Manifest.Version}？\n\n控制中心和托盘会退出，独立更新器替换客户端文件后重新启动；Novora 服务和 PostgreSQL 保持运行。"
-                : $"安装 {release.Manifest.Version}？\n\n将先创建数据库保护备份，再暂停业务服务。迁移仅允许与上一版兼容的变更。安装阶段不能强制取消。";
+            if (!await RequireInstallationReadyAsync()) return;
+            var prompt = $"重启并安装 Novora {release.Manifest.Version}？\n\n独立更新窗口会持续显示进度；控制中心和托盘会退出，完成后重新启动。业务服务会短暂停止并恢复原运行状态，PostgreSQL 保持运行。安装阶段不能强制取消。";
             if (MessageBox.Show(Window.GetWindow(this), prompt, "Novora 软件更新", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
             { ShowResult("已取消安装", "已校验的更新包仍保留，可稍后安装。", "warning"); ProgressText.Text = ""; return; }
-            if (!clientUpdate && !await RequireInstallationReadyAsync()) return;
-            var installArguments = clientUpdate
-                ? new[] { "--install-client", downloaded, "--parent-pid", Environment.ProcessId.ToString(), "--restart-launcher", Path.Combine(Runtime.Root, "NovoraLauncher.exe"), "--restart-tray", Path.Combine(Runtime.Root, "tray", "NovoraTray.exe") }
-                : TelemetryOptIn.IsChecked == true
-                    ? new[] { "--install", downloaded, "--installation-id", GetInstallationId(), "--attempt-id", checkAttemptId ?? Guid.NewGuid().ToString(), "--source", release.Source }
-                    : new[] { "--install", downloaded };
-            item = "等待管理员授权";
-            await RunUpdaterAsync(installArguments, clientUpdate);
+            if (!await RequireInstallationReadyAsync()) return;
+            var installArguments = TelemetryOptIn.IsChecked == true
+                ? new[] { "--application-ui", downloaded, "--installation-id", GetInstallationId(), "--attempt-id", checkAttemptId ?? Guid.NewGuid().ToString(), "--source", release.Source, "--restart-launcher", Path.Combine(Runtime.Root, "NovoraLauncher.exe"), "--restart-tray", Path.Combine(Runtime.Root, "tray", "NovoraTray.exe") }
+                : new[] { "--application-ui", downloaded, "--restart-launcher", Path.Combine(Runtime.Root, "NovoraLauncher.exe"), "--restart-tray", Path.Combine(Runtime.Root, "tray", "NovoraTray.exe") };
+            try
+            {
+                await RunUpdaterAsync(installArguments, applicationUpdate: true);
+                ShowResult("应用更新已启动", "独立更新器窗口将持续显示进度；服务端和客户端会在完成后恢复。", "success");
+                ProgressText.Text = "应用更新进行中，请查看独立更新器窗口。";
+                downloaded = null; release = null;
+                RefreshInstallAvailability();
+            }
+            catch (Exception error)
+            {
+                ShowResult("应用更新未启动", error.Message, "error");
+            }
         }, install: true);
+    }
+
+    private void Later_Click(object sender, RoutedEventArgs e)
+    {
+        if (downloaded is null || release is null) return;
+        ShowResult("已保留下载更新", $"版本 {release.Manifest.Version} 已通过签名和完整性校验。关闭此页面后可在软件更新中继续，{(release.Manifest.PayloadType == UpdatePackage.ClientPayload ? "安装时控制中心和托盘将退出并重新启动" : "安装时控制中心和托盘将退出并重新启动，业务服务短暂停止后恢复")}。", "success");
+        ProgressText.Text = "已选择稍后安装；当前服务继续运行。";
     }
     private async void Recover_Click(object sender, RoutedEventArgs e)
     {
@@ -416,14 +562,14 @@ public partial class UpdatesView : UserControl
             ? new[] { "--recover", "--installation-id", GetInstallationId() } : new[] { "--recover" };
         await ExecuteAsync(_ => RunUpdaterAsync(recoverArguments, clientNeedsRecovery), install: true);
     }
-    private async Task RunUpdaterAsync(string[] arguments, bool clientUpdate = false)
+    private async Task RunUpdaterAsync(string[] arguments, bool clientUpdate = false, bool applicationUpdate = false)
     {
         var path = Path.Combine(Runtime.Root, "updater", "NovoraUpdater.exe");
         if (!File.Exists(path)) throw new FileNotFoundException("缺少更新程序，请使用完整安装包。", path);
-        if (clientUpdate)
+        if (clientUpdate || applicationUpdate)
         {
             var observer = new ProcessStartInfo(path) { UseShellExecute = true, WorkingDirectory = Runtime.Root };
-            observer.ArgumentList.Add("--client-ui");
+            observer.ArgumentList.Add(clientUpdate ? "--client-ui" : "--application-ui");
             foreach (var argument in arguments) observer.ArgumentList.Add(argument);
             Process.Start(observer);
             return;

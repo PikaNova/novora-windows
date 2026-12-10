@@ -236,6 +236,37 @@ function Assert-NovoraFullInstall {
     if (-not $package.version -or $package.version -notmatch '^\d+\.\d+\.\d+$') { throw '无法识别已有安装版本，未覆盖文件。' }
     if ([Version]$package.version -gt [Version]$TargetVersion) { throw '现有应用版本高于此完整安装包，禁止降级。未覆盖文件。' }
   }
+  $componentsPath = Join-Path $InstallRoot 'updater\components.json'
+  if (Test-Path -LiteralPath $componentsPath -PathType Leaf) {
+    try { $components = [IO.File]::ReadAllText($componentsPath) | ConvertFrom-Json }
+    catch { throw '业务组件版本状态损坏，完整安装未覆盖文件。' }
+    foreach ($name in @('web', 'api')) {
+      $component = $components.$name
+      if (-not $component -or $component.version -notmatch '^\d+\.\d+\.\d+$') { throw '业务组件版本状态无效，完整安装未覆盖文件。' }
+      $directory = ([string]$component.directory).Replace('\', '/')
+      if ($directory -notin @('.', ('versions/' + $component.version), ('versions/' + $name + '/' + $component.version))) { throw '业务组件版本目录无效，完整安装未覆盖文件。' }
+      if ([Version]$component.version -gt [Version]$TargetVersion) { throw "$name 组件版本高于此完整安装包，禁止降级。未覆盖文件。" }
+    }
+  }
+}
+
+function Assert-NovoraRepairVersion {
+  param([string]$InstallRoot, [string]$TargetVersion)
+  if (-not $TargetVersion -or $TargetVersion -notmatch '^\d+\.\d+\.\d+$') { throw '修复包未注入有效产品版本，未覆盖文件。' }
+  $activeVersion = Get-NovoraProductVersion $InstallRoot
+  if (-not $activeVersion) { throw '无法识别现有安装版本，未执行修复。' }
+  if ([Version]$activeVersion -ne [Version]$TargetVersion) { throw '修复包版本必须与当前活动应用版本完全一致；请使用匹配版本的完整安装包。' }
+  $componentsPath = Join-Path $InstallRoot 'updater\components.json'
+  if (Test-Path -LiteralPath $componentsPath -PathType Leaf) {
+    try { $components = [IO.File]::ReadAllText($componentsPath) | ConvertFrom-Json }
+    catch { throw '业务组件版本状态损坏，未执行修复。' }
+    foreach ($name in @('web', 'api')) {
+      $component = $components.$name
+      if (-not $component -or $component.version -notmatch '^\d+\.\d+\.\d+$') { throw '业务组件版本状态与修复包不兼容，未执行修复。' }
+      $directory = ([string]$component.directory).Replace('\', '/')
+      if ($directory -notin @('.', ('versions/' + $component.version), ('versions/' + $name + '/' + $component.version))) { throw '业务组件版本目录无效，未执行修复。' }
+    }
+  }
 }
 
 function Enter-NovoraMaintenance {

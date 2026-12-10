@@ -1,12 +1,13 @@
 using System.Diagnostics;
 using System.Drawing;
+using System.IO.Pipes;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Text;
 using System.Text.Json;
-using Novora.Update;
 using Novora.Ui;
 using Novora.Tray;
+using Novora.Update;
 
 internal static class Program
 {
@@ -24,6 +25,7 @@ internal static class Program
 
 sealed class TrayApplicationContext : ApplicationContext
 {
+    private readonly CancellationTokenSource updateExitLifetime = new();
     private readonly NotifyIcon icon;
     private readonly TrayMenuItem stateItem;
     private readonly TrayMenuItem serviceStart;
@@ -78,6 +80,28 @@ sealed class TrayApplicationContext : ApplicationContext
         timer.Tick += async (_, _) => { await RefreshStatusAsync(); await CheckScheduledUpdateAsync(); };
         timer.Start();
         _ = RefreshStatusAsync();
+        _ = ListenForUpdateExitAsync();
+    }
+
+    private async Task ListenForUpdateExitAsync()
+    {
+        while (!updateExitLifetime.IsCancellationRequested)
+        {
+            try
+            {
+                using var server = new NamedPipeServerStream(ClientUpdateIpc.PipeName("Tray"), PipeDirection.In, 1,
+                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                await server.WaitForConnectionAsync(updateExitLifetime.Token);
+                using var reader = new StreamReader(server);
+                if ((await reader.ReadLineAsync(updateExitLifetime.Token)) == ClientUpdateIpc.ExitForUpdate)
+                {
+                    ExitThread();
+                    return;
+                }
+            }
+            catch (OperationCanceledException) when (updateExitLifetime.IsCancellationRequested) { return; }
+            catch (IOException) { await Task.Delay(200, updateExitLifetime.Token); }
+        }
     }
 
     private void LaunchWinUi(string mode)
@@ -426,7 +450,7 @@ sealed class TrayApplicationContext : ApplicationContext
     private static void OpenFolder(string path) { Directory.CreateDirectory(path); OpenUrl(path); }
     private static void OpenUrl(string target) { try { Process.Start(new ProcessStartInfo(target) { UseShellExecute = true }); } catch (Exception exception) { MessageBox.Show(exception.Message, "Novora"); } }
     private void ShowToast(string title, string text) => icon.ShowBalloonTip(3000, title, text, ToolTipIcon.Info);
-    protected override void ExitThreadCore() { exiting = true; timer.Stop(); timer.Dispose(); icon.Visible = false; icon.ContextMenuStrip?.Dispose(); icon.Dispose(); http.Dispose(); base.ExitThreadCore(); }
+    protected override void ExitThreadCore() { exiting = true; updateExitLifetime.Cancel(); timer.Stop(); timer.Dispose(); icon.Visible = false; icon.ContextMenuStrip?.Dispose(); icon.Dispose(); http.Dispose(); updateExitLifetime.Dispose(); base.ExitThreadCore(); }
     private sealed record HealthResponse(bool Ok, string? Version);
 }
 

@@ -165,39 +165,11 @@ public sealed class UpdateClient : IDisposable
 
     public async Task DownloadSetupAsync(SetupAsset setup, string destination, IProgress<UpdateProgress> progress, CancellationToken token)
     {
-        UpdatePackage.ValidateDownloadUrl(setup.Url);
-        var partial = destination + ".partial";
-        if (File.Exists(partial)) File.Delete(partial);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromMinutes(30));
-        try
-        {
-            using var response = await http.GetAsync(setup.Url, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
-            response.EnsureSuccessStatusCode();
-            if (response.Content.Headers.ContentLength is long length && length != setup.Size) throw new InvalidDataException("完整安装包长度与签名清单不符。");
-            await using (var input = await response.Content.ReadAsStreamAsync(deadline.Token))
-            await using (var output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write, FileShare.None, 128 * 1024, true))
-            {
-                var buffer = new byte[128 * 1024]; long written = 0; int count;
-                var report = System.Diagnostics.Stopwatch.StartNew();
-                while ((count = await input.ReadAsync(buffer, deadline.Token)) > 0)
-                {
-                    written += count;
-                    if (written > setup.Size) throw new InvalidDataException("完整安装包超出签名清单声明大小。");
-                    await output.WriteAsync(buffer.AsMemory(0, count), deadline.Token);
-                    if (report.ElapsedMilliseconds >= 200) { progress.Report(new("正在下载完整安装包", written, setup.Size)); report.Restart(); }
-                }
-                if (written != setup.Size) throw new InvalidDataException("完整安装包下载不完整。");
-            }
-            progress.Report(new("正在校验完整安装包"));
-            await using (var file = File.OpenRead(partial))
-            {
-                var hash = Convert.ToHexString(await SHA256.HashDataAsync(file, deadline.Token));
-                if (!hash.Equals(setup.Sha256, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("完整安装包 SHA256 校验失败。");
-            }
-            File.Move(partial, destination, true);
-        }
-        catch { if (File.Exists(partial)) File.Delete(partial); throw; }
+        await DownloadFileAsync(setup.Url, destination, setup.Size,
+            path => UpdateDownloadCache.VerifySetupAsync(path, setup, deadline.Token),
+            "完整安装包", progress, deadline.Token);
     }
 
     private static bool IsStableVersion(string? value) => value is not null && value.Length <= 32 &&
@@ -205,58 +177,79 @@ public sealed class UpdateClient : IDisposable
 
     public async Task DownloadAsync(VerifiedRelease release, string directory, IProgress<UpdateProgress> progress, CancellationToken token)
     {
-        UpdatePackage.ValidateDownloadUrl(release.PackageDownloadUrl);
-        Directory.CreateDirectory(directory);
-        await File.WriteAllBytesAsync(Path.Combine(directory, "release-manifest.json"), release.ManifestBytes, token);
-        await File.WriteAllBytesAsync(Path.Combine(directory, "release-manifest.sig"), release.Signature, token);
-        var path = Path.Combine(directory, "payload.zip");
-        var partial = path + ".partial";
-        var offset = File.Exists(partial) ? new FileInfo(partial).Length : 0;
-        if (offset > release.Manifest.Size) { File.Delete(partial); offset = 0; }
-        if (offset == release.Manifest.Size)
+        await UpdateDownloadCache.SaveReleaseAsync(release, directory, token);
+        await DownloadFileAsync(release.PackageDownloadUrl, Path.Combine(directory, "payload.zip"), release.Manifest.Size,
+            path => UpdatePackage.VerifyPayloadAsync(path, release.Manifest, token), "应用更新", progress, token);
+    }
+
+    private async Task DownloadFileAsync(string url, string destination, long size, Func<string, Task> verify,
+        string label, IProgress<UpdateProgress> progress, CancellationToken token)
+    {
+        UpdatePackage.ValidateDownloadUrl(url);
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(destination))!);
+        if (File.Exists(destination))
         {
+            progress.Report(new("正在校验已下载的" + label));
+            try { await verify(destination); progress.Report(new("下载缓存完整性校验通过", size, size)); return; }
+            catch (InvalidDataException) { File.Delete(destination); }
+        }
+        var partial = destination + ".partial";
+        var offset = File.Exists(partial) ? new FileInfo(partial).Length : 0;
+        if (offset > size) { File.Delete(partial); offset = 0; }
+        if (offset == size)
+        {
+            progress.Report(new("正在校验已下载的" + label));
             try
             {
-                await UpdatePackage.VerifyPayloadAsync(partial, release.Manifest, token);
-                File.Move(partial, path, true);
-                progress.Report(new("下载缓存完整性校验通过", offset, offset));
+                await verify(partial);
+                File.Move(partial, destination, true);
+                progress.Report(new("下载缓存完整性校验通过", size, size));
                 return;
             }
             catch (InvalidDataException) { File.Delete(partial); offset = 0; }
         }
-        using var request = new HttpRequestMessage(HttpMethod.Get, release.PackageDownloadUrl);
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
         if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         response.EnsureSuccessStatusCode();
-        if (offset > 0 && response.StatusCode == System.Net.HttpStatusCode.PartialContent)
+        if (response.StatusCode == System.Net.HttpStatusCode.PartialContent)
         {
-            if (response.Content.Headers.ContentRange?.From != offset || response.Content.Headers.ContentRange?.Length != release.Manifest.Size)
+            if (response.Content.Headers.ContentRange?.From != offset || response.Content.Headers.ContentRange?.Length != size)
                 throw new InvalidDataException("下载续传范围不匹配。");
         }
-        else offset = 0;
-        await using (var output = new FileStream(partial, offset > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, true))
-        await using (var input = await response.Content.ReadAsStreamAsync(token))
+        else offset = 0; // A server without Range support safely restarts the file.
+        if (response.Content.Headers.ContentLength is long length && length != size - offset)
+            throw new InvalidDataException("下载长度与签名清单不符。");
+        try
         {
-            var buffer = new byte[128 * 1024];
-            var current = offset;
-            int count;
-            var report = System.Diagnostics.Stopwatch.StartNew();
-            while ((count = await input.ReadAsync(buffer, token)) > 0)
+            await using (var output = new FileStream(partial, offset > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 128 * 1024, true))
+            await using (var input = await response.Content.ReadAsStreamAsync(token))
             {
-                current += count;
-                if (current > release.Manifest.Size) throw new InvalidDataException("下载超过签名清单声明的大小。");
-                await output.WriteAsync(buffer.AsMemory(0, count), token);
-                if (report.ElapsedMilliseconds >= 200) { progress.Report(new("正在下载应用更新", current, release.Manifest.Size)); report.Restart(); }
+                var buffer = new byte[128 * 1024];
+                var current = offset;
+                int count;
+                var report = System.Diagnostics.Stopwatch.StartNew();
+                progress.Report(new("正在下载" + label, current, size));
+                while ((count = await input.ReadAsync(buffer, token)) > 0)
+                {
+                    current += count;
+                    if (current > size) throw new InvalidDataException("下载超过签名清单声明的大小。");
+                    await output.WriteAsync(buffer.AsMemory(0, count), token);
+                    if (report.ElapsedMilliseconds >= 200) { progress.Report(new("正在下载" + label, current, size)); report.Restart(); }
+                }
+                if (current != size) throw new IOException("下载连接提前结束，已保留进度，可继续下载。");
+                progress.Report(new("正在下载" + label, current, size));
             }
+            progress.Report(new("正在校验" + label));
+            await verify(partial);
+            File.Move(partial, destination, true);
         }
-        progress.Report(new("正在校验下载文件"));
-        try { await UpdatePackage.VerifyPayloadAsync(partial, release.Manifest, token); }
-        catch (InvalidDataException) { File.Delete(partial); throw; }
-        File.Move(partial, path, true);
+        catch (InvalidDataException) { if (File.Exists(partial)) File.Delete(partial); throw; }
+        // Cancellation, network and disk errors keep the partial file for the next download.
     }
 
     public static async Task<VerifiedRelease> ImportAsync(string bundle, string directory, UpdateTrust trust, string currentVersion,
-        IProgress<UpdateProgress> progress, CancellationToken token)
+        IProgress<UpdateProgress> progress, CancellationToken token, string? serverVersion = null)
     {
         using var zip = ZipFile.OpenRead(bundle);
         if (zip.Entries.Count != 3) throw new InvalidDataException("离线更新包应包含清单、签名和应用压缩包。");
@@ -277,7 +270,10 @@ public sealed class UpdateClient : IDisposable
         }
         var bytes = await Read(Entry("release-manifest.json", 64 * 1024));
         var signature = await Read(Entry("release-manifest.sig", 1024));
-        var manifest = UpdatePackage.VerifyManifest(bytes, signature, trust, currentVersion);
+        var manifest = UpdatePackage.VerifyManifest(bytes, signature, trust, currentVersion, requireNewer: false);
+        var installedVersion = manifest.PayloadType == UpdatePackage.ClientPayload ? currentVersion : serverVersion ?? currentVersion;
+        if (UpdatePackage.ParseVersion(manifest.Version) <= UpdatePackage.ParseVersion(installedVersion))
+            throw new InvalidDataException("该离线包不是当前安装版本的较新版本。");
         Directory.CreateDirectory(directory);
         await File.WriteAllBytesAsync(Path.Combine(directory, "release-manifest.json"), bytes, token);
         await File.WriteAllBytesAsync(Path.Combine(directory, "release-manifest.sig"), signature, token);
