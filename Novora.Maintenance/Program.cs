@@ -294,7 +294,9 @@ internal sealed class MaintenanceOperation : IDisposable
             return;
         }
         var stageElapsed = CurrentStageElapsedSeconds;
-        if (Status == "running" && StageTimeoutSeconds > 0 && stageElapsed >= StageTimeoutSeconds)
+        // The worker enforces its own stage deadline and reports/rolls back failures.
+        // Allow it to unwind before the host's watchdog terminates the entire runner.
+        if (Status == "running" && StageTimeoutSeconds > 0 && stageElapsed >= StageTimeoutSeconds + 15)
         {
             TerminateAfterTimeout($"维护阶段“{Item}”超过 {StageTimeoutSeconds} 秒上限，已请求结束进程树。");
             return;

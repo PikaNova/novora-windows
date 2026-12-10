@@ -425,9 +425,8 @@ function Invoke-NovoraPowerShellScript {
         if (-not (Stop-NovoraProcessTree -ProcessId $child.Id)) { throw "脚本 $FilePath 的整棵进程树未退出，维护锁保持占用。" }
         throw "脚本超过 $TimeoutSeconds 秒仍未完成，已停止等待：$FilePath"
       }
-      if ($script:NovoraItem) {
-        Write-NovoraProgress -Stage $script:NovoraStage -Item $script:NovoraItem -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds) -TimeoutSeconds $TimeoutSeconds
-      }
+      # The child owns the shared progress snapshot. A parent heartbeat would
+      # overwrite its current stage, deadline and measured file/byte progress.
     }
     if ($child.ExitCode -ne 0) {
       $detail = ''
@@ -503,14 +502,23 @@ function Get-NovoraPostgresMajorFromVersionOutput([string]$Output) {
 
 function Wait-NovoraService {
   param([string]$Name, [string]$State, [string]$Stage, [string]$Item, [int]$TimeoutSeconds = 45)
+  # pg_ctl's Windows service may wait up to 60 seconds for the postmaster.
+  # Leave room for that shutdown and SCM convergence; never skip SCM confirmation.
+  if ($Name -eq 'NovoraPostgreSQL' -and $State -eq 'Stopped' -and $TimeoutSeconds -le 45) { $TimeoutSeconds = 120 }
   $watch = [Diagnostics.Stopwatch]::StartNew()
+  $lastStatus = ''
   do {
-    Write-NovoraProgress -Stage $Stage -Item $Item -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds) -TimeoutSeconds $TimeoutSeconds
     $service = Get-Service -Name $Name -ErrorAction Stop
+    # Explicitly refresh the ServiceController instead of trusting a cached Status.
+    if ($service.PSObject.Methods['Refresh']) { $service.Refresh() }
+    $lastStatus = $service.Status.ToString()
+    Write-NovoraProgress -Stage $Stage -Item $Item -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds) -TimeoutSeconds $TimeoutSeconds -Message ("$Name : $lastStatus")
     if ($service.Status.ToString() -eq $State) { return }
     Start-Sleep -Milliseconds 500
   } while ($watch.Elapsed.TotalSeconds -lt $TimeoutSeconds)
-  throw "$Name 未能在 $TimeoutSeconds 秒内进入 $State 状态。"
+  $registration = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction SilentlyContinue
+  $detail = if ($registration) { "SCM=$($registration.State), PID=$($registration.ProcessId), CheckPoint=$($registration.CheckPoint), WaitHint=$($registration.WaitHint), ExitCode=$($registration.ExitCode)" } else { "最后状态=$lastStatus" }
+  throw "$Name 未能在 $TimeoutSeconds 秒内进入 $State 状态（$detail）。"
 }
 
 function Wait-NovoraHealth {
