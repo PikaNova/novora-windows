@@ -14,6 +14,8 @@ The source checkout must contain `package.json` and `package-lock.json`; `dist/`
 
 `NOVORA_SOURCE_ROOT` may be set instead of passing `-SourceRoot`.
 
+The complete packaging, signing, release and troubleshooting flow is in [docs/PACKAGING.md](docs/PACKAGING.md).
+
 ### GitHub test builds
 
 Run the **Build Windows test installer** workflow manually to package the latest `PikaNova/Novora-future` `main` (or another ref) on a GitHub Windows runner. The installer and `build-info.json` are uploaded as a workflow artifact for 14 days; this workflow does not create releases or sign production updates. It needs a `NOVORA_SOURCE_TOKEN` repository secret: a fine-grained PAT with `Contents: Read` on `PikaNova/Novora-future`.
