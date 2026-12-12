@@ -25,6 +25,12 @@ static class UpdateContractTests
     public static async Task RunAsync(ReleaseManifest manifest, byte[] bytes, byte[] signature, RSA rsa, string root)
     {
         var trust = new UpdateTrust("PikaNova/Novora", rsa.ExportSubjectPublicKeyInfoPem(), "https://update.pikachu2026.space");
+        UpdatePackage.ValidateTrust(trust with { GithubMirrors = [new GitHubMirror("test-mirror", "https://mirror.example/{url}")] });
+        Check(UpdatePackage.GetGitHubMirrors(trust).Count == UpdatePackage.DefaultGitHubMirrors.Count,
+            "Default GitHub mirror list remains available when trust config omits overrides");
+        await Reject(() => Task.Run(() => UpdatePackage.ValidateTrust(trust with
+            { GithubMirrors = [new GitHubMirror("bad", "http://mirror.example/{url}")] })),
+            "Insecure GitHub mirror template is rejected");
         var webTarget = manifest with { PayloadType = UpdatePackage.WebPayload, NodeMajor = 0, DatabaseMode = "none",
             Requires = [new ComponentRequirement(UpdatePackage.ApiPayload, "2.8.2", "2.8.4")] };
         var apiTarget = manifest with { PayloadType = UpdatePackage.ApiPayload,

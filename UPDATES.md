@@ -4,12 +4,12 @@
 
 ## 已实现的边界
 
-应用包和完整安装包下载地址分别读取作者端签名清单中的 `packageUrl` 与 `setup.url`，支持 Gitee、自有下载站等 HTTPS 地址（允许查询参数，拒绝用户凭据和 URL 片段）。客户端不限定下载域名，仍验证发行签名、实际文件大小和 SHA256；GitHub 仅保留为作者端不可达时的清单查询兜底。更换下载地址后必须重新签名并在作者端导入、发布推荐，不能直接修改已签名清单。
+应用包和完整安装包下载地址分别读取作者端签名清单中的 `packageUrl` 与 `setup.url`，支持 Gitee、自有下载站等 HTTPS 地址（允许查询参数，拒绝用户凭据和 URL 片段）。作者端通过 `downloads.packageUrl` / `downloads.setupUrl` 提供的网盘直链始终保留为首选来源；只有签名清单中的可信 GitHub Release 地址才会追加 `updater/trust.json` 中的公共镜像候选。下载前并发测速可用来源，失败时按测速顺序切换，最终仍验证发行签名、实际文件大小和 SHA256。GitHub 仅保留为作者端不可达时的清单查询兜底。更换下载地址后必须重新签名并在作者端导入、发布推荐，不能直接修改已签名清单。
 
 构建时通过 `build-update.ps1 -PackageUrl <应用包HTTPS地址> -SetupFile <安装包文件> -SetupUrl <安装包HTTPS地址>` 写入地址。直接运行打包器时在参数末尾追加 `--package-url <应用包HTTPS地址>`；省略应用包地址时保留原有 GitHub 发布路径默认值。
 
 - 普通 Windows 设置页提供检查、下载、取消下载/检查、离线导入、安装、未完成更新恢复、最近 50 条结果、下载缓存清理及默认关闭的匿名统计开关。只有用户主动开启后才会发送统计。初始化向导不嵌入更新入口。
-- 下载/检查/导入均不停止业务服务。下载按字节显示真实进度，支持经 Content-Range 验证的续传；安装和未知耗时阶段显示项目与等待时间。
+- 下载/检查/导入均不停止业务服务。下载按字节显示真实进度、实际来源和速度，支持经 Content-Range 验证的续传；安装和未知耗时阶段显示项目与等待时间。
 - 独立提权 `updater/NovoraUpdater.exe` 为普通兼容服务端更新提供 application-fast：更新包在服务运行时完成签名、大小、SHA256 和 payload 校验及暂存；预检安装路径、服务归属、空间和文件占用后，仅短停 Novora，确认本安装目录 Node/ServiceHost 已退出，PostgreSQL 保持运行。它快照并逐文件替换受管应用文件（不含 updater、配置、运行时或 PostgreSQL），只执行清单声明的向后兼容迁移，再启动服务验证 `/api/health` 的实际版本。失败恢复旧文件和原服务状态；恢复失败保留 repair-required 快照；成功后的暂存清理失败只记录后台清理，不改变成功结果。
 - 现有 `--install` 完整 Maintenance 事务继续保留给 runtime/full setup、repair、recovery、破坏性迁移和需要人工修复的情况，继续执行数据库保护备份和完整恢复流程。带 `updater/components.json` 的独立 Web/API 版本安装会阻断 application-fast，须使用完整安装包迁移回根目录应用布局。
 - 签名清单采用 RSA（至少 2048 位）/SHA256/PKCS#1，公钥来自安装目录内管理员维护的 `updater/trust.json`。信任配置缺失、仓库/作者端地址或公钥无效时禁用检查、下载和离线导入/安装；离线包同样必须验证签名。

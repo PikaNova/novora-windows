@@ -17,6 +17,7 @@ public sealed record VerifiedRelease(ReleaseManifest Manifest, byte[] ManifestBy
 public sealed record UpdateCheckResult(bool Available, VerifiedRelease? Release, string Source = "author");
 public sealed record UpdateEvent(string EventId, string InstallationId, string AttemptId, string Stage,
     string CurrentVersion, string? TargetVersion = null, string? ErrorCode = null, string? Source = null);
+public sealed record DownloadSource(string Name, string Url);
 
 public sealed class UpdateClient : IDisposable
 {
@@ -163,11 +164,12 @@ public sealed class UpdateClient : IDisposable
         throw new HttpRequestException($"作者端更新统计请求失败（HTTP {(int)response.StatusCode}）。");
     }
 
-    public async Task DownloadSetupAsync(SetupAsset setup, string destination, IProgress<UpdateProgress> progress, CancellationToken token)
+    public async Task DownloadSetupAsync(SetupAsset setup, string destination, IProgress<UpdateProgress> progress, CancellationToken token,
+        UpdateTrust? trust = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromMinutes(30));
-        await DownloadFileAsync(setup.Url, destination, setup.Size,
+        await DownloadFileAsync(BuildSources(setup.Url, setup.Url, false, trust), destination, setup.Size,
             path => UpdateDownloadCache.VerifySetupAsync(path, setup, deadline.Token),
             "完整安装包", progress, deadline.Token);
     }
@@ -175,17 +177,46 @@ public sealed class UpdateClient : IDisposable
     private static bool IsStableVersion(string? value) => value is not null && value.Length <= 32 &&
         Regex.IsMatch(value, @"^\d+\.\d+\.\d+$") && value.Split('.').All(x => int.TryParse(x, out _));
 
-    public async Task DownloadAsync(VerifiedRelease release, string directory, IProgress<UpdateProgress> progress, CancellationToken token)
+    public async Task DownloadAsync(VerifiedRelease release, string directory, IProgress<UpdateProgress> progress, CancellationToken token,
+        UpdateTrust? trust = null)
     {
         await UpdateDownloadCache.SaveReleaseAsync(release, directory, token);
-        await DownloadFileAsync(release.PackageDownloadUrl, Path.Combine(directory, "payload.zip"), release.Manifest.Size,
+        var signedUrl = release.Manifest.PackageUrl;
+        var selectedUrl = release.PackageDownloadUrl;
+        var authorOverride = release.Source == "author" && !string.Equals(selectedUrl, signedUrl, StringComparison.OrdinalIgnoreCase);
+        await DownloadFileAsync(BuildSources(selectedUrl, signedUrl, authorOverride, trust), Path.Combine(directory, "payload.zip"), release.Manifest.Size,
             path => UpdatePackage.VerifyPayloadAsync(path, release.Manifest, token), "应用更新", progress, token);
     }
 
-    private async Task DownloadFileAsync(string url, string destination, long size, Func<string, Task> verify,
+    private static IReadOnlyList<DownloadSource> BuildSources(string selectedUrl, string signedUrl, bool authorOverride, UpdateTrust? trust)
+    {
+        UpdatePackage.ValidateDownloadUrl(selectedUrl);
+        var sources = new List<DownloadSource>();
+        void Add(string name, string url)
+        {
+            UpdatePackage.ValidateDownloadUrl(url);
+            if (sources.All(item => !string.Equals(item.Url, url, StringComparison.OrdinalIgnoreCase)))
+                sources.Add(new(name, url));
+        }
+        if (authorOverride) Add("作者网盘直链", selectedUrl);
+        else Add("发行清单直链", selectedUrl);
+        if (!string.Equals(selectedUrl, signedUrl, StringComparison.OrdinalIgnoreCase)) Add("发行清单直链", signedUrl);
+        if (trust is not null && UpdatePackage.IsGitHubReleaseAssetUrl(signedUrl, trust.Repository))
+        {
+            if (!sources.Any(item => string.Equals(item.Url, signedUrl, StringComparison.OrdinalIgnoreCase))) Add("GitHub 直连", signedUrl);
+            foreach (var mirror in UpdatePackage.GetGitHubMirrors(trust))
+            {
+                try { Add(mirror.Name, UpdatePackage.ApplyGitHubMirror(mirror, signedUrl, trust.Repository)); }
+                catch (InvalidDataException) { }
+            }
+        }
+        return sources;
+    }
+
+    private async Task DownloadFileAsync(IReadOnlyList<DownloadSource> sources, string destination, long size, Func<string, Task> verify,
         string label, IProgress<UpdateProgress> progress, CancellationToken token)
     {
-        UpdatePackage.ValidateDownloadUrl(url);
+        if (sources.Count == 0) throw new InvalidDataException("没有可用的更新下载源。");
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(destination))!);
         if (File.Exists(destination))
         {
@@ -193,22 +224,88 @@ public sealed class UpdateClient : IDisposable
             try { await verify(destination); progress.Report(new("下载缓存完整性校验通过", size, size)); return; }
             catch (InvalidDataException) { File.Delete(destination); }
         }
+        var ordered = await OrderSourcesAsync(sources, size, label, progress, token);
+        Exception? last = null;
+        foreach (var source in ordered)
+        {
+            try
+            {
+                await DownloadFileFromSourceAsync(source, destination, size, verify, label, progress, token);
+                return;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (InvalidDataException error) { last = error; DeletePartial(destination); }
+            catch (HttpRequestException error) { last = error; }
+            catch (IOException error) { last = error; }
+        }
+        if (last is InvalidDataException invalidData) throw invalidData;
+        throw new IOException($"所有下载源均不可用，{label}下载未完成。", last);
+    }
+
+    private async Task<IReadOnlyList<DownloadSource>> OrderSourcesAsync(IReadOnlyList<DownloadSource> sources, long size,
+        string label, IProgress<UpdateProgress> progress, CancellationToken token)
+    {
+        // The author-provided storage link is an explicit release choice: keep it first
+        // and do not spend extra requests probing it or the signed fallback URLs.
+        if (sources.Count <= 1 || sources[0].Name == "作者网盘直链") return sources;
+        progress.Report(new($"正在测速{label}下载源", 0, size));
+        var probes = sources.Select(async source =>
+        {
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+                timeout.CancelAfter(TimeSpan.FromSeconds(6));
+                using var request = new HttpRequestMessage(HttpMethod.Get, source.Url);
+                request.Headers.Range = new RangeHeaderValue(0, 64 * 1024 - 1);
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+                if (!response.IsSuccessStatusCode || response.StatusCode is not (System.Net.HttpStatusCode.OK or System.Net.HttpStatusCode.PartialContent)) return null;
+                await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+                var buffer = new byte[64 * 1024];
+                var read = await stream.ReadAsync(buffer, timeout.Token);
+                if (read == 0) return null;
+                watch.Stop();
+                return ((DownloadSource Source, double Score)?)(source, read / Math.Max(0.001, watch.Elapsed.TotalSeconds));
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested) { return null; }
+            catch (HttpRequestException) { return null; }
+            catch (IOException) { return null; }
+        }).ToArray();
+        var results = await Task.WhenAll(probes);
+        var fastest = results.Where(value => value.HasValue).Select(value => value!.Value)
+            .OrderByDescending(value => value.Score).Select(value => value.Source).ToList();
+        if (fastest.Count == 0) return sources;
+        fastest.AddRange(sources.Where(source => fastest.All(item => !string.Equals(item.Url, source.Url, StringComparison.OrdinalIgnoreCase))));
+        progress.Report(new($"已选择 {fastest[0].Name} 下载{label}", 0, size, Source: fastest[0].Name));
+        return fastest;
+    }
+
+    private static void DeletePartial(string destination)
+    {
+        try { if (File.Exists(destination + ".partial")) File.Delete(destination + ".partial"); }
+        catch (IOException) { }
+    }
+
+    private async Task DownloadFileFromSourceAsync(DownloadSource source, string destination, long size, Func<string, Task> verify,
+        string label, IProgress<UpdateProgress> progress, CancellationToken token)
+    {
+        UpdatePackage.ValidateDownloadUrl(source.Url);
         var partial = destination + ".partial";
         var offset = File.Exists(partial) ? new FileInfo(partial).Length : 0;
         if (offset > size) { File.Delete(partial); offset = 0; }
         if (offset == size)
         {
-            progress.Report(new("正在校验已下载的" + label));
+            progress.Report(new("正在校验已下载的" + label, offset, size, Source: source.Name));
             try
             {
                 await verify(partial);
                 File.Move(partial, destination, true);
-                progress.Report(new("下载缓存完整性校验通过", size, size));
+                progress.Report(new("下载缓存完整性校验通过", size, size, Source: source.Name));
                 return;
             }
             catch (InvalidDataException) { File.Delete(partial); offset = 0; }
         }
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        using var request = new HttpRequestMessage(HttpMethod.Get, source.Url);
         if (offset > 0) request.Headers.Range = new RangeHeaderValue(offset, null);
         using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         response.EnsureSuccessStatusCode();
@@ -229,18 +326,25 @@ public sealed class UpdateClient : IDisposable
                 var current = offset;
                 int count;
                 var report = System.Diagnostics.Stopwatch.StartNew();
-                progress.Report(new("正在下载" + label, current, size));
+                progress.Report(new($"正在从 {source.Name} 下载{label}", current, size, Source: source.Name));
+                var started = System.Diagnostics.Stopwatch.StartNew();
                 while ((count = await input.ReadAsync(buffer, token)) > 0)
                 {
                     current += count;
                     if (current > size) throw new InvalidDataException("下载超过签名清单声明的大小。");
                     await output.WriteAsync(buffer.AsMemory(0, count), token);
-                    if (report.ElapsedMilliseconds >= 200) { progress.Report(new("正在下载" + label, current, size)); report.Restart(); }
+                    if (report.ElapsedMilliseconds >= 200)
+                    {
+                        var speed = (long)(Math.Max(0, current - offset) / Math.Max(0.001, started.Elapsed.TotalSeconds));
+                        progress.Report(new($"正在从 {source.Name} 下载{label}", current, size, Source: source.Name, BytesPerSecond: speed));
+                        report.Restart();
+                    }
                 }
                 if (current != size) throw new IOException("下载连接提前结束，已保留进度，可继续下载。");
-                progress.Report(new("正在下载" + label, current, size));
+                progress.Report(new($"正在从 {source.Name} 下载{label}", current, size, Source: source.Name,
+                    BytesPerSecond: (long)(Math.Max(0, current - offset) / Math.Max(0.001, started.Elapsed.TotalSeconds))));
             }
-            progress.Report(new("正在校验" + label));
+            progress.Report(new("正在校验" + label, size, size, Source: source.Name));
             await verify(partial);
             File.Move(partial, destination, true);
         }

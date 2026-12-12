@@ -34,7 +34,6 @@
       <Button x:Name="InstallButton" Style="{DynamicResource PrimaryButton}" Content="安装已下载更新" Click="Install_Click" IsEnabled="False" Visibility="Collapsed" Margin="0,0,8,8" />
       <Button x:Name="LaterButton" Content="稍后安装" Click="Later_Click" IsEnabled="False" Visibility="Collapsed" Margin="0,0,8,8" />
       <Button x:Name="SetupButton" Content="下载完整安装包" Click="Setup_Click" IsEnabled="False" Visibility="Collapsed" Margin="0,0,8,8" />
-      <Button x:Name="RecoverButton" Content="恢复未完成更新" Click="Recover_Click" Visibility="Collapsed" Margin="0,0,8,8" />
      </WrapPanel>
     </StackPanel>
     <TextBlock x:Name="InstallReadinessHint" Text="安装前需完成初始化，并确认业务服务、数据库服务运行且健康检查通过。" Style="{DynamicResource Hint}" Margin="0,0,0,8" MaxWidth="760" HorizontalAlignment="Left" AutomationProperties.Name="更新安装条件" />

@@ -9,14 +9,14 @@
         TextOptions.TextFormattingMode="Display">
     <!-- 用系统标题栏：自绘 WindowChrome 会吃掉最小化/最大化/关闭按钮和 Win11 贴靠布局，
          也带来最大化时 4px 溢出的老问题。品牌栏留在标题栏下方当工具条。 -->
-    <Grid>
+    <Grid x:Name="RootLayout">
         <Grid.RowDefinitions>
-            <RowDefinition Height="44" />
-            <RowDefinition Height="*" />
+            <RowDefinition x:Name="HeaderRow" Height="44" />
+            <RowDefinition x:Name="ContentRow" Height="*" />
         </Grid.RowDefinitions>
 
         <!-- 品牌栏：系统标题栏下方这条当工具条用，卡片白底 + 蓝色分隔线与灰色画布分层 -->
-        <Border Grid.Row="0" Background="{DynamicResource CardBackground}" BorderBrush="{DynamicResource CaptionAccent}" BorderThickness="0,0,0,2">
+        <Border x:Name="LegacyHeader" Grid.Row="0" Visibility="Collapsed" Background="{DynamicResource CardBackground}" BorderBrush="{DynamicResource CaptionAccent}" BorderThickness="0,0,0,2">
             <Grid Margin="18,0,150,0">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Image Source="favicon.ico" Width="20" Height="20" VerticalAlignment="Center" />
@@ -36,14 +36,14 @@
             </Grid>
         </Border>
 
-        <Grid Grid.Row="1">
+        <Grid x:Name="LegacyContent" Grid.Row="1">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
 
             <!-- 左侧导航：中间档底色，比画布浅、比卡片深，选中项才用纯白浮起 -->
-            <Border x:Name="SidePanel" Width="208" Background="{DynamicResource RailBackground}"
+            <Border x:Name="SidePanel" Width="208" Visibility="Collapsed" Background="{DynamicResource RailBackground}"
                     BorderBrush="{DynamicResource Border}" BorderThickness="0,0,1,0" Padding="10,14,10,14">
                 <DockPanel LastChildFill="True">
                     <StackPanel DockPanel.Dock="Top">
@@ -114,7 +114,7 @@
             </Border>
 
             <!-- 内容列 -->
-            <Grid Grid.Column="1">
+            <Grid x:Name="PageHostLayout" Grid.Column="1">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="*" />
                     <RowDefinition Height="Auto" />
@@ -122,10 +122,10 @@
                 </Grid.RowDefinitions>
 
                 <Grid x:Name="PageHost" Grid.Row="0">
-                    <wv2:WebView2 x:Name="OverviewWebView" Visibility="Collapsed"
+                    <wv2:WebView2 x:Name="OverviewWebView" Visibility="Collapsed" Grid.RowSpan="3" Panel.ZIndex="10"
                                   AutomationProperties.Name="运行总览 WebView" />
                     <!-- 运行总览 -->
-                    <ScrollViewer x:Name="OverviewPage" VerticalScrollBarVisibility="Auto" Padding="{DynamicResource PagePadding}">
+                    <ScrollViewer x:Name="OverviewPage" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Padding="{DynamicResource PagePadding}">
                         <StackPanel>
                             <TextBlock Text="运行总览" Style="{DynamicResource PageTitle}" />
                             <TextBlock x:Name="CheckedText" Style="{DynamicResource Hint}" Margin="0,6,0,18" MinHeight="18" />
@@ -696,7 +696,7 @@
                 </Border>
 
                 <!-- 状态栏 -->
-                <Border Grid.Row="2" Background="{DynamicResource CardBackground}" BorderBrush="{DynamicResource Border}" BorderThickness="0,1,0,0"
+                <Border x:Name="LegacyStatusBar" Grid.Row="2" Visibility="Collapsed" Background="{DynamicResource CardBackground}" BorderBrush="{DynamicResource Border}" BorderThickness="0,1,0,0"
                         Padding="28,10">
                     <Grid>
                         <Grid.ColumnDefinitions>
@@ -718,5 +718,30 @@
                 </Border>
             </Grid>
         </Grid>
+
+        <Border x:Name="WebViewFailurePanel" Grid.RowSpan="2" Panel.ZIndex="50" Visibility="Collapsed"
+                Background="{DynamicResource WindowBackground}"
+                AutomationProperties.Name="&#x63A7;&#x5236;&#x4E2D;&#x5FC3;&#x754C;&#x9762;&#x52A0;&#x8F7D;&#x5931;&#x8D25;">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="520" Margin="32">
+                <TextBlock Text="&#x63A7;&#x5236;&#x4E2D;&#x5FC3;&#x754C;&#x9762;&#x672A;&#x80FD;&#x52A0;&#x8F7D;" FontSize="22" FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextPrimary}" HorizontalAlignment="Center" />
+                <TextBlock Text="&#x8BF7;&#x67E5;&#x770B;&#x65E5;&#x5FD7;&#x4EE5;&#x83B7;&#x53D6;&#x6545;&#x969C;&#x8BE6;&#x60C5;&#xFF0C;&#x6216;&#x9000;&#x51FA;&#x540E;&#x91CD;&#x8BD5;&#x3002;" Margin="0,12,0,0"
+                           Foreground="{DynamicResource TextSecondary}" TextAlignment="Center" TextWrapping="Wrap" />
+                <TextBlock x:Name="WebViewFailureReason" Margin="0,8,0,0" Foreground="{DynamicResource TextTertiary}"
+                           TextAlignment="Center" TextWrapping="Wrap" />
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,22,0,0">
+                    <Button Content="&#x6253;&#x5F00;&#x65E5;&#x5FD7;&#x76EE;&#x5F55;" Click="LogsFolder_Click" Margin="0,0,8,0" />
+                    <Button Content="&#x9000;&#x51FA;" Click="ExitDiagnostic_Click" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+
+        <Border x:Name="StartupOverlay" Grid.RowSpan="2" Panel.ZIndex="100" Background="{DynamicResource WindowBackground}">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                <ProgressBar Width="180" Height="3" IsIndeterminate="True" BorderThickness="0" />
+                <TextBlock Text="正在打开 Novora 控制中心" Foreground="{DynamicResource TextSecondary}"
+                           HorizontalAlignment="Center" Margin="0,14,0,0" />
+            </StackPanel>
+        </Border>
     </Grid>
 </Window>

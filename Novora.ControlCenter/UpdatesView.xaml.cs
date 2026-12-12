@@ -106,7 +106,6 @@ public partial class UpdatesView : UserControl
     public void WebInstall() => Install_Click(this, new RoutedEventArgs());
     public void WebLater() => Later_Click(this, new RoutedEventArgs());
     public void WebSetup() => Setup_Click(this, new RoutedEventArgs());
-    public void WebRecover() => Recover_Click(this, new RoutedEventArgs());
     public void WebImport() => Import_Click(this, new RoutedEventArgs());
     public void WebHistory() => History_Click(this, new RoutedEventArgs());
     public void WebClearCache() => ClearCache_Click(this, new RoutedEventArgs());
@@ -132,7 +131,6 @@ public partial class UpdatesView : UserControl
         canInstall = InstallButton.IsEnabled && InstallButton.Visibility == Visibility.Visible,
         canLater = LaterButton.IsEnabled && LaterButton.Visibility == Visibility.Visible,
         canSetup = SetupButton.IsEnabled && SetupButton.Visibility == Visibility.Visible,
-        canRecover = RecoverButton.IsEnabled && RecoverButton.Visibility == Visibility.Visible,
         canImport = ImportButton.IsEnabled,
         historyVisible = HistoryPanel.Visibility == Visibility.Visible,
         history = HistoryItems.Items.OfType<HistoryEntry>()
@@ -224,13 +222,7 @@ public partial class UpdatesView : UserControl
             telemetry?.Dispose(); telemetry = null;
             CheckButton.IsEnabled = ImportButton.IsEnabled = InstallButton.IsEnabled = DownloadButton.IsEnabled = SetupButton.IsEnabled = TelemetryOptIn.IsEnabled = false;
         }
-        var state = ReadState();
-        var clientState = ReadClientState();
-        var clientNeedsRecovery = clientState is { Phase: "switching" or "verifying" or "rolling-back" or "repair-required" };
         RefreshTelemetryStatus();
-        RecoverButton.Visibility = clientNeedsRecovery || state is not null && UpdateEngine.NeedsRecovery(state.Phase) ? Visibility.Visible : Visibility.Collapsed;
-        if (!OperationRunning && RecoverButton.Visibility == Visibility.Visible)
-            ShowResult("上次更新需要恢复", (clientNeedsRecovery ? clientState!.Detail : state!.Detail) + " 请使用“恢复未完成更新”入口。", "warning");
         if (!installing && UpdaterRunning())
         {
             observing = OperationRunning = true; Actions.IsEnabled = TelemetryOptIn.IsEnabled = false;
@@ -316,22 +308,18 @@ public partial class UpdatesView : UserControl
         }
         catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException) { return null; }
     }
-    private UpdateState? ReadClientState()
-    {
-        try
-        {
-            var path = Path.Combine(Runtime.Root, "updater", "client-state.json");
-            return File.Exists(path) ? JsonSerializer.Deserialize<UpdateState>(File.ReadAllText(path), UpdatePackage.Json) : null;
-        }
-        catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException) { return null; }
-    }
     private IProgress<UpdateProgress> Progress() => new Progress<UpdateProgress>(value =>
     {
         item = value.Item;
         UpdateBar.IsIndeterminate = value.Total is not > 0;
         if (value.Total is > 0) UpdateBar.Value = Math.Clamp(value.Current * 100d / value.Total.Value, 0, 100);
-        ProgressText.Text = item;
+        var source = string.IsNullOrWhiteSpace(value.Source) ? "" : $" · {value.Source}";
+        var speed = value.BytesPerSecond is > 0 ? $" · {FormatRate(value.BytesPerSecond.Value)}" : "";
+        ProgressText.Text = item + source + speed;
     });
+    private static string FormatRate(long bytesPerSecond) => bytesPerSecond >= 1024 * 1024
+        ? $"{bytesPerSecond / 1024d / 1024:0.0} MiB/s"
+        : $"{Math.Max(1, bytesPerSecond / 1024d):0} KiB/s";
     private async Task ExecuteAsync(Func<CancellationToken, Task> action, bool install = false)
     {
         if (OperationRunning) return;
@@ -424,7 +412,7 @@ public partial class UpdatesView : UserControl
         var kind = release.Manifest.PayloadType == UpdatePackage.ClientPayload ? UpdatePackage.ClientPayload : UpdatePackage.ServerPayload;
         var directory = Path.Combine(cache, kind, "latest");
         using var client = new UpdateClient();
-        await client.DownloadAsync(release, directory, Progress(), token);
+        await client.DownloadAsync(release, directory, Progress(), token, trust);
         downloaded = directory; restoredCache = true; RefreshInstallAvailability();
         ShowResult("下载与校验完成", "签名和 SHA256 校验通过。请在方便暂停服务时确认安装。", "success");
         ProgressText.Text = InstallButton.IsEnabled ? "下载和校验完成，业务服务继续运行。" : "下载和校验完成；请先完成初始化并确认服务健康，再安装更新。";
@@ -447,7 +435,7 @@ public partial class UpdatesView : UserControl
             await UpdateDownloadCache.SaveReleaseAsync(release, setupDirectory, token);
             Directory.CreateDirectory(Path.GetDirectoryName(setupDownload)!);
             using var client = new UpdateClient();
-            await client.DownloadSetupAsync(setup, setupDownload, Progress(), token);
+            await client.DownloadSetupAsync(setup, setupDownload, Progress(), token, trust);
             SetupButton.Content = "打开已校验安装包";
             ShowResult("完整安装包已校验", "文件所在位置已打开，请择时手动运行安装程序。", "success");
             ProgressText.Text = File.Exists(Path.Combine(Runtime.Root, "active-version.json")) || requiresFullSetup
@@ -592,18 +580,6 @@ public partial class UpdatesView : UserControl
         if (downloaded is null || release is null) return;
         ShowResult("已保留下载更新", $"版本 {release.Manifest.Version} 已通过签名和完整性校验。关闭此页面后可在软件更新中继续，{(release.Manifest.PayloadType == UpdatePackage.ClientPayload ? "安装时控制中心和托盘将退出并重新启动" : "安装时控制中心和托盘将退出并重新启动，业务服务短暂停止后恢复")}。", "success");
         ProgressText.Text = "已选择稍后安装；当前服务继续运行。";
-    }
-    private async void Recover_Click(object sender, RoutedEventArgs e)
-    {
-        var clientState = ReadClientState();
-        var clientNeedsRecovery = clientState is { Phase: "switching" or "verifying" or "rolling-back" or "repair-required" };
-        var prompt = clientNeedsRecovery
-            ? "恢复上一客户端文件版本？此操作不连接数据库，也不操作 Novora 或 PostgreSQL 服务。"
-            : "恢复更新前的应用版本并验证服务？不会自动覆盖数据库。";
-        if (MessageBox.Show(Window.GetWindow(this), prompt, "Novora 更新恢复", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
-        var recoverArguments = clientNeedsRecovery ? new[] { "--recover-client", "--parent-pid", Environment.ProcessId.ToString() } : TelemetryOptIn.IsChecked == true
-            ? new[] { "--recover", "--installation-id", GetInstallationId() } : new[] { "--recover" };
-        await ExecuteAsync(_ => RunUpdaterAsync(recoverArguments, clientNeedsRecovery), install: true);
     }
     private async Task RunUpdaterAsync(string[] arguments, bool clientUpdate = false, bool applicationUpdate = false)
     {

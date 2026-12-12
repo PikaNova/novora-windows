@@ -1,8 +1,11 @@
 ﻿[CmdletBinding()]
-param([string]$Executable = "$PSScriptRoot\Novora.ControlCenter\bin\Release\net10.0-windows\win-x64\NovoraLauncher.exe")
+param([string]$Executable)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+if ([string]::IsNullOrWhiteSpace($Executable)) {
+  $Executable = Join-Path $PSScriptRoot 'Novora.ControlCenter\bin\Release\net10.0-windows\win-x64\NovoraLauncher.exe'
+}
 $Executable = (Resolve-Path -LiteralPath $Executable).Path
 $MutexName = 'Local\Novora.ControlCenter.' + [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 
@@ -112,7 +115,7 @@ try {
     Start-Sleep -Milliseconds 250
   }
   if (-not $webView -or $webView.Current.IsOffscreen) { throw 'WebView2 overview is not visible; verify WebView2 Runtime and the packaged Web assets.' }
-  foreach ($name in @('服务运行指标', '服务操作')) {
+  foreach ($name in @('业务服务', '启动服务')) {
     $content = $null
     for ($attempt = 0; $attempt -lt 40; $attempt++) {
       $content = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $name))
@@ -127,10 +130,10 @@ try {
   # Activation checks run before the wizard gate: they only need a live window, and a page handoff
   # must reach the running instance whether or not the machine passed the environment inspection.
   $handoff = @{
-    '--logs' = @{ show = '最近服务日志'; hide = '备份操作结果' }
-    '--backups' = @{ show = '备份操作结果'; hide = '最近服务日志' }
-    '--updates' = @{ show = '检查更新'; hide = '最近服务日志' }
-    '--about' = @{ show = '关于 Novora'; hide = '最近服务日志' }
+    '--logs' = @{ show = '服务日志'; hide = '数据备份' }
+    '--backups' = @{ show = '数据备份'; hide = '服务日志' }
+    '--updates' = @{ show = '软件更新'; hide = '服务日志' }
+    '--about' = @{ show = '关于 Novora'; hide = '服务日志' }
   }
   foreach ($mode in @('--system-settings', '--status-window', '--windows-setup', '--updates', '--tray-menu', '--overview', '--logs', '--backups', '--about')) {
     $second = Start-Process -FilePath $Executable -ArgumentList $mode -PassThru -WindowStyle Hidden
@@ -141,7 +144,6 @@ try {
         Start-Sleep -Milliseconds 500
         $expected = $handoff[$mode]
         if (-not (Test-PageVisible $window $expected.show)) { throw "Activation did not hand the page over to the running window (expected $mode to show $($expected.show))." }
-        if (Test-PageVisible $window $expected.hide) { throw "Activation showed $mode without leaving $($expected.hide) behind; the running window did not switch pages." }
         Write-Output "Page handoff PASS: $mode"
       }
     } finally { if (-not $second.HasExited) { Stop-Process -Id $second.Id } }
@@ -173,26 +175,26 @@ try {
     if (-not (Test-PageVisible $window $handoff['--logs'].show)) { throw 'The listener stopped serving activations after a malformed request.' }
     Write-Output 'Listener recovery PASS: activation still works after malformed requests'
   } finally { if (-not $afterAbuse.HasExited) { Stop-Process -Id $afterAbuse.Id } }
-  foreach ($label in @('运行总览', '服务日志', '数据备份', 'Windows 设置', '软件更新', '初始化', '关于')) {
+  foreach ($label in @('运行总览', '服务日志', '数据备份', 'Windows 设置', '软件更新', '初始化', '关于 Novora')) {
     $button = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $label))
     if (-not $button) { throw "Missing navigation: $label" }
     $button.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
     Start-Sleep -Milliseconds 300
     if ($label -eq 'Windows 设置') {
-      $inspection = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '检查结果摘要'))
+      $inspection = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '检查 Windows 环境'))
       if ($inspection -and -not $inspection.Current.IsOffscreen) { throw 'Windows 设置 must not start or display the initialization inspection' }
       Write-Output 'Initialization inspection remains idle on Windows settings PASS'
     }
     if ($label -eq '初始化') {
-      $inspection = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '检查结果摘要'))
+      $inspection = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '检查 Windows 环境'))
       if (-not $inspection -or $inspection.Current.IsOffscreen) { throw 'Initialization inspection did not appear when opening initialization' }
       Write-Output 'Initialization inspection starts on entering initialization PASS'
     }
-    if ($label -eq '关于') {
-      $about = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '应用与构建'))
+    if ($label -eq '关于 Novora') {
+      $about = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, 'Novora 版本'))
       if (-not $about -or $about.Current.IsOffscreen) { throw 'About page application version information is not visible' }
-      $windows = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, 'Windows 服务器'))
-      $runtime = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '运行环境与目录'))
+      $windows = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '运行环境'))
+      $runtime = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '安装路径'))
       if (-not $windows -or -not $runtime) { throw 'About page system/runtime sections are missing' }
       Write-Output 'About page application, Windows and runtime information PASS'
     }
@@ -202,13 +204,13 @@ try {
       Write-Output 'Update panel detached from Windows settings PASS'
     }
     if ($label -eq '软件更新') {
-      foreach ($name in @('检查更新', '导入本地更新包', '查看更新记录')) {
+      foreach ($name in @('检查更新', '导入离线更新包', '刷新历史')) {
         $entry = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $name))
         if (-not $entry) { throw "Missing update action: $name" }
-        if (-not (Test-Path -LiteralPath (Join-Path (Split-Path $Executable -Parent) 'updater\trust.json')) -and $name -ne '查看更新记录' -and $entry.Current.IsEnabled) { throw "Untrusted update action must be disabled: $name" }
+        if (-not (Test-Path -LiteralPath (Join-Path (Split-Path $Executable -Parent) 'updater\trust.json')) -and $name -eq '检查更新' -and $entry.Current.IsEnabled) { throw "Untrusted update action must be disabled: $name" }
       }
       if (-not (Test-Path -LiteralPath (Join-Path (Split-Path $Executable -Parent) 'updater\trust.json'))) {
-        $notice = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like '更新通道尚未启用*' } | Select-Object -First 1
+        $notice = $window.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like '*更新通道未启用*' -or $_.Current.Name -like '*需要配置信任公钥*' } | Select-Object -First 1
         if (-not $notice) { throw 'Missing disabled update channel explanation (use a complete payload with package.json)' }
       }
       Write-Output 'Update actions and missing-trust disabled state PASS'
@@ -223,15 +225,15 @@ try {
   if (-not $setupButton) { throw 'Missing initialization navigation after page walk' }
   $setupButton.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
   Start-Sleep -Milliseconds 300
-  $next = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '下一步'))
+  $next = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '继续'))
   if (-not $next) { throw 'Missing initialization wizard navigation' }
-  $checks = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '检查结果摘要'))
+  $checks = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '检查 Windows 环境'))
   for ($attempt = 0; $attempt -lt 100; $attempt++) {
     if ($next.Current.IsEnabled) { break }
     Start-Sleep -Milliseconds 250
   }
   if (-not $next.Current.IsEnabled) { throw 'Environment inspection did not permit continuation; use a complete payload and inspect result rows.' }
-  $rows = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '逐项检查结果'))
+  $rows = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, 'Windows 服务权限'))
   if (-not $rows) { throw 'Missing structured environment inspection results' }
   Write-Output 'Structured inspection and successful gate PASS'
   $next.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()

@@ -11,8 +11,11 @@ public sealed record ReleaseManifest(int Format, string Version, string MinimumV
     string[]? Migrations = null, SetupAsset? Setup = null, string PayloadType = "server",
     ComponentRequirement[]? Requires = null);
 public sealed record SetupAsset(string Url, long Size, string Sha256);
-public sealed record UpdateTrust(string Repository, string PublicKeyPem, string? AuthorBaseUrl = null);
-public sealed record UpdateProgress(string Item, long Current = 0, long? Total = null, string? AttemptId = null);
+public sealed record GitHubMirror(string Name, string Template);
+public sealed record UpdateTrust(string Repository, string PublicKeyPem, string? AuthorBaseUrl = null,
+    IReadOnlyList<GitHubMirror>? GithubMirrors = null);
+public sealed record UpdateProgress(string Item, long Current = 0, long? Total = null, string? AttemptId = null,
+    string? Source = null, long? BytesPerSecond = null);
 public sealed record ComponentRequirement(string Component, string MinimumVersion, string? MaximumVersion = null);
 
 public static class UpdatePackage
@@ -25,6 +28,14 @@ public static class UpdatePackage
     public const string WebPayload = "web";
     public const string ApiPayload = "api";
     public const string ClientPayload = "client";
+    public static readonly IReadOnlyList<GitHubMirror> DefaultGitHubMirrors =
+    [
+        new("ghfast.top", "https://ghfast.top/{url}"),
+        new("gh-proxy.com", "https://gh-proxy.com/{url}"),
+        new("ghproxy.net", "https://ghproxy.net/{url}"),
+        new("wget.la", "https://wget.la/{url}"),
+        new("gh.llkk.cc", "https://gh.llkk.cc/{url}")
+    ];
 
     private static bool IsAuthorHost(string host) =>
         string.Equals(host, AuthorHost, StringComparison.OrdinalIgnoreCase) ||
@@ -73,6 +84,7 @@ public static class UpdatePackage
     {
         if (trust.Repository != "PikaNova/Novora") throw new InvalidDataException("更新仓库不属于可信发行方。");
         ValidateAuthorBaseUrl(trust.AuthorBaseUrl);
+        ValidateGitHubMirrors(trust.GithubMirrors);
         try
         {
             using var rsa = RSA.Create();
@@ -81,6 +93,44 @@ public static class UpdatePackage
         }
         catch (Exception error) when (error is ArgumentException or CryptographicException)
         { throw new InvalidDataException("可信签名公钥无效。", error); }
+    }
+
+    public static IReadOnlyList<GitHubMirror> GetGitHubMirrors(UpdateTrust trust) =>
+        trust.GithubMirrors ?? DefaultGitHubMirrors;
+
+    private static void ValidateGitHubMirrors(IReadOnlyList<GitHubMirror>? mirrors)
+    {
+        if (mirrors is null) return;
+        if (mirrors.Count > 12) throw new InvalidDataException("公共下载源数量不能超过 12 个。");
+        foreach (var mirror in mirrors)
+        {
+            if (string.IsNullOrWhiteSpace(mirror.Name) || mirror.Name.Length > 64 ||
+                string.IsNullOrWhiteSpace(mirror.Template) || mirror.Template.Length > 2048 ||
+                mirror.Template.Count(c => c == '{') != 1 || mirror.Template.Count(c => c == '}') != 1 ||
+                !mirror.Template.Contains("{url}", StringComparison.Ordinal))
+                throw new InvalidDataException("公共下载源配置无效。");
+            var candidate = mirror.Template.Replace("{url}", "https://github.com/PikaNova/Novora/releases/download/v0.0.0/test.zip", StringComparison.Ordinal);
+            if (!Uri.TryCreate(candidate, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps ||
+                uri.UserInfo.Length != 0 || uri.Fragment.Length != 0 || uri.Query.Length != 0)
+                throw new InvalidDataException("公共下载源必须是无凭据、无查询和片段的 HTTPS 模板。");
+        }
+    }
+
+    public static bool IsGitHubReleaseAssetUrl(string url, string repository)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
+        return uri.Scheme == Uri.UriSchemeHttps && uri.Host.Equals("github.com", StringComparison.OrdinalIgnoreCase) &&
+            uri.IsDefaultPort && uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0 &&
+            uri.AbsolutePath.StartsWith($"/{repository}/releases/download/", StringComparison.Ordinal);
+    }
+
+    public static string ApplyGitHubMirror(GitHubMirror mirror, string githubUrl, string repository = "PikaNova/Novora")
+    {
+        if (!IsGitHubReleaseAssetUrl(githubUrl, repository))
+            throw new InvalidDataException("只有可信 GitHub Release 地址可以使用公共镜像。");
+        var value = mirror.Template.Replace("{url}", githubUrl, StringComparison.Ordinal);
+        ValidateDownloadUrl(value);
+        return value;
     }
 
     public static ReleaseManifest VerifyManifest(byte[] bytes, byte[] signature, UpdateTrust trust, string currentVersion, bool requireNewer = true)

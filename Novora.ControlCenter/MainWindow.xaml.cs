@@ -39,6 +39,9 @@ public partial class MainWindow : Window
     private bool inspectionPassed;
     private bool webViewReady;
     private bool webViewInitStarted;
+    private bool webViewNavigationSucceeded;
+    private bool webPageReady;
+    private bool webViewFailed;
     private IReadOnlyList<InspectionItem> inspectionItems = Array.Empty<InspectionItem>();
     private LogRow[] logRows = Array.Empty<LogRow>();
     private string? logNotice;
@@ -100,6 +103,24 @@ public partial class MainWindow : Window
         SidePanel.Width = ActualWidth < 1120 ? 168 : 208;
     }
 
+    private void ApplyWebLayout(bool embedded)
+    {
+        var fallback = !embedded && webViewFailed;
+        HeaderRow.Height = new GridLength(0);
+        ContentRow.Height = new GridLength(1, GridUnitType.Star);
+        StartupOverlay.Visibility = embedded || fallback ? Visibility.Collapsed : Visibility.Visible;
+        WebViewFailurePanel.Visibility = fallback ? Visibility.Visible : Visibility.Collapsed;
+        LegacyHeader.Visibility = Visibility.Collapsed;
+        LegacyContent.Visibility = embedded ? Visibility.Visible : Visibility.Collapsed;
+        SidePanel.Visibility = Visibility.Collapsed;
+        LegacyStatusBar.Visibility = Visibility.Collapsed;
+        OperationPanel.Visibility = embedded ? Visibility.Collapsed : OperationPanel.Visibility;
+        LegacyContent.SetValue(Grid.RowSpanProperty, 2);
+        PageHostLayout.SetValue(Grid.ColumnProperty, 0);
+        PageHostLayout.SetValue(Grid.ColumnSpanProperty, 2);
+        OverviewWebView.Visibility = embedded ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     /// <summary>1366×768 这类教学机放不下 820 高的默认窗口，按工作区收敛而不是改小 MinHeight。</summary>
     private void ClampToWorkArea()
     {
@@ -144,15 +165,8 @@ public partial class MainWindow : Window
         var previousPage = currentPage;
         currentPage = page is "setup" or "settings" or "updates" or "logs" or "backups" or "about" ? page : "overview";
         UpdateRefreshInterval();
-        // Once WebView2 is ready it owns the complete content area; the WPF pages remain
-        // available as a native fallback when the embedded frontend cannot load.
-        OverviewWebView.Visibility = webViewReady ? Visibility.Visible : Visibility.Collapsed;
-        OverviewPage.Visibility = !webViewReady && currentPage == "overview" ? Visibility.Visible : Visibility.Collapsed;
-        SettingsPage.Visibility = !webViewReady && currentPage is ("settings" or "setup") ? Visibility.Visible : Visibility.Collapsed;
-        UpdatesPage.Visibility = !webViewReady && currentPage == "updates" ? Visibility.Visible : Visibility.Collapsed;
-        LogsPage.Visibility = !webViewReady && currentPage == "logs" ? Visibility.Visible : Visibility.Collapsed;
-        BackupsPage.Visibility = !webViewReady && currentPage == "backups" ? Visibility.Visible : Visibility.Collapsed;
-        AboutPage.Visibility = !webViewReady && currentPage == "about" ? Visibility.Visible : Visibility.Collapsed;
+        if (webViewReady || webViewFailed) ApplyWebLayout(webViewReady);
+        if (webViewReady || webViewFailed) ShowDiagnosticPage();
         Mark.SetSelected(NavOverview, currentPage == "overview");
         Mark.SetSelected(NavSetup, currentPage == "setup");
         Mark.SetSelected(NavSettings, currentPage == "settings");
@@ -182,7 +196,7 @@ public partial class MainWindow : Window
         webViewInitStarted = true;
         var webRoot = Path.Combine(Runtime.Root, "Web");
         var indexPath = Path.Combine(webRoot, "index.html");
-        if (!File.Exists(indexPath)) return;
+        if (!File.Exists(indexPath)) { ShowWebViewFallback("WebView2 assets are missing."); return; }
         try
         {
             var userData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Novora", "WebView2");
@@ -198,27 +212,54 @@ public partial class MainWindow : Window
             {
                 if (!Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || !uri.Host.Equals(OverviewHost, StringComparison.OrdinalIgnoreCase))
                     args.Cancel = true;
+                else
+                {
+                    webViewNavigationSucceeded = false;
+                    webPageReady = false;
+                    webViewReady = false;
+                }
             };
             core.NavigationCompleted += (_, args) =>
             {
-                webViewReady = args.IsSuccess;
-                OverviewWebView.Visibility = webViewReady ? Visibility.Visible : Visibility.Collapsed;
-                OverviewPage.Visibility = !webViewReady && currentPage == "overview" ? Visibility.Visible : Visibility.Collapsed;
-                SettingsPage.Visibility = !webViewReady && currentPage is ("settings" or "setup") ? Visibility.Visible : Visibility.Collapsed;
-                UpdatesPage.Visibility = !webViewReady && currentPage == "updates" ? Visibility.Visible : Visibility.Collapsed;
-                LogsPage.Visibility = !webViewReady && currentPage == "logs" ? Visibility.Visible : Visibility.Collapsed;
-                BackupsPage.Visibility = !webViewReady && currentPage == "backups" ? Visibility.Visible : Visibility.Collapsed;
-                AboutPage.Visibility = !webViewReady && currentPage == "about" ? Visibility.Visible : Visibility.Collapsed;
-                if (args.IsSuccess) PublishOverviewState();
-                else ControlCenterLog.Warn("WebView2 overview navigation failed: " + args.WebErrorStatus);
+                webViewNavigationSucceeded = args.IsSuccess;
+                if (args.IsSuccess) CompleteWebViewStartupIfReady();
+                else ShowWebViewFallback("WebView2 overview navigation failed: " + args.WebErrorStatus);
             };
             core.Navigate($"https://{OverviewHost}/index.html");
         }
         catch (Exception exception)
         {
-            ControlCenterLog.Warn("WebView2 overview unavailable; using the WPF overview: " + exception.Message);
-            webViewReady = false;
+            ShowWebViewFallback("WebView2 overview unavailable: " + exception.Message);
         }
+    }
+
+    private void CompleteWebViewStartupIfReady()
+    {
+        if (!webViewNavigationSucceeded || !webPageReady || webViewFailed) return;
+        webViewReady = true;
+        ApplyWebLayout(true);
+        ShowDiagnosticPage();
+        PublishOverviewState();
+    }
+
+    private void ShowWebViewFallback(string reason)
+    {
+        ControlCenterLog.Warn(reason);
+        webViewFailed = true;
+        webViewReady = false;
+        WebViewFailureReason.Text = reason;
+        ApplyWebLayout(false);
+        ShowDiagnosticPage();
+    }
+
+    private void ShowDiagnosticPage()
+    {
+        OverviewPage.Visibility = Visibility.Collapsed;
+        SettingsPage.Visibility = Visibility.Collapsed;
+        UpdatesPage.Visibility = Visibility.Collapsed;
+        LogsPage.Visibility = Visibility.Collapsed;
+        BackupsPage.Visibility = Visibility.Collapsed;
+        AboutPage.Visibility = Visibility.Collapsed;
     }
 
     private void OverviewWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
@@ -230,7 +271,12 @@ public partial class MainWindow : Window
             if (!Uri.TryCreate(args.Source, UriKind.Absolute, out var source) || !source.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
                 !source.Host.Equals(OverviewHost, StringComparison.OrdinalIgnoreCase) || !root.TryGetProperty("type", out var type)) return;
             var messageType = type.GetString();
-            if (messageType == "ready") { PublishOverviewState(); return; }
+            if (messageType == "ready")
+            {
+                webPageReady = true;
+                CompleteWebViewStartupIfReady();
+                return;
+            }
             if (messageType != "action" ||
                 !root.TryGetProperty("action", out var actionValue)) return;
             var action = actionValue.GetString();
@@ -274,7 +320,6 @@ public partial class MainWindow : Window
                 case "updateInstall": UpdatesPanel.WebInstall(); break;
                 case "updateLater": UpdatesPanel.WebLater(); break;
                 case "updateSetup": UpdatesPanel.WebSetup(); break;
-                case "updateRecover": UpdatesPanel.WebRecover(); break;
                 case "updateImport": UpdatesPanel.WebImport(); break;
                 case "updateHistory": UpdatesPanel.WebHistory(); break;
                 case "updateClearCache": UpdatesPanel.WebClearCache(); break;
@@ -379,7 +424,7 @@ public partial class MainWindow : Window
             updates = UpdatesPanel.GetWebState(),
             logs = new
             {
-                source = (LogSource.SelectedItem as ComboBoxItem)?.Tag as string switch
+                source = ((LogSource.SelectedItem as ComboBoxItem)?.Tag as string) switch
                 {
                     "initialize.log" => "setup",
                     "installer.log" => "installer",
@@ -608,7 +653,10 @@ public partial class MainWindow : Window
     {
         if (loadingAbout) return;
         loadingAbout = true;
-        AboutMascot.Source = new BitmapImage(new Uri($"pack://application:,,,/Assets/Mascots/mascot-{Random.Shared.Next(1, 8)}.png", UriKind.Absolute));
+        var mascotPath = Path.Combine(Runtime.Root, "Web", "mascots", "mascot-1.png");
+        AboutMascot.Visibility = File.Exists(mascotPath) ? Visibility.Visible : Visibility.Collapsed;
+        if (AboutMascot.Visibility == Visibility.Visible)
+            AboutMascot.Source = new BitmapImage(new Uri(mascotPath, UriKind.Absolute));
         AboutStatus.Text = "正在读取版本与系统信息…";
         try
         {
@@ -931,6 +979,7 @@ public partial class MainWindow : Window
     private async void Inspect_Click(object sender, RoutedEventArgs e) => await InspectWindowsAsync(true);
     private void Nav_Click(object sender, RoutedEventArgs e) => ShowPage((string)((Button)sender).Tag);
     private void OpenLogs_Click(object sender, RoutedEventArgs e) => ShowPage("logs");
+    private void ExitDiagnostic_Click(object sender, RoutedEventArgs e) => Close();
     private void OpenWeb_Click(object sender, RoutedEventArgs e) => OpenTarget($"http://127.0.0.1:{snapshot?.Port ?? 3000}");
     private async void Refresh_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
     private Task RunServiceOperationAsync(string action)
