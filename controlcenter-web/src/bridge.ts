@@ -63,6 +63,7 @@ export interface SetupState {
   items?: { title: string; detail: string; status: string; blocking?: boolean }[];
   options?: Record<string, boolean | null>;
   port?: number;
+  retention?: number;
   applyResult?: string;
   credential?: string;
 }
