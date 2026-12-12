@@ -17,6 +17,7 @@ public partial class UpdatesView : UserControl
     public event EventHandler? WebStateChanged;
     public Func<bool>? CanStartOperation { get; set; }
     public Func<Task<bool>>? CanInstallUpdateAsync { get; set; }
+    public UpdateHostService HostService { get; set; } = new();
     private bool installationReady;
     private readonly string cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Novora", "updates");
     private string? downloaded;
@@ -30,6 +31,7 @@ public partial class UpdatesView : UserControl
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly Stopwatch elapsed = new();
     private string item = "";
+    private string operationPhase = "idle";
     private bool installing;
     private bool observing;
     private string? checkAttemptId;
@@ -104,6 +106,7 @@ public partial class UpdatesView : UserControl
     public void WebCheck() => Check_Click(this, new RoutedEventArgs());
     public void WebDownload() => Download_Click(this, new RoutedEventArgs());
     public void WebInstall() => Install_Click(this, new RoutedEventArgs());
+    public void WebCancel() => Cancel_Click(this, new RoutedEventArgs());
     public void WebLater() => Later_Click(this, new RoutedEventArgs());
     public void WebSetup() => Setup_Click(this, new RoutedEventArgs());
     public void WebImport() => Import_Click(this, new RoutedEventArgs());
@@ -114,31 +117,39 @@ public partial class UpdatesView : UserControl
         if (TelemetryOptIn.IsChecked != enabled) TelemetryOptIn.IsChecked = enabled;
     }
 
-    public object GetWebState() => new
+    public UpdateSessionState GetWebState()
     {
-        currentVersion = CurrentVersion.Text,
-        channel = ChannelLabel.Text,
-        channelStatus = ChannelStatus.Text,
-        trustHint = TrustHint.Visibility == Visibility.Visible ? TrustHint.Text : "",
-        resultTitle = ResultTitle.Text,
-        resultHint = ResultHint.Text,
-        releaseNotes = ReleaseNotes.Visibility == Visibility.Visible ? ReleaseNotes.Text : "",
-        progressText = ProgressText.Text,
-        progress = UpdateBar.Visibility == Visibility.Visible && UpdateBar.Maximum > 0 ? UpdateBar.Value / UpdateBar.Maximum : 0,
-        busy = OperationRunning,
-        canCheck = CheckButton.IsEnabled,
-        canDownload = DownloadButton.IsEnabled && DownloadButton.Visibility == Visibility.Visible,
-        canInstall = InstallButton.IsEnabled && InstallButton.Visibility == Visibility.Visible,
-        canLater = LaterButton.IsEnabled && LaterButton.Visibility == Visibility.Visible,
-        canSetup = SetupButton.IsEnabled && SetupButton.Visibility == Visibility.Visible,
-        canImport = ImportButton.IsEnabled,
-        historyVisible = HistoryPanel.Visibility == Visibility.Visible,
-        history = HistoryItems.Items.OfType<HistoryEntry>()
-            .Select(entry => new { heading = entry.Heading, metadata = entry.Metadata, detail = entry.Detail })
-            .ToArray(),
-        telemetryOptIn = TelemetryOptIn.IsChecked == true,
-        telemetryStatus = TelemetryStatus.Text
-    };
+        var progress = UpdateBar.Visibility == Visibility.Visible && UpdateBar.Maximum > 0
+            ? Math.Clamp(UpdateBar.Value / UpdateBar.Maximum, 0, 1)
+            : 0;
+        var phase = observing ? "updater-running" : OperationRunning ? operationPhase : "idle";
+        return new UpdateSessionState(
+            CurrentVersion.Text,
+            ChannelLabel.Text,
+            ChannelStatus.Text,
+            TrustHint.Visibility == Visibility.Visible ? TrustHint.Text : "",
+            ResultTitle.Text,
+            ResultHint.Text,
+            ReleaseNotes.Visibility == Visibility.Visible ? ReleaseNotes.Text : "",
+            progress,
+            ProgressText.Text,
+            OperationRunning,
+            CheckButton.IsEnabled && !OperationRunning,
+            DownloadButton.IsEnabled && DownloadButton.Visibility == Visibility.Visible,
+            InstallButton.IsEnabled && InstallButton.Visibility == Visibility.Visible,
+            LaterButton.IsEnabled && LaterButton.Visibility == Visibility.Visible,
+            SetupButton.IsEnabled && SetupButton.Visibility == Visibility.Visible,
+            ImportButton.IsEnabled,
+            OperationRunning && !installing && cancellation is { IsCancellationRequested: false },
+            HistoryPanel.Visibility == Visibility.Visible,
+            HistoryItems.Items.OfType<HistoryEntry>()
+                .Select(entry => new UpdateHistoryState(entry.Heading, entry.Metadata, entry.Detail))
+                .ToArray(),
+            TelemetryOptIn.IsChecked == true,
+            TelemetryStatus.Text,
+            OperationRunning ? new UpdateOperationState(item, phase, progress,
+                !installing && cancellation is { IsCancellationRequested: false }) : null);
+    }
     public void SetInstallationReady(bool ready)
     {
         installationReady = ready;
@@ -176,7 +187,7 @@ public partial class UpdatesView : UserControl
     private async Task<bool> RequireInstallationReadyAsync()
     {
         var ready = false;
-        try { if (CanInstallUpdateAsync is not null) ready = await CanInstallUpdateAsync(); }
+        try { ready = await HostService.CanInstallAsync(); }
         catch { /* Missing or failed live checks must not allow installation. */ }
         SetInstallationReady(ready);
         if (ready) return true;
@@ -325,6 +336,7 @@ public partial class UpdatesView : UserControl
         if (OperationRunning) return;
         if (CanStartOperation?.Invoke() == false) { ProgressText.Text = "请等待当前系统操作完成后更新。"; return; }
         OperationRunning = true; installing = install;
+        operationPhase = install ? "installing" : "preparing";
         cancellation = new CancellationTokenSource();
         elapsed.Restart(); item = install ? "等待管理员授权" : "正在准备";
         Actions.IsEnabled = ImportButton.IsEnabled = ClearCacheButton.IsEnabled = TelemetryOptIn.IsEnabled = false;
@@ -340,6 +352,7 @@ public partial class UpdatesView : UserControl
             item = "正在记录更新结果";
             await FlushTelemetryAsync(cancellation.Token);
             OperationRunning = installing = false; elapsed.Stop(); cancellation.Dispose(); cancellation = null;
+            operationPhase = "idle";
             TelemetryOptIn.IsEnabled = trust is not null;
             Actions.IsEnabled = true; CancelButton.Visibility = UpdateBar.Visibility = Visibility.Collapsed;
             LoadState();
@@ -356,6 +369,7 @@ public partial class UpdatesView : UserControl
         ReleaseNotes.Text = "";
         RefreshInstallAvailability();
         ShowResult("正在检查更新", "优先获取作者端推荐，并在本机验证发布签名。");
+        operationPhase = "checking";
         var attempt = Guid.NewGuid().ToString();
         checkAttemptId = attempt;
         if (TelemetryOptIn.IsChecked == true)
@@ -409,6 +423,7 @@ public partial class UpdatesView : UserControl
     private async void Download_Click(object sender, RoutedEventArgs e) => await ExecuteAsync(async token =>
     {
         if (release is null) return;
+        operationPhase = "downloading";
         var kind = release.Manifest.PayloadType == UpdatePackage.ClientPayload ? UpdatePackage.ClientPayload : UpdatePackage.ServerPayload;
         var directory = Path.Combine(cache, kind, "latest");
         using var client = new UpdateClient();
@@ -425,11 +440,12 @@ public partial class UpdatesView : UserControl
         if (release?.SetupDownload is not { } setup || OperationRunning) return;
         if (setupDownload is not null && File.Exists(setupDownload))
         {
-            Process.Start(new ProcessStartInfo("explorer.exe") { UseShellExecute = false, ArgumentList = { "/select,", setupDownload } });
+            UpdateHostService.RevealFile(setupDownload);
             return;
         }
         await ExecuteAsync(async token =>
         {
+            operationPhase = "downloading-setup";
             var setupDirectory = Path.Combine(cache, "setups", release.Manifest.Version);
             setupDownload = Path.Combine(setupDirectory, "setup.exe");
             await UpdateDownloadCache.SaveReleaseAsync(release, setupDirectory, token);
@@ -441,7 +457,7 @@ public partial class UpdatesView : UserControl
             ProgressText.Text = File.Exists(Path.Combine(Runtime.Root, "active-version.json")) || requiresFullSetup
                 ? "完整安装包下载且校验通过。安装器会在完整维护事务中将版本化应用迁移回根目录，并处理原有版本指针。"
                 : "完整安装包下载且校验通过，可择时运行安装程序。";
-            Process.Start(new ProcessStartInfo("explorer.exe") { UseShellExecute = false, ArgumentList = { "/select,", setupDownload } });
+            UpdateHostService.RevealFile(setupDownload);
         });
     }
 
@@ -483,6 +499,7 @@ public partial class UpdatesView : UserControl
         if (dialog.ShowDialog(Window.GetWindow(this)) != true) return;
         await ExecuteAsync(async token =>
         {
+            operationPhase = "verifying-offline-package";
             downloaded = null; release = null; InstallButton.IsEnabled = DownloadButton.IsEnabled = SetupButton.IsEnabled = false;
             SetupButton.Visibility = ReleaseNotes.Visibility = Visibility.Collapsed;
             RefreshInstallAvailability();
@@ -551,12 +568,15 @@ public partial class UpdatesView : UserControl
         }
         await ExecuteAsync(async _ =>
         {
+            operationPhase = "checking-install-health";
             item = "检查初始化状态与服务健康";
             if (!await RequireInstallationReadyAsync()) return;
+            operationPhase = "awaiting-install-confirmation";
             var prompt = $"重启并安装 Novora {release.Manifest.Version}？\n\n独立更新窗口会持续显示进度；控制中心和托盘会退出，完成后重新启动。业务服务会短暂停止并恢复原运行状态，PostgreSQL 保持运行。安装阶段不能强制取消。";
             if (MessageBox.Show(Window.GetWindow(this), prompt, "Novora 软件更新", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
             { ShowResult("已取消安装", "已校验的更新包仍保留，可稍后安装。", "warning"); ProgressText.Text = ""; return; }
             if (!await RequireInstallationReadyAsync()) return;
+            operationPhase = "starting-updater";
             var installArguments = TelemetryOptIn.IsChecked == true
                 ? new[] { "--application-ui", downloaded, "--installation-id", GetInstallationId(), "--attempt-id", checkAttemptId ?? Guid.NewGuid().ToString(), "--source", release.Source, "--restart-launcher", Path.Combine(Runtime.Root, "NovoraLauncher.exe"), "--restart-tray", Path.Combine(Runtime.Root, "tray", "NovoraTray.exe") }
                 : new[] { "--application-ui", downloaded, "--restart-launcher", Path.Combine(Runtime.Root, "NovoraLauncher.exe"), "--restart-tray", Path.Combine(Runtime.Root, "tray", "NovoraTray.exe") };
@@ -587,15 +607,15 @@ public partial class UpdatesView : UserControl
         if (!File.Exists(path)) throw new FileNotFoundException("缺少更新程序，请使用完整安装包。", path);
         if (clientUpdate || applicationUpdate)
         {
+            operationPhase = "updater-running";
             var observer = new ProcessStartInfo(path) { UseShellExecute = true, WorkingDirectory = Runtime.Root };
             observer.ArgumentList.Add(clientUpdate ? "--client-ui" : "--application-ui");
             foreach (var argument in arguments) observer.ArgumentList.Add(argument);
             Process.Start(observer);
             return;
         }
-        var start = new ProcessStartInfo(path) { UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden };
-        foreach (var argument in arguments) start.ArgumentList.Add(argument);
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动更新程序。");
+        operationPhase = "starting-updater";
+        using var process = UpdateHostService.StartElevated(path, arguments, Runtime.Root);
         // Do not kill an elevated update if the control center closes.
         await process.WaitForExitAsync();
         ReadInstallerProgress();
@@ -626,7 +646,7 @@ public partial class UpdatesView : UserControl
             if (File.Exists(path))
             {
                 var value = JsonSerializer.Deserialize<UpdateProgress>(File.ReadAllText(path), UpdatePackage.Json);
-                if (value is not null) { item = value.Item; UpdateBar.IsIndeterminate = value.Total is not > 0; if (value.Total is > 0) UpdateBar.Value = value.Current * 100d / value.Total.Value; }
+                if (value is not null) { item = value.Item; operationPhase = "updater-running"; UpdateBar.IsIndeterminate = value.Total is not > 0; if (value.Total is > 0) UpdateBar.Value = value.Current * 100d / value.Total.Value; }
             }
         }
         catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException) { }

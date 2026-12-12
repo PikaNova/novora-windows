@@ -145,6 +145,7 @@ public partial class MainWindow : Window
                 await Task.Run(Runtime.InitializationCompleted, lifetime.Token);
             return initializedAndReady;
         };
+        UpdatesPanel.HostService = new UpdateHostService(() => UpdatesPanel.CanInstallUpdateAsync?.Invoke() ?? Task.FromResult(false));
         progressTimer.Tick += (_, _) => UpdateProgressClock();
         Loaded += async (_, _) => { ClampToWorkArea(); UpdateResponsive(); await InitializeOverviewWebViewAsync(); await LoadSettingsAsync(); ShowPage(page); await RefreshAsync(); timer.Start(); };
         SizeChanged += (_, _) => UpdateResponsive();
@@ -318,6 +319,7 @@ public partial class MainWindow : Window
                 case "updateCheck": UpdatesPanel.WebCheck(); break;
                 case "updateDownload": UpdatesPanel.WebDownload(); break;
                 case "updateInstall": UpdatesPanel.WebInstall(); break;
+                case "updateCancel": UpdatesPanel.WebCancel(); break;
                 case "updateLater": UpdatesPanel.WebLater(); break;
                 case "updateSetup": UpdatesPanel.WebSetup(); break;
                 case "updateImport": UpdatesPanel.WebImport(); break;

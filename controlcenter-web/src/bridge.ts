@@ -18,7 +18,7 @@ export type PageAction =
   | 'navigate'
   | 'setupInspect' | 'setupBack' | 'setupNext' | 'setupApply' | 'setupCredential'
   | 'settingsApply' | 'settingsReset'
-  | 'updateCheck' | 'updateDownload' | 'updateInstall' | 'updateLater' | 'updateSetup'
+  | 'updateCheck' | 'updateDownload' | 'updateInstall' | 'updateLater' | 'updateSetup' | 'updateCancel'
   | 'updateImport' | 'updateHistory' | 'updateClearCache' | 'updateTelemetry'
   | 'logRefresh' | 'logExport' | 'logOpenFolder' | 'logOptions'
   | 'backupCreate' | 'backupValidate' | 'backupRestore' | 'backupDelete' | 'backupOpenFolder' | 'backupSelect'
@@ -86,6 +86,13 @@ export interface UpdatesState {
   progress?: number;
   progressText?: string;
   busy?: boolean;
+  operation?: {
+    item?: string;
+    phase?: string;
+    progress?: number;
+    canCancel?: boolean;
+  };
+  canCancel?: boolean;
   canCheck?: boolean;
   canDownload?: boolean;
   canInstall?: boolean;
