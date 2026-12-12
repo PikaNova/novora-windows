@@ -19,7 +19,7 @@ export type PageAction =
   | 'setupInspect' | 'setupBack' | 'setupNext' | 'setupApply' | 'setupCredential'
   | 'settingsApply' | 'settingsReset'
   | 'updateCheck' | 'updateDownload' | 'updateInstall' | 'updateLater' | 'updateSetup'
-  | 'updateRecover' | 'updateImport' | 'updateHistory' | 'updateClearCache' | 'updateTelemetry'
+  | 'updateImport' | 'updateHistory' | 'updateClearCache' | 'updateTelemetry'
   | 'logRefresh' | 'logExport' | 'logOpenFolder' | 'logOptions'
   | 'backupCreate' | 'backupValidate' | 'backupRestore' | 'backupDelete' | 'backupOpenFolder' | 'backupSelect'
   | 'aboutCopy';
@@ -91,7 +91,6 @@ export interface UpdatesState {
   canInstall?: boolean;
   canLater?: boolean;
   canSetup?: boolean;
-  canRecover?: boolean;
   canImport?: boolean;
   history?: { heading: string; metadata: string; detail: string }[];
   telemetryOptIn?: boolean;
