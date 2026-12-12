@@ -20,6 +20,7 @@ Copy-Item "$PSScriptRoot/operation-progress.ps1", "$PSScriptRoot/install-recover
 if (-not (Get-Variable NovoraFixtureServices -Scope Global -ErrorAction SilentlyContinue)) {
   $global:NovoraFixtureServices = @{ Novora = 'Stopped'; NovoraPostgreSQL = 'Stopped' }
   $global:NovoraFixtureBackupStarted = $false
+  $global:NovoraFixtureProgress = @()
 }
 function Enter-NovoraMaintenance { return $null }
 function Assert-NovoraUpdateReady { }
@@ -38,7 +39,7 @@ function Wait-NovoraService { param([string]$Name, [string]$State); if ($global:
 function Wait-NovoraHealth { }
 function Assert-NovoraPostgresMajor { }
 function Invoke-NovoraPreInstallBackup { $global:NovoraFixtureBackupStarted = $true; $global:NovoraFixtureServices.NovoraPostgreSQL = 'Running'; throw 'simulated backup process termination' }
-function Write-NovoraProgress { }
+function Write-NovoraProgress { param([string]$Stage, [string]$Item, [string]$Status = 'running'); $global:NovoraFixtureProgress += [pscustomobject]@{ Stage = $Stage; Item = $Item; Status = $Status } }
 '@, (New-Object Text.UTF8Encoding($false)))
 
 try {
@@ -92,13 +93,26 @@ try {
   [IO.File]::WriteAllText($statePath, ($terminalState | ConvertTo-Json -Depth 4))
   . "$scripts/operation-progress.ps1"
   Update-NovoraInstallJournal -DataRoot $data -Phase 'completed' -AttemptId $terminalState.attemptId | Out-Null
+  $global:NovoraFixtureProgress = @()
   $global:NovoraFixtureSnapshotHandle = [IO.File]::Open((Join-Path $snapshot 'app.txt'), 'Open', 'Read', 'None')
-  & "$scripts/restore-install-services.ps1" -InstallRoot $install -DataRoot $data -LockAlreadyHeld -Rollback
+  $cleanupFailed = $false
+  try { & "$scripts/restore-install-services.ps1" -InstallRoot $install -DataRoot $data -LockAlreadyHeld -Rollback } catch { $cleanupFailed = $true }
+  Assert $cleanupFailed 'terminal recovery cleanup failure is surfaced as a failed recovery command'
   Assert ((Test-Path $statePath) -and (Test-Path $snapshot)) 'failed snapshot cleanup retains recovery marker and snapshot for retry'
+  $failedJournal = [IO.File]::ReadAllText((Join-Path $data 'config\windows-install-state.json')) | ConvertFrom-Json
+  Assert ($failedJournal.phase -eq 'completed' -and [string]$failedJournal.attemptId -eq $terminalState.attemptId) 'cleanup failure preserves the terminal journal and attemptId'
+  Assert (-not @($global:NovoraFixtureProgress | Where-Object Status -eq 'succeeded')) 'cleanup failure does not report a successful recovery progress state'
   $global:NovoraFixtureSnapshotHandle.Dispose()
   $global:NovoraFixtureSnapshotHandle = $null
   & "$scripts/restore-install-services.ps1" -InstallRoot $install -DataRoot $data -LockAlreadyHeld -Rollback
   Assert (-not (Test-Path $statePath) -and -not (Test-Path $snapshot)) 'terminal recovery cleanup is idempotent after an interrupted cleanup'
+
+  $conflictingState = @{ attemptId = 'different-attempt'; installRoot = [IO.Path]::GetFullPath($install); recoverySource = [IO.Path]::GetFullPath($scripts); snapshotReady = $false; oldFiles = @(); serviceWasRunning = $false; databaseWasRunning = $false; port = 3000 }
+  [IO.File]::WriteAllText($statePath, ($conflictingState | ConvertTo-Json -Depth 4))
+  $attemptMismatchRejected = $false
+  try { & "$scripts/restore-install-services.ps1" -InstallRoot $install -DataRoot $data -LockAlreadyHeld -Rollback } catch { $attemptMismatchRejected = $true }
+  $preservedJournal = [IO.File]::ReadAllText((Join-Path $data 'config\windows-install-state.json')) | ConvertFrom-Json
+  Assert ($attemptMismatchRejected -and $preservedJournal.phase -eq 'completed' -and [string]$preservedJournal.attemptId -eq $terminalState.attemptId) 'attemptId mismatch is rejected without downgrading the terminal journal'
 
   [IO.File]::WriteAllText($statePath, '{"attemptId":"blocked-maintenance"}')
   $maintenanceBlocked = $false
@@ -107,6 +121,6 @@ try {
   Write-Output 'INSTALL RECOVERY RESILIENCE SMOKE PASS (isolated fixtures only)'
 } finally {
   if ($global:NovoraFixtureSnapshotHandle) { $global:NovoraFixtureSnapshotHandle.Dispose() }
-  Remove-Variable NovoraFixtureServices,NovoraFixtureBackupStarted,NovoraFixtureSnapshotHandle,NovoraFixtureSnapshotPath -Scope Global -ErrorAction SilentlyContinue
+  Remove-Variable NovoraFixtureServices,NovoraFixtureBackupStarted,NovoraFixtureProgress,NovoraFixtureSnapshotHandle,NovoraFixtureSnapshotPath -Scope Global -ErrorAction SilentlyContinue
   Write-Output "Retained isolated fixtures: $root"
 }

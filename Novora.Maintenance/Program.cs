@@ -37,6 +37,10 @@ internal static class Program
 internal sealed record Invocation(string Runner, string InstallRoot, string DataRoot, string TargetVersion,
     bool Silent, bool LockAlreadyHeld, bool FullInstall, int TimeoutSeconds, string[] RunnerArguments)
 {
+    private const int DefaultTimeoutSeconds = 2850;
+    private const int MinimumTimeoutSeconds = 60;
+    private const int MaximumTimeoutSeconds = 7200;
+
     public static Invocation Parse(string[] args)
     {
         string Value(ref int index) => ++index < args.Length ? args[index] : throw new ArgumentException("维护宿主参数不完整。");
@@ -45,7 +49,7 @@ internal sealed record Invocation(string Runner, string InstallRoot, string Data
         var lockAlreadyHeld = false;
         var fullInstall = false;
         var repairOnly = false;
-        var timeout = 2850;
+        int? timeout = null;
         var separator = Array.IndexOf(args, "--");
         var optionEnd = separator < 0 ? args.Length : separator;
         for (var i = 0; i < optionEnd; i++)
@@ -57,7 +61,9 @@ internal sealed record Invocation(string Runner, string InstallRoot, string Data
                 case "--data-root": dataRoot = Value(ref i); break;
                 case "--target-version": targetVersion = Value(ref i); break;
                 case "--timeout-seconds":
-                    if (!int.TryParse(Value(ref i), out timeout) || timeout is < 60 or > 7200) throw new ArgumentException("维护超时范围无效。");
+                    if (!int.TryParse(Value(ref i), out var requestedTimeout) || requestedTimeout is < MinimumTimeoutSeconds or > MaximumTimeoutSeconds)
+                        throw new ArgumentException($"维护超时范围无效（{MinimumTimeoutSeconds}-{MaximumTimeoutSeconds} 秒）。");
+                    timeout = requestedTimeout;
                     break;
                 case "--silent": silent = true; break;
                 case "--lock-already-held": lockAlreadyHeld = true; break;
@@ -70,6 +76,7 @@ internal sealed record Invocation(string Runner, string InstallRoot, string Data
             throw new ArgumentException("缺少 runner、安装目录、数据目录或脚本参数分隔符。");
         var runnerArguments = args[(separator + 1)..];
         runnerArguments = [.. runnerArguments, "-InstallRoot", installRoot, "-DataRoot", dataRoot, "-Headless"];
+        fullInstall |= runnerArguments.Contains("-FullInstall", StringComparer.OrdinalIgnoreCase);
         // The host either acquired the shared mutex itself or the caller explicitly
         // guarantees it; nested runners therefore reuse that transaction lock.
         runnerArguments = [.. runnerArguments, "-LockAlreadyHeld"];
@@ -77,8 +84,11 @@ internal sealed record Invocation(string Runner, string InstallRoot, string Data
         if (repairOnly) runnerArguments = [.. runnerArguments, "-RepairOnly"];
         if (!string.IsNullOrWhiteSpace(targetVersion)) runnerArguments = [.. runnerArguments, "-TargetVersion", targetVersion];
         if (silent) runnerArguments = [.. runnerArguments, "-Silent"];
+        // Full-install runner steps already enforce their own deadlines and may enter
+        // a longer automatic rollback. Do not let a host-wide stopwatch interrupt it.
+        var effectiveTimeout = timeout ?? (fullInstall ? 0 : DefaultTimeoutSeconds);
         return new(Path.GetFullPath(runner), Path.GetFullPath(installRoot), Path.GetFullPath(dataRoot), targetVersion ?? "",
-            silent, lockAlreadyHeld, fullInstall, timeout, runnerArguments);
+            silent, lockAlreadyHeld, fullInstall, effectiveTimeout, runnerArguments);
     }
 }
 
@@ -319,7 +329,7 @@ internal sealed class MaintenanceOperation : IDisposable
             TerminateAfterTimeout($"维护阶段“{Item}”超过 {StageTimeoutSeconds} 秒上限，已请求结束进程树。");
             return;
         }
-        if (elapsed.Elapsed.TotalSeconds >= invocation.TimeoutSeconds)
+        if (invocation.TimeoutSeconds > 0 && elapsed.Elapsed.TotalSeconds >= invocation.TimeoutSeconds)
         {
             TerminateAfterTimeout($"维护操作超过 {invocation.TimeoutSeconds} 秒，已请求结束进程树。");
         }

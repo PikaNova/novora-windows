@@ -91,16 +91,31 @@ try {
   $state = [IO.File]::ReadAllText($statePath) | ConvertFrom-Json
   $journalPath = Join-Path $DataRoot 'config\windows-install-state.json'
   $journal = if (Test-Path -LiteralPath $journalPath -PathType Leaf) { [IO.File]::ReadAllText($journalPath) | ConvertFrom-Json } else { $null }
-  if ($journal -and $journal.attemptId -and $state.attemptId -and $journal.attemptId -ne $state.attemptId) { throw '安装恢复记录与 journal 尝试编号不一致。' }
+  $stateAttemptId = [string]$state.attemptId
+  $journalAttemptId = if ($journal) { [string]$journal.attemptId } else { '' }
+  if ($journal -and $journal.phase -in @('completed', 'rolled-back')) { $terminalWritten = $true }
+  if ($journal -and $journalAttemptId -and $stateAttemptId -and $journalAttemptId -ne $stateAttemptId) { throw '安装恢复记录与 journal 尝试编号不一致。' }
   # A failed preflight must never roll back a recovery record from an earlier setup.
   $allowedRecoverySources = @([IO.Path]::GetFullPath($PSScriptRoot), [IO.Path]::GetFullPath((Join-Path $DataRoot 'install-recovery\engine')))
   if ($CurrentAttemptOnly -and [string]$state.recoverySource -notin $allowedRecoverySources) { return }
   if ([string]$state.recoverySource -notin $allowedRecoverySources) { throw '安装恢复记录的恢复引擎路径无效。' }
   if (-not ([string]$state.installRoot).Equals([IO.Path]::GetFullPath($InstallRoot), [StringComparison]::OrdinalIgnoreCase)) { throw '安装恢复记录与安装目录不匹配。' }
   $snapshot = Join-Path $DataRoot 'install-recovery\files'
-  if ($journal -and $journal.attemptId -eq $state.attemptId -and $journal.phase -in @('completed', 'rolled-back')) {
+  if ($journal -and $journal.phase -in @('completed', 'rolled-back')) {
+    if (-not $stateAttemptId -or -not $journalAttemptId -or $journalAttemptId -ne $stateAttemptId) {
+      throw '终态安装恢复记录缺少匹配的 attemptId，拒绝清理不属于当前事务的恢复文件。'
+    }
+    # The terminal journal is authoritative for this retry. Keep it terminal if
+    # cleanup fails so the same attempt can safely retry cleanup without rerunning
+    # service or file recovery.
+    $terminalWritten = $true
     try { Remove-NovoraRecoveryArtifacts -StatePath $statePath -Snapshot $snapshot }
-    catch { Write-Warning '安装已完成，但恢复标记或旧程序快照未清理，请重试恢复清理。' }
+    catch {
+      $cleanupError = $_.Exception.Message
+      try { Update-NovoraInstallJournal -DataRoot $DataRoot -Phase ([string]$journal.phase) -AttemptId $stateAttemptId -LastError $cleanupError | Out-Null } catch { }
+      throw "安装已完成，但恢复标记或旧程序快照未清理，请重新运行 restore-install-services.ps1 -Rollback 完成清理。原始错误：$cleanupError"
+    }
+    Write-NovoraProgress -Stage recovery -Item '已清理终态恢复残留' -Status succeeded -Current 1 -Total 1
     return
   }
   Assert-NovoraServicePath Novora (Join-Path $InstallRoot 'NovoraServiceHost.exe')
@@ -195,7 +210,11 @@ try {
   Update-NovoraInstallJournal -DataRoot $DataRoot -Phase $terminalPhase -AttemptId $state.attemptId -LastError '' | Out-Null
   $terminalWritten = $true
   try { Remove-NovoraRecoveryArtifacts -StatePath $statePath -Snapshot $snapshot }
-  catch { Write-Warning '安装已完成，但恢复标记或旧程序快照未清理，请重试恢复清理。' }
+  catch {
+    $cleanupError = $_.Exception.Message
+    try { Update-NovoraInstallJournal -DataRoot $DataRoot -Phase $terminalPhase -AttemptId $state.attemptId -LastError $cleanupError | Out-Null } catch { }
+    throw "安装已完成，但恢复标记或旧程序快照未清理，请重新运行 restore-install-services.ps1 -Rollback 完成清理。原始错误：$cleanupError"
+  }
   Write-NovoraProgress -Stage recovery -Item '原有服务运行状态已恢复' -Status succeeded -Current 1 -Total 1
 } catch {
   if (-not $terminalWritten) {
