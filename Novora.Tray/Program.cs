@@ -27,10 +27,7 @@ sealed class TrayApplicationContext : ApplicationContext
 {
     private readonly CancellationTokenSource updateExitLifetime = new();
     private readonly NotifyIcon icon;
-    private readonly TrayMenuItem stateItem;
-    private readonly TrayMenuItem serviceStart;
-    private readonly TrayMenuItem serviceRestart;
-    private readonly TrayMenuItem serviceStop;
+    private readonly NativeTrayMenu nativeMenu;
     private TrayServiceState serviceState;
     private string? operationText;
     private int statusGeneration;
@@ -48,25 +45,30 @@ sealed class TrayApplicationContext : ApplicationContext
     private bool operating;
     private bool checkingUpdates;
     private bool updateNotificationActive;
+    private DateTimeOffset statusRefreshedAt;
     private readonly DateTimeOffset updateCheckNotBefore = DateTimeOffset.UtcNow.AddMinutes(1);
     private UpdateCheckState updateCheckState;
     private string version = "Novora";
+
+    private static readonly TimeSpan StatusRefreshAge = TimeSpan.FromSeconds(15);
 
     public TrayApplicationContext()
     {
         packageVersion = ReadPackageVersion();
         updateCheckState = updateCheckStore.Read();
-        stateItem = new TrayMenuItem("正在读取状态…", kind: TrayItemKind.Status) { Enabled = false };
-        serviceStart = new TrayMenuItem("启动服务", "\uE768", action: () => RunServiceCommand("start", "正在启动服务…"));
-        serviceRestart = new TrayMenuItem("重启服务", "\uE777", action: () => RunServiceCommand("restart", "正在重启服务…"));
-        serviceStop = new TrayMenuItem("停止服务", "\uE71A", TrayItemKind.Danger, () => StopService());
+        nativeMenu = new NativeTrayMenu(updateCheckState.Enabled);
         var iconPath = Path.Combine(root, "favicon.ico");
         var trayIcon = File.Exists(iconPath) ? new Icon(iconPath) : SystemIcons.Application;
         icon = new NotifyIcon { Icon = trayIcon, Text = "Novora", Visible = true };
-        icon.ContextMenuStrip = BuildMenu();
         icon.MouseUp += (_, e) =>
         {
             if (e.Button == MouseButtons.Left) LaunchWinUi("--status-window");
+            if (e.Button == MouseButtons.Right)
+            {
+                UpdateMenuState();
+                nativeMenu.ShowAtCursor(HandleMenuCommand);
+                if (StatusNeedsRefresh) _ = RefreshStatusAsync();
+            }
         };
         icon.BalloonTipClicked += (_, _) =>
         {
@@ -118,44 +120,32 @@ sealed class TrayApplicationContext : ApplicationContext
         catch (Exception exception) { MessageBox.Show(exception.Message, "Novora"); }
     }
 
-    private ContextMenuStrip BuildMenu()
+    private bool StatusNeedsRefresh => statusRefreshedAt == default || DateTimeOffset.UtcNow - statusRefreshedAt >= StatusRefreshAge;
+
+    private void HandleMenuCommand(int command)
     {
-        var menu = new TrayMenu();
-        TrayMenuItem Entry(string text, string glyph, Action action) => new(text, glyph, action: action);
-        menu.Items.Add(new TrayMenuItem("Novora 学校服务端", kind: TrayItemKind.Heading));
-        menu.Items.Add(stateItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(Entry("打开控制中心(&O)", "\uE80F", () => LaunchWinUi("--overview")));
-        menu.Items.Add(Entry("在浏览器中打开(&B)", "\uE774", OpenNovora));
-        var lan = Entry("局域网访问地址", "\uE968", CopyLanAddress);
-        lan.DropDownItems.Add(Entry("复制地址", "\uE8C8", CopyLanAddress));
-        lan.DropDownItems.Add(Entry("在浏览器中打开", "\uE774", () => OpenUrl(LanAddress())));
-        menu.Items.Add(lan);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(serviceStart);
-        menu.Items.Add(serviceStop);
-        menu.Items.Add(serviceRestart);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(Entry("查看日志(&L)", "\uE8A5", () => LaunchWinUi("--logs")));
-        menu.Items.Add(Entry("备份与恢复(&R)", "\uE74E", () => LaunchWinUi("--backups")));
-        menu.Items.Add(Entry("软件更新(&U)", "\uE896", () => LaunchWinUi("--updates")));
-        menu.Items.Add(Entry("立即检查更新", "\uE721", () => _ = CheckUpdatesAsync(manual: true)));
-        var autoUpdate = new ToolStripMenuItem("自动检查更新") { CheckOnClick = true, Checked = updateCheckState.Enabled, ToolTipText = "仅检查并提醒，不会自动下载或安装。" };
-        autoUpdate.CheckedChanged += (_, _) =>
+        switch (command)
         {
-            updateCheckState = updateCheckState with { Enabled = autoUpdate.Checked };
-            updateCheckStore.Write(updateCheckState);
-        };
-        menu.Items.Add(autoUpdate);
-        menu.Items.Add(Entry("Windows 设置(&S)", "\uE713", OpenSystemSettings));
-        menu.Items.Add(Entry("初始化与修复(&I)", "\uE90F", OpenWindowsSetup));
-        menu.Items.Add(new ToolStripSeparator());
-        var exit = Entry("退出托盘(&X)", "\uE8BB", ExitThread);
-        exit.Kind = TrayItemKind.Danger;
-        exit.ToolTipText = "仅退出托盘，后台服务继续运行。";
-        menu.Items.Add(exit);
-        menu.Opening += (_, _) => { UpdateMenuState(); _ = RefreshStatusAsync(); };
-        return menu;
+            case NativeTrayMenu.OpenControlCenter: LaunchWinUi("--overview"); break;
+            case NativeTrayMenu.OpenBrowser: OpenNovora(); break;
+            case NativeTrayMenu.CopyLanAddress: CopyLanAddress(); break;
+            case NativeTrayMenu.OpenLanBrowser: OpenUrl(LanAddress()); break;
+            case NativeTrayMenu.StartService: RunServiceCommand("start", "正在启动服务…"); break;
+            case NativeTrayMenu.StopService: StopService(); break;
+            case NativeTrayMenu.RestartService: RunServiceCommand("restart", "正在重启服务…"); break;
+            case NativeTrayMenu.OpenLogs: LaunchWinUi("--logs"); break;
+            case NativeTrayMenu.OpenBackups: LaunchWinUi("--backups"); break;
+            case NativeTrayMenu.OpenUpdates: LaunchWinUi("--updates"); break;
+            case NativeTrayMenu.CheckUpdates: _ = CheckUpdatesAsync(manual: true); break;
+            case NativeTrayMenu.ToggleAutoUpdate:
+                updateCheckState = updateCheckState with { Enabled = !updateCheckState.Enabled };
+                updateCheckStore.Write(updateCheckState);
+                nativeMenu.SetAutoUpdateChecked(updateCheckState.Enabled);
+                break;
+            case NativeTrayMenu.OpenSystemSettings: OpenSystemSettings(); break;
+            case NativeTrayMenu.OpenWindowsSetup: OpenWindowsSetup(); break;
+            case NativeTrayMenu.ExitTray: ExitThread(); break;
+        }
     }
 
     private void UpdateMenuState()
@@ -163,19 +153,17 @@ sealed class TrayApplicationContext : ApplicationContext
         if (exiting) return;
         var text = operationText ?? serviceState switch
         {
-            TrayServiceState.Missing => "服务未安装 · 请初始化或修复",
-            TrayServiceState.Stopped => "服务已停止",
-            TrayServiceState.Starting => "服务正在启动…",
-            TrayServiceState.Stopping => "服务正在停止…",
-            TrayServiceState.Running => healthy ? "服务运行正常" : "服务运行中 · 健康检查未通过",
-            TrayServiceState.Other => "服务已暂停或状态异常",
-            _ => "无法读取服务状态"
+            TrayServiceState.Missing => "服务状态：未安装 · 请初始化或修复",
+            TrayServiceState.Stopped => "服务状态：已停止",
+            TrayServiceState.Starting => "服务状态：正在启动…",
+            TrayServiceState.Stopping => "服务状态：正在停止…",
+            TrayServiceState.Running => healthy ? "服务状态：运行正常" : "服务状态：运行中 · 健康检查未通过",
+            TrayServiceState.Other => "服务状态：已暂停或状态异常",
+            _ => "服务状态：无法读取"
         };
-        stateItem.Text = text;
-        stateItem.Healthy = healthy && serviceState == TrayServiceState.Running;
         icon.Text = "Novora · " + text;
-        serviceStart.Enabled = !operating && serviceState == TrayServiceState.Stopped;
-        serviceRestart.Enabled = serviceStop.Enabled = !operating && serviceState == TrayServiceState.Running;
+        nativeMenu.SetServiceState(serviceState, operating);
+        nativeMenu.SetAutoUpdateChecked(updateCheckState.Enabled);
     }
     private string EnvPath => Path.Combine(dataRoot, "config", ".env");
     private void ReadPort()
@@ -253,6 +241,7 @@ sealed class TrayApplicationContext : ApplicationContext
         finally
         {
             refreshing = false;
+            statusRefreshedAt = DateTimeOffset.UtcNow;
             if (!exiting && !operating)
             {
                 if (generation != statusGeneration) await RefreshStatusAsync();
@@ -450,7 +439,7 @@ sealed class TrayApplicationContext : ApplicationContext
     private static void OpenFolder(string path) { Directory.CreateDirectory(path); OpenUrl(path); }
     private static void OpenUrl(string target) { try { Process.Start(new ProcessStartInfo(target) { UseShellExecute = true }); } catch (Exception exception) { MessageBox.Show(exception.Message, "Novora"); } }
     private void ShowToast(string title, string text) => icon.ShowBalloonTip(3000, title, text, ToolTipIcon.Info);
-    protected override void ExitThreadCore() { exiting = true; updateExitLifetime.Cancel(); timer.Stop(); timer.Dispose(); icon.Visible = false; icon.ContextMenuStrip?.Dispose(); icon.Dispose(); http.Dispose(); updateExitLifetime.Dispose(); base.ExitThreadCore(); }
+    protected override void ExitThreadCore() { exiting = true; updateExitLifetime.Cancel(); timer.Stop(); timer.Dispose(); icon.Visible = false; nativeMenu.Dispose(); icon.Dispose(); http.Dispose(); updateExitLifetime.Dispose(); base.ExitThreadCore(); }
     private sealed record HealthResponse(bool Ok, string? Version);
 }
 
