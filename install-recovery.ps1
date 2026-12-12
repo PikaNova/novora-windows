@@ -26,11 +26,46 @@ function Resolve-NovoraPayloadFile([string]$Root, [string]$Name) {
   return $path
 }
 
-function Copy-NovoraPayloadFiles([string]$Source, [string]$Destination, [string[]]$Names) {
+function Copy-NovoraPayloadFiles([string]$Source, [string]$Destination, [string[]]$Names, [string]$Stage = 'snapshot') {
+  $totalFiles = $Names.Count
+  $totalBytes = 0L
+  Write-NovoraProgress -Stage $Stage -Item '正在准备程序文件' -FilesTotal $totalFiles
+  foreach ($name in $Names) { $totalBytes += (Get-Item -LiteralPath (Resolve-NovoraPayloadFile $Source $name)).Length }
+  $files = 0
+  $bytes = 0L
+  $watch = [Diagnostics.Stopwatch]::StartNew()
+  $lastReported = -500L
+  $buffer = New-Object byte[] (1024 * 1024)
   foreach ($name in $Names) {
     $from = Resolve-NovoraPayloadFile $Source $name
     $to = Resolve-NovoraPayloadFile $Destination $name
     New-Item -ItemType Directory -Force -Path (Split-Path $to -Parent) | Out-Null
-    Copy-Item -LiteralPath $from -Destination $to -Force
+    $inputStream = $null
+    $outputStream = $null
+    try {
+      $inputStream = [IO.File]::OpenRead($from)
+      $outputStream = [IO.File]::Open($to, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+      while (($read = $inputStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+        $outputStream.Write($buffer, 0, $read)
+        $bytes += $read
+        if ($watch.ElapsedMilliseconds - $lastReported -ge 500) {
+          Write-NovoraProgress -Stage $Stage -Item $name -BytesCurrent $bytes -BytesTotal $totalBytes -FilesCurrent $files -FilesTotal $totalFiles -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds)
+          $lastReported = $watch.ElapsedMilliseconds
+        }
+      }
+    } finally {
+      if ($outputStream) { $outputStream.Dispose() }
+      if ($inputStream) { $inputStream.Dispose() }
+    }
+    $metadata = Get-Item -LiteralPath $from
+    [IO.File]::SetCreationTimeUtc($to, $metadata.CreationTimeUtc)
+    [IO.File]::SetLastWriteTimeUtc($to, $metadata.LastWriteTimeUtc)
+    [IO.File]::SetAttributes($to, $metadata.Attributes)
+    $files++
+    if ($watch.ElapsedMilliseconds - $lastReported -ge 500 -or $files -eq $totalFiles) {
+      Write-NovoraProgress -Stage $Stage -Item $name -BytesCurrent $bytes -BytesTotal $totalBytes -FilesCurrent $files -FilesTotal $totalFiles -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds)
+      $lastReported = $watch.ElapsedMilliseconds
+    }
   }
+  Write-NovoraProgress -Stage $Stage -Item '程序文件已保存' -Status succeeded -BytesCurrent $bytes -BytesTotal $totalBytes -FilesCurrent $files -FilesTotal $totalFiles -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds)
 }

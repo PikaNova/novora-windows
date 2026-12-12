@@ -14,6 +14,7 @@ namespace Novora.ControlCenter;
 public partial class UpdatesView : UserControl
 {
     public static bool OperationRunning { get; private set; }
+    public event EventHandler? WebStateChanged;
     public Func<bool>? CanStartOperation { get; set; }
     public Func<Task<bool>>? CanInstallUpdateAsync { get; set; }
     private bool installationReady;
@@ -94,10 +95,52 @@ public partial class UpdatesView : UserControl
             if (installing) ReadInstallerProgress();
             if (observing) ReadInstallerProgress();
             if (OperationRunning) ProgressText.Text = $"{item} · 已等待 {(int)elapsed.Elapsed.TotalSeconds} 秒";
+            WebStateChanged?.Invoke(this, EventArgs.Empty);
         };
         RefreshInstallAvailability();
     }
 
+    // WebView actions delegate to the existing, validated WPF update workflow.
+    public void WebCheck() => Check_Click(this, new RoutedEventArgs());
+    public void WebDownload() => Download_Click(this, new RoutedEventArgs());
+    public void WebInstall() => Install_Click(this, new RoutedEventArgs());
+    public void WebLater() => Later_Click(this, new RoutedEventArgs());
+    public void WebSetup() => Setup_Click(this, new RoutedEventArgs());
+    public void WebRecover() => Recover_Click(this, new RoutedEventArgs());
+    public void WebImport() => Import_Click(this, new RoutedEventArgs());
+    public void WebHistory() => History_Click(this, new RoutedEventArgs());
+    public void WebClearCache() => ClearCache_Click(this, new RoutedEventArgs());
+    public void WebTelemetry(bool enabled)
+    {
+        if (TelemetryOptIn.IsChecked != enabled) TelemetryOptIn.IsChecked = enabled;
+    }
+
+    public object GetWebState() => new
+    {
+        currentVersion = CurrentVersion.Text,
+        channel = ChannelLabel.Text,
+        channelStatus = ChannelStatus.Text,
+        trustHint = TrustHint.Visibility == Visibility.Visible ? TrustHint.Text : "",
+        resultTitle = ResultTitle.Text,
+        resultHint = ResultHint.Text,
+        releaseNotes = ReleaseNotes.Visibility == Visibility.Visible ? ReleaseNotes.Text : "",
+        progressText = ProgressText.Text,
+        progress = UpdateBar.Visibility == Visibility.Visible && UpdateBar.Maximum > 0 ? UpdateBar.Value / UpdateBar.Maximum : 0,
+        busy = OperationRunning,
+        canCheck = CheckButton.IsEnabled,
+        canDownload = DownloadButton.IsEnabled && DownloadButton.Visibility == Visibility.Visible,
+        canInstall = InstallButton.IsEnabled && InstallButton.Visibility == Visibility.Visible,
+        canLater = LaterButton.IsEnabled && LaterButton.Visibility == Visibility.Visible,
+        canSetup = SetupButton.IsEnabled && SetupButton.Visibility == Visibility.Visible,
+        canRecover = RecoverButton.IsEnabled && RecoverButton.Visibility == Visibility.Visible,
+        canImport = ImportButton.IsEnabled,
+        historyVisible = HistoryPanel.Visibility == Visibility.Visible,
+        history = HistoryItems.Items.OfType<HistoryEntry>()
+            .Select(entry => new { heading = entry.Heading, metadata = entry.Metadata, detail = entry.Detail })
+            .ToArray(),
+        telemetryOptIn = TelemetryOptIn.IsChecked == true,
+        telemetryStatus = TelemetryStatus.Text
+    };
     public void SetInstallationReady(bool ready)
     {
         installationReady = ready;

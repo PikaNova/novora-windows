@@ -8,11 +8,13 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using Microsoft.Web.WebView2.Core;
 
 namespace Novora.ControlCenter;
 
 public partial class MainWindow : Window
 {
+    private const string OverviewHost = "appassets.novora";
     private readonly CancellationTokenSource lifetime = new();
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(10) };
     private readonly DispatcherTimer searchTimer = new() { Interval = TimeSpan.FromMilliseconds(200) };
@@ -35,6 +37,8 @@ public partial class MainWindow : Window
     private int itemTimeout;
     private bool initializedAndReady;
     private bool inspectionPassed;
+    private bool webViewReady;
+    private bool webViewInitStarted;
     private IReadOnlyList<InspectionItem> inspectionItems = Array.Empty<InspectionItem>();
     private LogRow[] logRows = Array.Empty<LogRow>();
     private string? logNotice;
@@ -111,6 +115,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         operationProgress = new Progress<OperationProgress>(ReportProgress);
         UpdatesPanel.CanStartOperation = () => !busy && !inspecting && !refreshing;
+        UpdatesPanel.WebStateChanged += (_, _) => PublishOverviewState();
         UpdatesPanel.CanInstallUpdateAsync = async () =>
         {
             if (!await Task.Run(Runtime.InitializationCompleted, lifetime.Token)) return false;
@@ -120,7 +125,7 @@ public partial class MainWindow : Window
             return initializedAndReady;
         };
         progressTimer.Tick += (_, _) => UpdateProgressClock();
-        Loaded += async (_, _) => { ClampToWorkArea(); UpdateResponsive(); await LoadSettingsAsync(); ShowPage(page); await RefreshAsync(); timer.Start(); };
+        Loaded += async (_, _) => { ClampToWorkArea(); UpdateResponsive(); await InitializeOverviewWebViewAsync(); await LoadSettingsAsync(); ShowPage(page); await RefreshAsync(); timer.Start(); };
         SizeChanged += (_, _) => UpdateResponsive();
         timer.Tick += async (_, _) => { if (IsVisible && WindowState != WindowState.Minimized && !busy && !UpdatesView.OperationRunning) { Theme.Apply(Theme.SystemPrefersDark()); await RefreshAsync(); } };
         searchTimer.Tick += (_, _) => { searchTimer.Stop(); FilterLogs(); };
@@ -139,12 +144,15 @@ public partial class MainWindow : Window
         var previousPage = currentPage;
         currentPage = page is "setup" or "settings" or "updates" or "logs" or "backups" or "about" ? page : "overview";
         UpdateRefreshInterval();
-        OverviewPage.Visibility = currentPage == "overview" ? Visibility.Visible : Visibility.Collapsed;
-        SettingsPage.Visibility = currentPage is "settings" or "setup" ? Visibility.Visible : Visibility.Collapsed;
-        UpdatesPage.Visibility = currentPage == "updates" ? Visibility.Visible : Visibility.Collapsed;
-        LogsPage.Visibility = currentPage == "logs" ? Visibility.Visible : Visibility.Collapsed;
-        BackupsPage.Visibility = currentPage == "backups" ? Visibility.Visible : Visibility.Collapsed;
-        AboutPage.Visibility = currentPage == "about" ? Visibility.Visible : Visibility.Collapsed;
+        // Once WebView2 is ready it owns the complete content area; the WPF pages remain
+        // available as a native fallback when the embedded frontend cannot load.
+        OverviewWebView.Visibility = webViewReady ? Visibility.Visible : Visibility.Collapsed;
+        OverviewPage.Visibility = !webViewReady && currentPage == "overview" ? Visibility.Visible : Visibility.Collapsed;
+        SettingsPage.Visibility = !webViewReady && currentPage is ("settings" or "setup") ? Visibility.Visible : Visibility.Collapsed;
+        UpdatesPage.Visibility = !webViewReady && currentPage == "updates" ? Visibility.Visible : Visibility.Collapsed;
+        LogsPage.Visibility = !webViewReady && currentPage == "logs" ? Visibility.Visible : Visibility.Collapsed;
+        BackupsPage.Visibility = !webViewReady && currentPage == "backups" ? Visibility.Visible : Visibility.Collapsed;
+        AboutPage.Visibility = !webViewReady && currentPage == "about" ? Visibility.Visible : Visibility.Collapsed;
         Mark.SetSelected(NavOverview, currentPage == "overview");
         Mark.SetSelected(NavSetup, currentPage == "setup");
         Mark.SetSelected(NavSettings, currentPage == "settings");
@@ -165,7 +173,270 @@ public partial class MainWindow : Window
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
         if (IsLoaded) _ = RefreshAsync();
+        PublishOverviewState();
     }
+
+    private async Task InitializeOverviewWebViewAsync()
+    {
+        if (webViewInitStarted) return;
+        webViewInitStarted = true;
+        var webRoot = Path.Combine(Runtime.Root, "Web");
+        var indexPath = Path.Combine(webRoot, "index.html");
+        if (!File.Exists(indexPath)) return;
+        try
+        {
+            var userData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Novora", "WebView2");
+            var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: userData);
+            await OverviewWebView.EnsureCoreWebView2Async(environment);
+            var core = OverviewWebView.CoreWebView2;
+            core.Settings.AreDefaultContextMenusEnabled = false;
+            core.Settings.IsStatusBarEnabled = false;
+            core.Settings.IsZoomControlEnabled = false;
+            core.SetVirtualHostNameToFolderMapping(OverviewHost, webRoot, CoreWebView2HostResourceAccessKind.DenyCors);
+            core.WebMessageReceived += OverviewWebMessageReceived;
+            core.NavigationStarting += (_, args) =>
+            {
+                if (!Uri.TryCreate(args.Uri, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps || !uri.Host.Equals(OverviewHost, StringComparison.OrdinalIgnoreCase))
+                    args.Cancel = true;
+            };
+            core.NavigationCompleted += (_, args) =>
+            {
+                webViewReady = args.IsSuccess;
+                OverviewWebView.Visibility = webViewReady ? Visibility.Visible : Visibility.Collapsed;
+                OverviewPage.Visibility = !webViewReady && currentPage == "overview" ? Visibility.Visible : Visibility.Collapsed;
+                SettingsPage.Visibility = !webViewReady && currentPage is ("settings" or "setup") ? Visibility.Visible : Visibility.Collapsed;
+                UpdatesPage.Visibility = !webViewReady && currentPage == "updates" ? Visibility.Visible : Visibility.Collapsed;
+                LogsPage.Visibility = !webViewReady && currentPage == "logs" ? Visibility.Visible : Visibility.Collapsed;
+                BackupsPage.Visibility = !webViewReady && currentPage == "backups" ? Visibility.Visible : Visibility.Collapsed;
+                AboutPage.Visibility = !webViewReady && currentPage == "about" ? Visibility.Visible : Visibility.Collapsed;
+                if (args.IsSuccess) PublishOverviewState();
+                else ControlCenterLog.Warn("WebView2 overview navigation failed: " + args.WebErrorStatus);
+            };
+            core.Navigate($"https://{OverviewHost}/index.html");
+        }
+        catch (Exception exception)
+        {
+            ControlCenterLog.Warn("WebView2 overview unavailable; using the WPF overview: " + exception.Message);
+            webViewReady = false;
+        }
+    }
+
+    private void OverviewWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(args.WebMessageAsJson);
+            var root = document.RootElement;
+            if (!Uri.TryCreate(args.Source, UriKind.Absolute, out var source) || !source.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                !source.Host.Equals(OverviewHost, StringComparison.OrdinalIgnoreCase) || !root.TryGetProperty("type", out var type)) return;
+            var messageType = type.GetString();
+            if (messageType == "ready") { PublishOverviewState(); return; }
+            if (messageType != "action" ||
+                !root.TryGetProperty("action", out var actionValue)) return;
+            var action = actionValue.GetString();
+            switch (action)
+            {
+                case "navigate":
+                    if (root.TryGetProperty("page", out var pageValue)) ShowPage(pageValue.GetString() ?? "overview");
+                    break;
+                case "refresh": _ = RefreshAsync(); break;
+                case "start": _ = ExecuteAsync(() => RunServiceOperationAsync("start"), "服务与 HTTP 健康检查通过。", "等待管理员授权并启动服务"); break;
+                case "restart": _ = ExecuteAsync(() => RunServiceOperationAsync("restart"), "服务重启与 HTTP 健康检查通过。", "等待管理员授权并重启服务"); break;
+                case "stop": Stop_Click(this, new RoutedEventArgs()); break;
+                case "openWeb": OpenTarget($"http://127.0.0.1:{snapshot?.Port ?? 3000}"); break;
+                case "copyLocal": Copy($"http://127.0.0.1:{snapshot?.Port ?? 3000}"); break;
+                case "copyLan": CopyLan_Click(this, new RoutedEventArgs()); break;
+                case "copyDiagnosis": CopyDiagnosis_Click(this, new RoutedEventArgs()); break;
+                case "exportDiagnosis": ExportDiagnosis_Click(this, new RoutedEventArgs()); break;
+                case "logs": ShowPage("logs"); break;
+                case "setup": ShowPage("setup"); break;
+                case "settings": ShowPage("settings"); break;
+                case "setupInspect": _ = InspectWindowsAsync(true); break;
+                case "setupBack": WizardBack_Click(this, new RoutedEventArgs()); break;
+                case "setupNext": ApplyWebOptions(root); WizardNext_Click(this, new RoutedEventArgs()); break;
+                case "setupApply": ApplyWebOptions(root); Apply_Click(this, new RoutedEventArgs()); break;
+                case "setupCredential": Credential_Click(this, new RoutedEventArgs()); break;
+                case "settingsApply": ApplyWebOptions(root); Apply_Click(this, new RoutedEventArgs()); break;
+                case "settingsReset": _ = LoadSettingsAsync(); break;
+                case "logOptions": ApplyWebLogOptions(root); break;
+                case "logRefresh": _ = RefreshLogsAsync(); break;
+                case "logExport": ExportLog_Click(this, new RoutedEventArgs()); break;
+                case "logOpenFolder": LogsFolder_Click(this, new RoutedEventArgs()); break;
+                case "backupCreate": Backup_Click(this, new RoutedEventArgs()); break;
+                case "backupValidate": ValidateBackup_Click(this, new RoutedEventArgs()); break;
+                case "backupRestore": RestoreBackup_Click(this, new RoutedEventArgs()); break;
+                case "backupDelete": DeleteBackup_Click(this, new RoutedEventArgs()); break;
+                case "backupOpenFolder": BackupsFolder_Click(this, new RoutedEventArgs()); break;
+                case "backupSelect": SelectWebBackup(root); break;
+                case "aboutCopy": CopyAbout_Click(this, new RoutedEventArgs()); break;
+                case "updateCheck": UpdatesPanel.WebCheck(); break;
+                case "updateDownload": UpdatesPanel.WebDownload(); break;
+                case "updateInstall": UpdatesPanel.WebInstall(); break;
+                case "updateLater": UpdatesPanel.WebLater(); break;
+                case "updateSetup": UpdatesPanel.WebSetup(); break;
+                case "updateRecover": UpdatesPanel.WebRecover(); break;
+                case "updateImport": UpdatesPanel.WebImport(); break;
+                case "updateHistory": UpdatesPanel.WebHistory(); break;
+                case "updateClearCache": UpdatesPanel.WebClearCache(); break;
+                case "updateTelemetry": if (root.TryGetProperty("enabled", out var enabled) && enabled.ValueKind is JsonValueKind.True or JsonValueKind.False) UpdatesPanel.WebTelemetry(enabled.GetBoolean()); break;
+            }
+            PublishOverviewState();
+        }
+        catch (JsonException exception) { ControlCenterLog.Warn("Ignored malformed overview message: " + exception.Message); }
+    }
+
+    private void ApplyWebOptions(JsonElement root)
+    {
+        if (root.TryGetProperty("port", out var port) && port.TryGetInt32(out var portValue) && portValue is >= 1 and <= 65535)
+            PortInput.Text = portValue.ToString();
+        if (!root.TryGetProperty("values", out var values) && !root.TryGetProperty("options", out values)) return;
+        if (values.ValueKind != JsonValueKind.Object) return;
+        var controls = new Dictionary<string, CheckBox>(StringComparer.Ordinal)
+        {
+            ["serviceAutoStart"] = ServiceAuto, ["autoStartService"] = ServiceAuto,
+            ["databaseAutoStart"] = DatabaseAuto, ["autoStartDatabase"] = DatabaseAuto,
+            ["serviceAutoRestart"] = AutoRestart, ["autoRestart"] = AutoRestart,
+            ["lanAccess"] = LanAccess, ["trayStartup"] = TrayStartup,
+            ["desktopShortcut"] = DesktopShortcut, ["startMenuShortcut"] = StartMenuShortcut,
+            ["backupDaily"] = DailyBackup, ["dailyBackup"] = DailyBackup
+        };
+        foreach (var property in values.EnumerateObject())
+            if (controls.TryGetValue(property.Name, out var control) && property.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                control.IsChecked = property.Value.GetBoolean();
+        if ((root.TryGetProperty("backupKeep", out var keep) || root.TryGetProperty("retention", out keep)) &&
+            keep.TryGetInt32(out var keepValue) && keepValue is >= 1 and <= 365)
+            KeepInput.Text = keepValue.ToString();
+    }
+
+    private void ApplyWebLogOptions(JsonElement root)
+    {
+        var allowedSources = new Dictionary<string, int>(StringComparer.Ordinal)
+        {
+            ["service"] = 0, ["setup"] = 1, ["installer"] = 2,
+            ["novora-service.log"] = 0, ["initialize.log"] = 1, ["installer.log"] = 2
+        };
+        if (root.TryGetProperty("source", out var source) && allowedSources.TryGetValue(source.GetString() ?? "", out var sourceIndex)) LogSource.SelectedIndex = sourceIndex;
+        if (root.TryGetProperty("level", out var level) && level.ValueKind == JsonValueKind.String) LogLevel.SelectedIndex = level.GetString() switch { "error" => 1, "warning" => 2, _ => 0 };
+        if (root.TryGetProperty("search", out var search) && search.ValueKind == JsonValueKind.String) LogSearch.Text = (search.GetString() ?? "")[..Math.Min(200, (search.GetString() ?? "").Length)];
+        if (root.TryGetProperty("paused", out var paused) && paused.ValueKind is JsonValueKind.True or JsonValueKind.False) PauseLogs.IsChecked = paused.GetBoolean();
+        if (root.TryGetProperty("autoScroll", out var scroll) && scroll.ValueKind is JsonValueKind.True or JsonValueKind.False) AutoScroll.IsChecked = scroll.GetBoolean();
+        FilterLogs();
+    }
+
+    private void SelectWebBackup(JsonElement root)
+    {
+        if (!root.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String) return;
+        var requested = name.GetString();
+        if (string.IsNullOrWhiteSpace(requested) || requested.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return;
+        BackupList.SelectedItem = BackupList.Items.OfType<BackupFile>().FirstOrDefault(file => string.Equals(file.Name, requested, StringComparison.Ordinal));
+    }
+    private void PublishOverviewState()
+    {
+        if (!webViewReady || OverviewWebView.CoreWebView2 is null || snapshot is not { } next) return;
+        var state = new
+        {
+            activePage = currentPage,
+            service = next.Service.State == "未安装" ? "待初始化注册" : next.Service.State,
+            database = next.Database.State == "未安装" ? "待初始化注册" : next.Database.State,
+            health = next.Healthy ? "正常" : "未连接",
+            lanState = next.LanAddresses.Count > 0 ? "已检测到地址" : "未检测到",
+            lanAddresses = next.LanAddresses,
+            port = next.Port,
+            checkedAt = next.CheckedAt.ToString("HH:mm:ss"),
+            healthDetail = next.HealthDetail,
+            version = next.Version,
+            overallState = OverallState.Text,
+            diagnosis = DiagnosisText.Text,
+            processText = ProcessText.Text,
+            canStart = StartButton.IsEnabled && !busy,
+            canRestart = RestartButton.IsEnabled && !busy,
+            canStop = StopButton.IsEnabled && !busy,
+            canOpenWeb = OpenWebButton.IsEnabled && !busy,
+            busy,
+            dark = Theme.IsDark,
+            message = MessageText.Text,
+            operation = busy ? new { item = OperationItem.Text, detail = OperationDetail.Text, progress = OperationBar.IsIndeterminate ? 0 : OperationBar.Value / Math.Max(1, OperationBar.Maximum), failed = progressFailed } : null,
+            setup = new
+            {
+                step = wizardStep,
+                summary = InspectionSummary.Text,
+                count = InspectionCount.Text,
+                inspecting,
+                passed = inspectionPassed,
+                items = inspectionItems.Select(item => new { title = item.Title, detail = item.Detail, status = item.Status, blocking = item.Blocking }).ToArray(),
+                options = ReadWebOptions(),
+                port = ReadPortInput(),
+                applyResult = ApplyResult.Text,
+                credential = string.IsNullOrEmpty(initialPassword) ? "" : "可查看初始登录凭据"
+            },
+            settings = new
+            {
+                port = ReadPortInput(),
+                retention = int.TryParse(KeepInput.Text, out var keepCount) ? Math.Clamp(keepCount, 1, 365) : 14,
+                values = ReadWebOptions(),
+                applyResult = ApplyResult.Text
+            },
+            updates = UpdatesPanel.GetWebState(),
+            logs = new
+            {
+                source = (LogSource.SelectedItem as ComboBoxItem)?.Tag as string switch
+                {
+                    "initialize.log" => "setup",
+                    "installer.log" => "installer",
+                    _ => "service"
+                },
+                level = LogLevel.SelectedIndex switch { 1 => "error", 2 => "warning", _ => "all" },
+                search = LogSearch.Text,
+                paused = PauseLogs.IsChecked == true,
+                autoScroll = AutoScroll.IsChecked != false,
+                lines = logRows.Select(row => new { text = row.Text, level = row.Tone }).ToArray(),
+                empty = logRows.Length == 0,
+                hits = LogHits.Text,
+                notice = LogEmpty.Text
+            },
+            backups = new
+            {
+                files = BackupList.Items.OfType<BackupFile>().Select(file => new { name = file.Name, size = file.Size, modified = file.Modified, kind = file.Kind }).ToArray(),
+                selected = (BackupList.SelectedItem as BackupFile)?.Name ?? "",
+                result = BackupResult.Text,
+                canValidate = ValidateBackupButton.IsEnabled,
+                canRestore = RestoreBackupButton.IsEnabled,
+                canDelete = DeleteBackupButton.IsEnabled
+            },
+            about = new
+            {
+                status = AboutStatus.Text,
+                productVersion = AboutProductVersion.Text,
+                activeVersion = AboutActiveVersion.Text,
+                build = AboutBuild.Text,
+                buildTime = AboutBuildTime.Text,
+                windows = AboutWindowsVersion.Text,
+                windowsBuild = AboutWindowsBuild.Text,
+                architecture = AboutArchitecture.Text,
+                dotnet = AboutDotnet.Text,
+                powerShell = AboutPowerShell.Text,
+                node = AboutNode.Text,
+                postgres = AboutPostgres.Text,
+                installRoot = aboutSnapshot?.InstallRoot ?? "",
+                dataRoot = aboutSnapshot?.DataRoot ?? ""
+            }
+        };
+        OverviewWebView.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { type = "state", state }));
+    }
+
+    private int ReadPortInput() => int.TryParse(PortInput.Text, out var value) ? Math.Clamp(value, 1, 65535) : 3000;
+
+    private Dictionary<string, bool?> ReadWebOptions() => new()
+    {
+        ["autoStartService"] = ServiceAuto.IsChecked,
+        ["autoStartDatabase"] = DatabaseAuto.IsChecked,
+        ["autoRestart"] = AutoRestart.IsChecked,
+        ["lanAccess"] = LanAccess.IsChecked,
+        ["trayStartup"] = TrayStartup.IsChecked,
+        ["desktopShortcut"] = DesktopShortcut.IsChecked,
+        ["startMenuShortcut"] = StartMenuShortcut.IsChecked,
+        ["dailyBackup"] = DailyBackup.IsChecked
+    };
 
     private void UpdateRefreshInterval()
     {
@@ -233,12 +504,14 @@ public partial class MainWindow : Window
                 next.Service.State == "未安装" || next.Database.State == "未安装" ? "服务尚未注册，请前往初始化；初始化会准备数据库、注册并启动服务。" :
                 next.Database.State != "运行中" ? "数据库尚未运行，可尝试启动服务；首次使用请完成初始化，失败时查看初始化日志。" :
                 next.Service.State != "运行中" ? "业务服务尚未运行，可尝试启动服务。" : "服务已启动但 HTTP 未就绪，请查看业务日志和端口设置。";
+            PublishOverviewState();
         }
         catch (OperationCanceledException) { }
         catch (Exception exception)
         {
             consecutiveUnhealthyRefreshes = Math.Min(consecutiveUnhealthyRefreshes + 1, 4);
             MessageText.Text = $"状态检查失败：{exception.Message}";
+            PublishOverviewState();
         }
         finally { refreshing = false; UpdateRefreshInterval(); UpdatePassiveProgress(); }
     }
@@ -249,6 +522,7 @@ public partial class MainWindow : Window
         if (busy || inspecting) { MessageText.Text = "请等待当前操作或系统检查完成。"; return; }
         busy = true;
         UpdatePassiveProgress();
+        PublishOverviewState();
         progressFailed = false;
         retryAction = allowRetry ? action : null;
         retryMessage = message; retryItem = item;
@@ -284,6 +558,7 @@ public partial class MainWindow : Window
             progressTimer.Stop(); busy = false; PageHost.IsEnabled = true;
             await RefreshAsync();
             UpdatePassiveProgress();
+            PublishOverviewState();
         }
     }
 

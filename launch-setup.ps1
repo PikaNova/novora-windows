@@ -1,4 +1,4 @@
-﻿param([Parameter(Mandatory = $true)][string]$InstallRoot, [int]$SetupProcessId = 0)
+﻿param([Parameter(Mandatory = $true)][string]$InstallRoot, [int]$SetupProcessId = 0, [ValidateSet('Setup', 'Resume')][string]$Mode = 'Setup')
 if ($SetupProcessId -gt 0) {
   try {
     $setup = [Diagnostics.Process]::GetProcessById($SetupProcessId)
@@ -13,6 +13,21 @@ if ($SetupProcessId -gt 0) {
 Start-Sleep -Seconds 2
 $launcher = Join-Path $InstallRoot 'NovoraLauncher.exe'
 if (-not (Test-Path -LiteralPath $launcher)) { exit 0 }
+
+if ($Mode -eq 'Resume') {
+  . (Join-Path $InstallRoot 'operation-progress.ps1')
+  $identity = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+  $administrator = $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  $trayStarted = Start-NovoraUserInterface -Target $launcher -Arguments '--tray-host' -WorkingDirectory $InstallRoot
+  $centerStarted = Start-NovoraUserInterface -Target $launcher -WorkingDirectory $InstallRoot
+  if ($administrator) {
+    if (-not $trayStarted -or -not $centerStarted) { Write-Warning '找不到当前交互用户的桌面 Shell，已跳过控制中心和托盘启动，避免让管理员令牌进入长期运行的界面。请从桌面快捷方式重新启动。' }
+    exit $(if ($trayStarted -and $centerStarted) { 0 } else { 1 })
+  }
+  if (-not $trayStarted) { Start-Process -FilePath $launcher -ArgumentList '--tray-host' -WorkingDirectory $InstallRoot }
+  if (-not $centerStarted) { Start-Process -FilePath $launcher -WorkingDirectory $InstallRoot }
+  exit 0
+}
 
 # Inno starts this script with runasoriginaluser, so the control center normally gets the
 # interactive user's token. Setup launched from an already elevated process keeps the

@@ -60,6 +60,24 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "Server build failed." }
 } finally { Pop-Location }
 
+# Build the WebView2 control-center UI before publishing the native host. The Vite
+# project writes directly to Novora.ControlCenter/Web, which the project file packages.
+$controlCenterWebRoot = Join-Path $scriptRoot 'controlcenter-web'
+if (-not (Test-Path -LiteralPath (Join-Path $controlCenterWebRoot 'package.json'))) {
+  throw "Control center web source is missing: $controlCenterWebRoot"
+}
+Push-Location $controlCenterWebRoot
+try {
+  npm ci
+  if ($LASTEXITCODE -ne 0) { throw "Control center web npm ci failed." }
+  npm run build
+  if ($LASTEXITCODE -ne 0) { throw "Control center web build failed." }
+} finally { Pop-Location }
+$controlCenterWebOutput = Join-Path $scriptRoot 'Novora.ControlCenter\Web'
+if (-not (Test-Path -LiteralPath (Join-Path $controlCenterWebOutput 'index.html'))) {
+  throw "Control center web build did not produce $controlCenterWebOutput\index.html"
+}
+
 Copy-Item "$sourceRoot\dist" "$stage\dist" -Recurse
 Copy-Item "$sourceRoot\server-build\*" "$stage\server-build" -Recurse -Force
 Copy-Item "$sourceRoot\package.json" "$stage\package.json"
@@ -100,6 +118,16 @@ function Test-ZipArchive([string]$Path) {
     return $true
   } catch { return $false }
 }
+function Test-WindowsExecutable([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path)) { return $false }
+  try {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+      if ($stream.Length -lt 100MB) { return $false }
+      return ($stream.ReadByte() -eq 0x4D -and $stream.ReadByte() -eq 0x5A)
+    } finally { $stream.Dispose() }
+  } catch { return $false }
+}
 if (-not (Test-ZipArchive $nodeZip)) {
   Remove-Item $nodeZip -Force -ErrorAction SilentlyContinue
   Start-BitsTransfer -Source $nodeUrl -Destination $nodeZip
@@ -138,6 +166,19 @@ if (-not (Test-Path $vcRedist)) {
 }
 Copy-Item $vcRedist $stage
 
+# Bundle Microsoft's Evergreen Standalone x64 installer so target machines stay offline.
+# The cache is reused on subsequent builds to keep the selected runtime reproducible.
+$webView2RuntimeInstaller = Join-Path $OutputRoot 'webview2-runtime-installer.exe'
+$webView2RuntimeUrl = 'https://go.microsoft.com/fwlink/?linkid=2124701'
+if (-not (Test-WindowsExecutable $webView2RuntimeInstaller)) {
+  Remove-Item $webView2RuntimeInstaller -Force -ErrorAction SilentlyContinue
+  Start-BitsTransfer -Source $webView2RuntimeUrl -Destination $webView2RuntimeInstaller
+}
+if (-not (Test-WindowsExecutable $webView2RuntimeInstaller)) {
+  throw "Downloaded WebView2 Evergreen Standalone x64 installer is not a Windows executable: $webView2RuntimeInstaller"
+}
+Copy-Item $webView2RuntimeInstaller (Join-Path $stage 'webview2-runtime-installer.exe') -Force
+
 Copy-Item "$scriptRoot\service-operation.ps1", "$scriptRoot\operation-progress.ps1", "$scriptRoot\install-runner.ps1", "$scriptRoot\prepare-install.ps1", "$scriptRoot\install-recovery.ps1", "$scriptRoot\restore-install-services.ps1", "$scriptRoot\deploy-staged-payload.ps1", "$scriptRoot\repair-install.ps1", "$scriptRoot\install.ps1", "$scriptRoot\initialize.ps1", "$scriptRoot\provision-services.ps1", "$scriptRoot\inspect.ps1", "$scriptRoot\shortcuts.ps1", "$scriptRoot\launch-setup.ps1", "$scriptRoot\uninstall.ps1", "$scriptRoot\status.ps1", "$scriptRoot\backup.ps1", "$scriptRoot\validate-backup.ps1", "$scriptRoot\remove-backup.ps1", "$scriptRoot\restore-backup.ps1" $stage
 
 # Stamp the release version into the staged helper. Inno embeds the staged copy of
@@ -163,6 +204,7 @@ $buildInfo = [ordered]@{
   builtAt = (Get-Date).ToUniversalTime().ToString('o')
   nodeVersion = $NodeVersion
   postgresVersion = $PostgresVersion
+  webView2Runtime = 'Evergreen Standalone x64'
 }
 [IO.File]::WriteAllText((Join-Path $stage 'build-info.json'), ($buildInfo | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
 

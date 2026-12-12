@@ -39,6 +39,7 @@ Source: "{#PayloadDir}\install-runner.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\operation-progress.ps1"; Flags: dontcopy
 Source: "install-preflight.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\vc_redist.x64.exe"; Flags: dontcopy
+Source: "{#PayloadDir}\webview2-runtime-installer.exe"; Flags: dontcopy
 Source: "{#PayloadDir}\NovoraMaintenance.exe"; Flags: dontcopy
 Source: "{#PayloadDir}\backup.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\prepare-install.ps1"; Flags: dontcopy
@@ -61,7 +62,7 @@ Name: "{userstartup}\Novora 托盘"; Filename: "{app}\NovoraLauncher.exe"; Param
 [Run]
 ; runasoriginaluser keeps the finish-page wizard off the installer's administrator token.
 ; The hidden handoff waits for Setup and its bootstrapper to exit before starting initialization/UAC.
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\launch-setup.ps1"" -InstallRoot ""{app}"" -SetupProcessId ""{code:GetSetupProcessId}"""; Flags: postinstall nowait runhidden skipifsilent runasoriginaluser; Description: "安装程序退出后打开 Novora 初始化向导"; Check: ShouldLaunchSetup
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\launch-setup.ps1"" -InstallRoot ""{app}"" -Mode ""{code:GetLaunchSetupMode}"" -SetupProcessId ""{code:GetSetupProcessId}"""; Flags: postinstall nowait runhidden skipifsilent runasoriginaluser; Description: "安装程序退出后打开 Novora"; Check: ShouldLaunchSetup
 
 [Code]
 var
@@ -105,6 +106,50 @@ begin
   Result := not ExistingInstall and not RepairMode;
 end;
 
+function HasWebView2Runtime: Boolean;
+var
+  Bases: TArrayOfString;
+  FindRec: TFindRec;
+  I: Integer;
+begin
+  Result := False;
+  SetArrayLength(Bases, 4);
+  Bases[0] := ExpandConstant('{autopf32}\Microsoft\EdgeWebView\Application');
+  Bases[1] := ExpandConstant('{autopf}\Microsoft\EdgeWebView\Application');
+  Bases[2] := ExpandConstant('{commonappdata}\Microsoft\EdgeWebView\Application');
+  Bases[3] := ExpandConstant('{localappdata}\Microsoft\EdgeWebView\Application');
+  for I := 0 to GetArrayLength(Bases) - 1 do
+    if FindFirst(Bases[I] + '\*', FindRec) then begin
+      try
+        repeat
+          if ((FindRec.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) and
+            (FindRec.Name <> '.') and (FindRec.Name <> '..') and
+            FileExists(Bases[I] + '\' + FindRec.Name + '\msedgewebview2.exe') then begin
+            Result := True;
+            exit;
+          end;
+        until not FindNext(FindRec);
+      finally
+        FindClose(FindRec);
+      end;
+    end;
+end;
+
+function EnsureWebView2Runtime(var ResultCode: Integer): Boolean;
+var
+  RuntimeLog: String;
+begin
+  Result := True;
+  if HasWebView2Runtime then exit;
+  ResultCode := -1;
+  ExtractTemporaryFile('webview2-runtime-installer.exe');
+  RuntimeLog := ExpandConstant('{commonappdata}\Novora\logs\webview2-runtime-install.log');
+  Result := ForceDirectories(ExtractFileDir(RuntimeLog)) and
+    Exec(ExpandConstant('{tmp}\webview2-runtime-installer.exe'), '/silent /install',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and
+    ((ResultCode = 0) or (ResultCode = 3010) or (ResultCode = 1638));
+end;
+
 function GetSetupProcessId(Param: String): String;
 begin
   Result := IntToStr(GetCurrentProcessId());
@@ -119,7 +164,16 @@ end;
 
 function ShouldLaunchSetup: Boolean;
 begin
-  Result := IsFreshInstall and InstallCommitted and not RuntimeNeedsRestart;
+  { Fresh installs and successful overwrite/repair installs should return the
+    desktop session to the normal launcher. Inno's runasoriginaluser handoff
+    keeps the long-lived UI out of the elevated setup process. }
+  Result := InstallCommitted and not RuntimeNeedsRestart;
+end;
+
+function GetLaunchSetupMode(Param: String): String;
+begin
+  if IsFreshInstall then Result := 'Setup'
+  else Result := 'Resume';
 end;
 
 function RunInstallerStep(const Extra: String; const ShowMaintenance: Boolean): Boolean;
@@ -205,6 +259,11 @@ begin
       Result := '首次安装预检未通过；未复制程序文件，请检查 ProgramData\Novora\logs\install-preflight.log；若该目录不可写，请查看 %TEMP%\Novora-install-preflight.log。';
       exit;
     end;
+    if not EnsureWebView2Runtime(ResultCode) then begin
+      Result := 'WebView2 x64 运行时安装未完成（代码 ' + IntToStr(ResultCode) + '）。请重新运行安装器；若仍失败，请检查 Windows 应用程序日志。';
+      exit;
+    end;
+    if ResultCode = 3010 then begin RuntimeNeedsRestart := True; NeedsRestart := True; end;
     RuntimeInstalled := 0;
     RuntimeVersion := '';
     if RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', RuntimeInstalled) and
@@ -221,7 +280,7 @@ begin
       Result := 'Windows x64 运行库安装未完成（代码 ' + IntToStr(ResultCode) + '）。请查看 ' + RuntimeLog + '。';
       exit;
     end;
-    RuntimeNeedsRestart := ResultCode = 3010;
+    RuntimeNeedsRestart := RuntimeNeedsRestart or (ResultCode = 3010);
     NeedsRestart := RuntimeNeedsRestart;
   end else begin
     StagingRoot := GetStagingRoot('');
@@ -236,6 +295,11 @@ begin
     ExtractTemporaryFile('deploy-staged-payload.ps1');
     ExtractTemporaryFile('repair-install.ps1');
     ExtractTemporaryFile('payload-files.json');
+    if not EnsureWebView2Runtime(ResultCode) then begin
+      Result := 'WebView2 x64 运行时安装未完成（代码 ' + IntToStr(ResultCode) + '）。请重新运行安装器并检查 Windows 安装日志。';
+      exit;
+    end;
+    if ResultCode = 3010 then begin RuntimeNeedsRestart := True; NeedsRestart := True; end;
   end;
 end;
 

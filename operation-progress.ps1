@@ -464,7 +464,7 @@ function Invoke-NovoraPreInstallBackup {
       try { $script:NovoraPostgresVersion = ''; Assert-NovoraPostgresMajor $InstallRoot $DataRoot }
       finally { $script:NovoraPostgresVersion = $targetVersion }
       Request-NovoraService NovoraPostgreSQL start
-      Wait-NovoraService NovoraPostgreSQL Running protection '等待 PostgreSQL 创建保护备份' 45
+      Wait-NovoraService NovoraPostgreSQL Running protection '等待 PostgreSQL 创建保护备份' 120 180
     }
     Invoke-NovoraPowerShellScript -FilePath $backupScript -ScriptArguments @(
       '-InstallRoot', $InstallRoot, '-DataRoot', $DataRoot, '-BackupRoot', (Join-Path $DataRoot 'backups'),
@@ -472,7 +472,7 @@ function Invoke-NovoraPreInstallBackup {
   } finally {
     if ($startedByUs) {
       Request-NovoraService NovoraPostgreSQL stop
-      Wait-NovoraService NovoraPostgreSQL Stopped protection '恢复 PostgreSQL 原停止状态' 45
+      Wait-NovoraService NovoraPostgreSQL Stopped protection '恢复 PostgreSQL 原停止状态' 120
     }
   }
 }
@@ -500,25 +500,91 @@ function Get-NovoraPostgresMajorFromVersionOutput([string]$Output) {
   return ''
 }
 
+function Write-NovoraServiceWaitLog([string]$Message) {
+  $path = if ($script:NovoraMaintenanceLogPath) { $script:NovoraMaintenanceLogPath } else { Join-Path $env:ProgramData 'Novora\logs\maintenance.log' }
+  try {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
+    [IO.File]::AppendAllText($path, "$(Get-Date -Format o) $Message`r`n", (New-Object Text.UTF8Encoding($false)))
+  } catch { Write-Verbose '无法写入服务等待诊断日志。' }
+}
+
+function Test-NovoraPostgresQuiescent($Registration) {
+  if (-not $Registration) { return $false }
+  $path = [regex]::Match([string]$Registration.PathName, '^\s*(?:"([^"]+)"|(\S+))')
+  if (-not $path.Success) { return $false }
+  $executable = if ($path.Groups[1].Success) { $path.Groups[1].Value } else { $path.Groups[2].Value }
+  $binPrefix = [IO.Path]::GetFullPath((Split-Path -Parent $executable)).TrimEnd('\') + '\'
+  try {
+    $owned = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+      $_.ExecutablePath -and
+        [IO.Path]::GetFullPath([string]$_.ExecutablePath).StartsWith($binPrefix, [StringComparison]::OrdinalIgnoreCase) -and
+        ([IO.Path]::GetFileName([string]$_.ExecutablePath) -in @('postgres.exe', 'pg_ctl.exe'))
+    })
+  } catch {
+    Write-NovoraServiceWaitLog "Could not verify NovoraPostgreSQL owned processes: $($_.Exception.Message)"
+    return $false
+  }
+  $data = [regex]::Match([string]$Registration.PathName, '(?i)(?:^|\s)-D\s+(?:"([^"]+)"|(\S+))')
+  if (-not $data.Success) { return $false }
+  $pidPath = if ($data.Success) {
+    $directory = if ($data.Groups[1].Success) { $data.Groups[1].Value } else { $data.Groups[2].Value }
+    Join-Path $directory 'postmaster.pid'
+  }
+  $pidFile = $pidPath -and (Test-Path -LiteralPath $pidPath -PathType Leaf)
+  if ($owned.Count -gt 0 -or $pidFile) {
+    $details = "owned processes=$($owned.Count), postmaster.pid=$pidFile"
+    Write-NovoraServiceWaitLog "NovoraPostgreSQL reports stopped but is not quiescent: $details"
+    return $false
+  }
+  return $true
+}
+
 function Wait-NovoraService {
-  param([string]$Name, [string]$State, [string]$Stage, [string]$Item, [int]$TimeoutSeconds = 45)
-  # pg_ctl's Windows service may wait up to 60 seconds for the postmaster.
-  # Leave room for that shutdown and SCM convergence; never skip SCM confirmation.
-  if ($Name -eq 'NovoraPostgreSQL' -and $State -eq 'Stopped' -and $TimeoutSeconds -le 45) { $TimeoutSeconds = 120 }
+  param([string]$Name, [string]$State, [string]$Stage, [string]$Item,
+    [ValidateRange(1,240)][int]$TimeoutSeconds = 45, [ValidateRange(1,240)][int]$MaxTimeoutSeconds = 180)
+  if ($MaxTimeoutSeconds -lt $TimeoutSeconds) { $MaxTimeoutSeconds = $TimeoutSeconds }
   $watch = [Diagnostics.Stopwatch]::StartNew()
-  $lastStatus = ''
+  $lastStatus = ''; $lastCheckpoint = -1; $deadline = [double]$TimeoutSeconds; $lastDetail = 'SCM 未返回服务状态'
+  $lastLoggedCheckpoint = -1
   do {
-    $service = Get-Service -Name $Name -ErrorAction Stop
-    # Explicitly refresh the ServiceController instead of trusting a cached Status.
-    if ($service.PSObject.Methods['Refresh']) { $service.Refresh() }
-    $lastStatus = $service.Status.ToString()
-    Write-NovoraProgress -Stage $Stage -Item $Item -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds) -TimeoutSeconds $TimeoutSeconds -Message ("$Name : $lastStatus")
-    if ($service.Status.ToString() -eq $State) { return }
+    $registration = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction SilentlyContinue
+    if ($registration) {
+      $lastStatus = [string]$registration.State
+      $checkpoint = [int]$registration.CheckPoint
+      $waitHint = [Math]::Max(0, [int]$registration.WaitHint)
+      $lastDetail = "SCM=$lastStatus, PID=$($registration.ProcessId), CheckPoint=$checkpoint, WaitHint=$waitHint, ExitCode=$($registration.ExitCode)"
+      if ($lastStatus -in @('Start Pending','Stop Pending','StartPending','StopPending')) {
+        if ($checkpoint -gt $lastCheckpoint) {
+          $windowSeconds = [Math]::Max(2, [Math]::Min(45, [Math]::Ceiling($waitHint / 1000.0 * 1.5)))
+          $deadline = [Math]::Min($MaxTimeoutSeconds, [Math]::Max($deadline, $watch.Elapsed.TotalSeconds + $windowSeconds))
+          $lastCheckpoint = $checkpoint
+          if ($checkpoint -ne $lastLoggedCheckpoint) {
+            Write-NovoraServiceWaitLog "$Name transition progress: $lastDetail; deadline=$([int]$deadline)s"
+            $lastLoggedCheckpoint = $checkpoint
+          }
+        }
+      }
+    } else {
+      $service = Get-Service -Name $Name -ErrorAction Stop
+      if ($service.PSObject.Methods['Refresh']) { $service.Refresh() }
+      $lastStatus = $service.Status.ToString()
+      $lastDetail = "SCM=$lastStatus (Win32_Service details unavailable)"
+    }
+    $normalizedStatus = $lastStatus -replace '\s', ''
+    $normalizedTarget = $State -replace '\s', ''
+    Write-NovoraProgress -Stage $Stage -Item $Item -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds) -TimeoutSeconds $MaxTimeoutSeconds -Message ("$Name : $lastStatus")
+    if ($normalizedStatus -eq $normalizedTarget -and ($Name -ne 'NovoraPostgreSQL' -or $normalizedTarget -ne 'Stopped' -or (Test-NovoraPostgresQuiescent $registration))) {
+      Write-NovoraServiceWaitLog "$Name reached $State after $([int]$watch.Elapsed.TotalSeconds)s; $lastDetail"
+      Write-NovoraProgress -Stage $Stage -Item $Item -Status succeeded -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds) -TimeoutSeconds $MaxTimeoutSeconds -Message ("$Name : $lastStatus")
+      return
+    }
+    $elapsed = $watch.Elapsed.TotalSeconds
+    if ($elapsed -ge $MaxTimeoutSeconds -or $elapsed -ge $deadline) { break }
     Start-Sleep -Milliseconds 500
-  } while ($watch.Elapsed.TotalSeconds -lt $TimeoutSeconds)
-  $registration = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction SilentlyContinue
-  $detail = if ($registration) { "SCM=$($registration.State), PID=$($registration.ProcessId), CheckPoint=$($registration.CheckPoint), WaitHint=$($registration.WaitHint), ExitCode=$($registration.ExitCode)" } else { "最后状态=$lastStatus" }
-  throw "$Name 未能在 $TimeoutSeconds 秒内进入 $State 状态（$detail）。"
+  } while ($true)
+  $detail = "$lastDetail; elapsed=$([int]$watch.Elapsed.TotalSeconds)s; max=$MaxTimeoutSeconds s"
+  Write-NovoraServiceWaitLog "$Name wait failed for ${State}: $detail"
+  throw "$Name 未能在等待期限内进入 $State 状态（$detail）。"
 }
 
 function Wait-NovoraHealth {
@@ -611,9 +677,9 @@ function Start-NovoraInitializedServices {
     $env:PGOPTIONS = '-c statement_timeout=30000 -c lock_timeout=10000'
     Write-NovoraProgress -Stage database -Item '通过 Windows 服务账户启动 PostgreSQL'
     $service = Get-Service -Name NovoraPostgreSQL -ErrorAction Stop
-    if ($service.Status -eq 'StopPending') { Wait-NovoraService NovoraPostgreSQL Stopped database '等待 PostgreSQL 停止完成' 45; $service = Get-Service -Name NovoraPostgreSQL -ErrorAction Stop }
+    if ($service.Status -eq 'StopPending') { Wait-NovoraService NovoraPostgreSQL Stopped database '等待 PostgreSQL 停止完成' 120 180; $service = Get-Service -Name NovoraPostgreSQL -ErrorAction Stop }
     if ($service.Status -ne 'Running' -and $service.Status -ne 'StartPending') { Request-NovoraService NovoraPostgreSQL start }
-    Wait-NovoraService NovoraPostgreSQL Running database '等待 PostgreSQL 服务启动' 45
+    Wait-NovoraService NovoraPostgreSQL Running database '等待 PostgreSQL 服务启动' 120 180
     $common = @('-X', '-w', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1', '-p', "$($database.Port)", '-U', 'novora')
     $watch = [Diagnostics.Stopwatch]::StartNew()
     do {
@@ -662,8 +728,8 @@ function Start-NovoraInitializedServices {
   }
   Write-NovoraProgress -Stage service -Item '启动 Novora 业务服务'
   $service = Get-Service -Name Novora -ErrorAction Stop
-  if ($service.Status -eq 'StopPending') { Wait-NovoraService Novora Stopped service '等待业务服务停止完成' 45; $service = Get-Service -Name Novora -ErrorAction Stop }
+  if ($service.Status -eq 'StopPending') { Wait-NovoraService Novora Stopped service '等待业务服务停止完成' 60 180; $service = Get-Service -Name Novora -ErrorAction Stop }
   if ($service.Status -ne 'Running' -and $service.Status -ne 'StartPending') { Request-NovoraService Novora start }
-  Wait-NovoraService Novora Running service '等待 Novora 业务服务运行' 45
+  Wait-NovoraService Novora Running service '等待 Novora 业务服务运行' 60 180
   Wait-NovoraHealth -Port $Port -TimeoutSeconds 90
 }

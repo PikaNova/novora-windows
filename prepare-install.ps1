@@ -3,11 +3,13 @@ param(
   [string]$InstallRoot = "$env:ProgramFiles\Novora",
   [string]$DataRoot = "$env:ProgramData\Novora",
   [string]$StagingRoot,
+  [string]$TargetVersion,
   [switch]$LockAlreadyHeld
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'operation-progress.ps1')
 . (Join-Path $PSScriptRoot 'install-recovery.ps1')
+$script:NovoraMaintenanceLogPath = Join-Path $DataRoot 'logs\maintenance.log'
 $maintenance = $null
 try {
   if (-not $LockAlreadyHeld) { $maintenance = Enter-NovoraMaintenance $InstallRoot $DataRoot }
@@ -15,7 +17,8 @@ try {
   $dataPrefix = [IO.Path]::GetFullPath($DataRoot).TrimEnd('\') + '\'
   if ($programPrefix.StartsWith($dataPrefix, [StringComparison]::OrdinalIgnoreCase) -or $dataPrefix.StartsWith($programPrefix, [StringComparison]::OrdinalIgnoreCase)) { throw '程序目录与数据目录必须相互独立，未覆盖文件。' }
   Assert-NovoraUpdateReady $InstallRoot
-  Assert-NovoraFullInstall $InstallRoot
+  $resolvedTargetVersion = if ($TargetVersion) { $TargetVersion } else { Get-NovoraProductVersion }
+  Assert-NovoraFullInstall $InstallRoot -TargetVersion $resolvedTargetVersion
   $statePath = Join-Path $DataRoot 'config\windows-install-recovery.json'
   if (Test-Path -LiteralPath $statePath) { throw '上次完整安装尚未完成，请先运行 restore-install-services.ps1 -Rollback 恢复，再重试。' }
   $journal = Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'preflight' -ProductVersion (Get-NovoraProductVersion $InstallRoot)
@@ -65,6 +68,8 @@ try {
   # recovery can still put both owned services back in their original states.
   $state = [ordered]@{
     attemptId = $journal.attemptId
+    productVersion = [string]$journal.productVersion
+    targetVersion = $resolvedTargetVersion
     installRoot = [IO.Path]::GetFullPath($InstallRoot)
     recoverySource = [IO.Path]::GetFullPath((Join-Path $DataRoot 'install-recovery\engine'))
     recoveryPhase = if ($payloadIncludesPostgres -and $hasExistingCluster) { 'database-backup' } else { 'program-snapshot' }
@@ -103,7 +108,7 @@ try {
   if ($existing -and $existing.Status -ne 'Stopped') {
     Write-NovoraProgress -Stage upgrade -Item '停止 Novora'
     Request-NovoraService 'Novora' stop
-    Wait-NovoraService 'Novora' 'Stopped' upgrade '等待 Novora 停止' 45
+    Wait-NovoraService 'Novora' 'Stopped' upgrade '等待 Novora 停止' 60 180
   }
   Write-NovoraProgress -Stage upgrade -Item '确认 Novora 受管进程已退出'
   Stop-NovoraOwnedProcessTrees -InstallRoot $InstallRoot | Out-Null
@@ -112,7 +117,7 @@ try {
     if ($existing -and $existing.Status -ne 'Stopped') {
       Write-NovoraProgress -Stage upgrade -Item '停止 NovoraPostgreSQL'
       Request-NovoraService 'NovoraPostgreSQL' stop
-      Wait-NovoraService 'NovoraPostgreSQL' 'Stopped' upgrade '等待 NovoraPostgreSQL 停止' 45
+      Wait-NovoraService 'NovoraPostgreSQL' 'Stopped' upgrade '等待 NovoraPostgreSQL 停止' 120 180
     }
   }
   Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'services-stopped' -AttemptId $journal.attemptId -ServiceWasRunning $state.serviceWasRunning -DatabaseWasRunning $state.databaseWasRunning | Out-Null
@@ -126,7 +131,7 @@ try {
   Write-NovoraUtf8File -Path "$statePath.tmp" -Content ($state | ConvertTo-Json -Depth 4)
   Move-Item -LiteralPath "$statePath.tmp" -Destination $statePath -Force
   Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'snapshot-ready' -AttemptId $journal.attemptId -ServiceWasRunning $state.serviceWasRunning -DatabaseWasRunning $state.databaseWasRunning -DatabaseProtected $hasExistingCluster -SnapshotReady $true | Out-Null
-  Write-NovoraProgress -Stage upgrade -Item '服务已安全停止，数据库保护备份已保留' -Status succeeded -Current 1 -Total 1
+  Write-NovoraProgress -Stage snapshot -Item '当前版本已保存' -Status succeeded -Current 1 -Total 1
 } catch {
   try { Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'prepare-failed' -LastError $_.Exception.Message | Out-Null } catch { }
   throw

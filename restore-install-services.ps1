@@ -16,9 +16,16 @@ if ((Test-Path -LiteralPath (Join-Path $DataRoot 'config\windows-install-recover
   . (Join-Path $PSScriptRoot 'operation-progress.ps1')
   . (Join-Path $PSScriptRoot 'install-recovery.ps1')
 }
+$script:NovoraMaintenanceLogPath = Join-Path $DataRoot 'logs\maintenance.log'
 $maintenance = $null
 $transcribing = $false
 $terminalWritten = $false
+
+function Wait-NovoraRecoveryService {
+  param([string]$Name, [string]$State, [string]$Stage, [string]$Item)
+  $initial = if ($Name -eq 'NovoraPostgreSQL') { 120 } else { 60 }
+  Wait-NovoraService $Name $State $Stage $Item $initial 180
+}
 
 function Restore-NovoraOwnedServiceState {
   param([Parameter(Mandatory=$true)][string]$Name, [Parameter(Mandatory=$true)][bool]$ShouldRun, [Parameter(Mandatory=$true)][string]$Item)
@@ -30,20 +37,20 @@ function Restore-NovoraOwnedServiceState {
   $status = $service.Status.ToString()
   if ($status -notin @('Running', 'Stopped', 'StartPending', 'StopPending')) { throw "$Name 处于无法恢复的状态：$status。" }
   if ($ShouldRun) {
-    if ($status -eq 'StopPending') { Wait-NovoraService $Name Stopped recovery ("等待 " + $Item + " 停止") 45; $status = 'Stopped' }
-    if ($status -eq 'StartPending') { Wait-NovoraService $Name Running recovery ("等待 " + $Item + " 启动") 45; return }
+    if ($status -eq 'StopPending') { Wait-NovoraRecoveryService $Name Stopped recovery ("等待 " + $Item + " 停止"); $status = 'Stopped' }
+    if ($status -eq 'StartPending') { Wait-NovoraRecoveryService $Name Running recovery ("等待 " + $Item + " 启动"); return }
     if ($status -ne 'Running') {
       Write-NovoraProgress -Stage recovery -Item ("恢复 " + $Item + " 原运行状态")
       Request-NovoraService $Name start
     }
-    Wait-NovoraService $Name Running recovery ("等待 " + $Item + " 恢复运行") 45
+    Wait-NovoraRecoveryService $Name Running recovery ("等待 " + $Item + " 恢复运行")
   } else {
-    if ($status -eq 'StopPending') { Wait-NovoraService $Name Stopped recovery ("等待 " + $Item + " 停止") 45; return }
-    if ($status -eq 'StartPending') { Wait-NovoraService $Name Running recovery ("等待 " + $Item + " 启动") 45; $status = 'Running' }
+    if ($status -eq 'StopPending') { Wait-NovoraRecoveryService $Name Stopped recovery ("等待 " + $Item + " 停止"); return }
+    if ($status -eq 'StartPending') { Wait-NovoraRecoveryService $Name Running recovery ("等待 " + $Item + " 启动"); $status = 'Running' }
     if ($status -ne 'Stopped') {
       Write-NovoraProgress -Stage recovery -Item ("恢复 " + $Item + " 原停止状态")
       Request-NovoraService $Name stop
-      Wait-NovoraService $Name Stopped recovery ("等待 " + $Item + " 恢复停止") 45
+      Wait-NovoraRecoveryService $Name Stopped recovery ("等待 " + $Item + " 恢复停止")
     }
   }
 }
@@ -56,6 +63,22 @@ function Remove-NovoraRecoveryArtifacts {
   if (Test-Path -LiteralPath $StatePath) { Remove-Item -LiteralPath $StatePath -Force }
   $engine = Join-Path $DataRoot 'install-recovery\engine'
   if (Test-Path -LiteralPath $engine) { Remove-Item -LiteralPath $engine -Recurse -Force }
+}
+
+function Assert-NovoraRecoveryVersion {
+  param([Parameter(Mandatory=$true)][string]$ExpectedVersion)
+  if ($ExpectedVersion -notmatch '^\d+\.\d+\.\d+$') { throw '恢复记录缺少有效的目标/原版本号，不能提交恢复。' }
+  $actualVersion = Get-NovoraProductVersion $InstallRoot
+  $componentPath = Join-Path $InstallRoot 'updater\components.json'
+  if ($actualVersion -ne $ExpectedVersion -and (Test-Path -LiteralPath $componentPath -PathType Leaf)) {
+    try {
+      $components = [IO.File]::ReadAllText($componentPath) | ConvertFrom-Json
+      $componentVersions = @('web', 'api') | ForEach-Object { [string]$components.$_.version }
+      if ($componentVersions -contains $ExpectedVersion) { $actualVersion = $ExpectedVersion }
+    } catch { throw '业务组件版本状态无效，不能提交恢复。' }
+  }
+  if ($actualVersion -ne $ExpectedVersion) { throw "恢复后的应用版本不匹配：期望 $ExpectedVersion，实际 $actualVersion。" }
+  Write-NovoraProgress -Stage recovery -Item '应用版本与恢复目标一致' -Status succeeded -Current 1 -Total 1 -Message $actualVersion
 }
 
 try {
@@ -90,12 +113,12 @@ try {
       $service = Get-Service -Name $name -ErrorAction SilentlyContinue
       if ($service) {
         $status = $service.Status.ToString()
-        if ($status -eq 'StartPending') { Wait-NovoraService $name Running recovery ("等待 " + $name + " 启动") 45; $status = 'Running' }
-        if ($status -eq 'StopPending') { Wait-NovoraService $name Stopped recovery ("等待 " + $name + " 停止") 45; $status = 'Stopped' }
+        if ($status -eq 'StartPending') { Wait-NovoraRecoveryService $name Running recovery ("等待 " + $name + " 启动"); $status = 'Running' }
+        if ($status -eq 'StopPending') { Wait-NovoraRecoveryService $name Stopped recovery ("等待 " + $name + " 停止"); $status = 'Stopped' }
       }
       if ($service -and $status -ne 'Stopped') {
         Request-NovoraService $name stop
-        Wait-NovoraService $name Stopped recovery ("停止 " + $name) 45
+        Wait-NovoraRecoveryService $name Stopped recovery ("停止 " + $name)
       }
       if ($name -eq 'Novora') { Stop-NovoraOwnedProcessTrees -InstallRoot $InstallRoot | Out-Null }
     }
@@ -108,7 +131,7 @@ try {
         if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
       }
     }
-    Copy-NovoraPayloadFiles $snapshot $InstallRoot @($state.oldFiles)
+    Copy-NovoraPayloadFiles $snapshot $InstallRoot @($state.oldFiles) -Stage recovery
     Get-ChildItem -LiteralPath $InstallRoot -File -Recurse -Force | Where-Object {
       $_.Name -match '\.novora-[0-9a-f]{32}\.(partial|previous)$'
     } | Remove-Item -Force
@@ -157,6 +180,14 @@ try {
       Restore-NovoraOwnedServiceState -Name 'NovoraPostgreSQL' -ShouldRun $false -Item 'PostgreSQL'
     } else {
       Restore-NovoraOwnedServiceState -Name 'Novora' -ShouldRun $serviceWasRunning -Item 'Novora'
+    }
+    if ($state.snapshotReady -or -not $Rollback) {
+      $expectedVersion = if ($Rollback) {
+        if ($state.productVersion) { [string]$state.productVersion } else { '' }
+      } else {
+        if ($state.targetVersion) { [string]$state.targetVersion } else { '' }
+      }
+      if ($expectedVersion) { Assert-NovoraRecoveryVersion $expectedVersion }
     }
     if ($serviceWasRunning) { Wait-NovoraHealth -Port ([int]$state.port) -TimeoutSeconds 90 }
   }

@@ -76,10 +76,14 @@ internal sealed partial class MaintenanceWindow : Window
         if (!operation.Finished) e.Cancel = true;
     }
 
+    private void FailureDetails_Expanded(object sender, RoutedEventArgs e) => Height = 420;
+
+    private void FailureDetails_Collapsed(object sender, RoutedEventArgs e) => Height = 280;
+
     private void UpdateView()
     {
         operation.Refresh();
-        Heading.Text = $"{StageTitle(operation.Stage)} · {operation.Item}";
+        Heading.Text = StageTitle(operation.Stage);
         var progressTotal = operation.BytesTotal > 0 ? operation.BytesTotal :
             operation.FilesTotal > 0 ? operation.FilesTotal : operation.Total;
         var progressCurrent = operation.BytesTotal > 0 ? operation.BytesCurrent :
@@ -91,18 +95,31 @@ internal sealed partial class MaintenanceWindow : Window
             ? $" · 文件 {operation.FilesCurrent} / {operation.FilesTotal}"
             : operation.Total > 0 ? $" · {operation.Current} / {operation.Total}" : "";
         var size = operation.BytesCurrent > 0 && operation.Stage == "backup"
-            ? $" · 备份文件 {FormatBytes(operation.BytesCurrent)}"
+            ? $" · 已处理 {FormatBytes(operation.BytesCurrent)}"
             : operation.Stage == "deploy" && operation.BytesTotal > 0
-                ? $" · 字节 {FormatBytes(operation.BytesCurrent)} / {FormatBytes(operation.BytesTotal)}" : "";
-        var health = operation.Stage == "health"
-            ? $" · 健康检查第 {operation.HealthAttempt} 次，剩余 {operation.CurrentHealthRemainingSeconds} 秒 · 最近响应：{operation.LastResponse}" : "";
-        Status.Text = $"{StatusTitle(operation.Status)}{count}{size}{health}";
-        var preflightReport = string.IsNullOrWhiteSpace(operation.PreflightReport) ? "" : $"\r\n\r\n{operation.PreflightReport}";
-        Detail.Text = operation.Finished && operation.Status == "failed"
-            ? $"失败步骤：{operation.Item}\r\n{operation.Message}\r\n日志目录：{Path.Combine(operation.DataRoot, "logs")}{(operation.HasRecoveryCommand ? $"\r\n管理员 PowerShell 回退命令：\r\n{operation.RecoveryCommand}" : "")}{preflightReport}"
-            : operation.AwaitingDecision
-                ? $"当前步骤失败，维护进程正在等待你的选择。{(operation.CanRetry ? "可以只重试此失败步骤。" : "此步骤不满足安全重试条件，请结束操作后处理。")}\r\n{operation.Message}\r\n日志目录：{Path.Combine(operation.DataRoot, "logs")}{(operation.HasRecoveryCommand ? $"\r\n管理员 PowerShell 回退命令：\r\n{operation.RecoveryCommand}" : "")}{preflightReport}"
-                : $"当前步骤不可中断 · 阶段耗时 {operation.CurrentStageElapsedSeconds} 秒{(operation.StageTimeoutSeconds > 0 ? $" / 上限 {operation.StageTimeoutSeconds} 秒" : "")} · {(operation.IsProgressStale ? "超过 3 秒未收到事件，仍在等待子进程响应" : "进度每秒刷新")}\r\n当前操作：{operation.Item}{(string.IsNullOrWhiteSpace(operation.Message) ? "" : " · " + operation.Message)}\r\n日志目录：{Path.Combine(operation.DataRoot, "logs")}{preflightReport}";
+                ? $" · {FormatBytes(operation.BytesCurrent)} / {FormatBytes(operation.BytesTotal)}"
+                : operation.BytesTotal > 0
+                    ? $" · {FormatBytes(operation.BytesCurrent)} / {FormatBytes(operation.BytesTotal)}" : "";
+        var failed = operation.Status == "failed" || operation.AwaitingDecision;
+        Status.Text = $"{(operation.AwaitingDecision ? "需要处理" : StatusTitle(operation.Status))}{count}{size}";
+        Detail.Text = operation.Item;
+
+        FailureDetails.Visibility = failed ? Visibility.Visible : Visibility.Collapsed;
+        if (failed)
+        {
+            FailureMessage.Text = string.IsNullOrWhiteSpace(operation.Message)
+                ? "请查看日志了解原因。"
+                : operation.Message;
+            PreflightReport.Text = operation.PreflightReport;
+            PreflightReport.Visibility = string.IsNullOrWhiteSpace(operation.PreflightReport)
+                ? Visibility.Collapsed : Visibility.Visible;
+            LogPath.Text = $"日志：{Path.Combine(operation.DataRoot, "logs")}";
+            var hasRecoveryCommand = operation.HasRecoveryCommand && !string.IsNullOrWhiteSpace(operation.RecoveryCommand);
+            RecoveryLabel.Visibility = hasRecoveryCommand ? Visibility.Visible : Visibility.Collapsed;
+            RecoveryCommand.Visibility = hasRecoveryCommand ? Visibility.Visible : Visibility.Collapsed;
+            RecoveryCommand.Text = hasRecoveryCommand ? operation.RecoveryCommand : "";
+        }
+        Logs.Visibility = failed ? Visibility.Visible : Visibility.Collapsed;
         RetryButton.IsEnabled = operation.CanRetry;
         CloseButton.Content = operation.AwaitingDecision ? "结束操作" : "关闭";
         CloseButton.IsEnabled = operation.AwaitingDecision || operation.Finished && operation.Status == "failed";
@@ -119,11 +136,14 @@ internal sealed partial class MaintenanceWindow : Window
 
     private static string StageTitle(string stage) => stage switch
     {
-        "preflight" => "安装检查", "protection" => "数据库保护备份", "backup" => "数据库备份",
-        "upgrade" => "升级准备", "deploy" => "部署程序文件", "repair" => "修复程序与服务注册",
-        "recovery" => "恢复服务状态", "health" => "健康检查", "runtime" => "运行库安装",
-        "database" => "数据库配置", "service" => "Windows 服务", "shortcuts" => "快捷方式",
-        "cleanup" => "暂存清理", "complete" => "完成", "install" => "安装维护", _ => "安装维护"
+        "preflight" => "正在准备", "protection" or "backup" => "正在保护现有数据",
+        "upgrade" => "正在关闭 Novora", "snapshot" => "正在保存当前版本",
+        "deploy" => "正在安装程序文件", "repair" => "正在修复 Novora",
+        "recovery" => "正在恢复 Novora", "health" => "正在检查 Novora",
+        "runtime" => "正在准备运行环境", "database" => "正在准备数据库",
+        "service" => "正在启动 Novora", "shortcuts" => "正在完成设置",
+        "cleanup" => "正在清理临时文件", "complete" => "已完成",
+        "install" => "正在安装 Novora", _ => "正在进行维护操作"
     };
 
     private static string StatusTitle(string status) => status switch

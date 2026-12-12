@@ -105,6 +105,25 @@ try {
     if ($process.HasExited) { throw "Control center exited: $($process.ExitCode)" }
   }
   if (-not $window) { throw 'No control center window; run this smoke check in an interactive Windows desktop session.' }
+  $webView = $null
+  for ($attempt = 0; $attempt -lt 40; $attempt++) {
+    $webView = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, '运行总览 WebView'))
+    if ($webView -and -not $webView.Current.IsOffscreen) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  if (-not $webView -or $webView.Current.IsOffscreen) { throw 'WebView2 overview is not visible; verify WebView2 Runtime and the packaged Web assets.' }
+  foreach ($name in @('服务运行指标', '服务操作')) {
+    $content = $null
+    for ($attempt = 0; $attempt -lt 40; $attempt++) {
+      $content = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, $name))
+      if ($content -and -not $content.Current.IsOffscreen) { break }
+      Start-Sleep -Milliseconds 250
+    }
+    if (-not $content -or $content.Current.IsOffscreen) { throw "WebView2 overview content is missing or not accessible: $name" }
+  }
+  $invalidDate = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.PropertyCondition]::new([System.Windows.Automation.AutomationElement]::NameProperty, 'Invalid Date'))
+  if ($invalidDate) { throw 'WebView2 overview rendered the host check time as Invalid Date.' }
+  Write-Output 'WebView2 overview and accessible content PASS'
   # Activation checks run before the wizard gate: they only need a live window, and a page handoff
   # must reach the running instance whether or not the machine passed the environment inspection.
   $handoff = @{

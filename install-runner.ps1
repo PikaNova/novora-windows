@@ -220,13 +220,13 @@ if ($DeployStagedOnly) {
   $steps = @(@{ Label = '校验并切换暂存程序文件'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $deployScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-StagingRoot') + ',' + (Quote $StagingRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ') -TimeoutSeconds 2400' })
 } elseif ($PrepareOnly) {
   $prepareScript = Join-Path $PSScriptRoot 'prepare-install.ps1'
-  $steps = @(@{ Label = '创建保护备份、校验数据版本并停止服务'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $prepareScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-LockAlreadyHeld') + ') -TimeoutSeconds 2400' })
+  $steps = @(@{ Label = '创建保护备份、校验数据版本并停止服务'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $prepareScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-TargetVersion') + ',' + (Quote $TargetVersion) + ',' + (Quote '-LockAlreadyHeld') + ') -TimeoutSeconds 2400' })
 } elseif ($FullInstall) {
   if (-not $StagingRoot) { throw '完整安装缺少暂存目录。' }
   $prepareScript = Join-Path $PSScriptRoot 'prepare-install.ps1'
   $deployScript = Join-Path $PSScriptRoot 'deploy-staged-payload.ps1'
   $steps = @(
-    @{ Label = '创建保护备份、校验数据版本并停止必要服务'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $prepareScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-StagingRoot') + ',' + (Quote $StagingRoot) + ',' + (Quote '-LockAlreadyHeld') + ') -TimeoutSeconds 2400' }
+    @{ Label = '创建保护备份、校验数据版本并停止必要服务'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $prepareScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-StagingRoot') + ',' + (Quote $StagingRoot) + ',' + (Quote '-TargetVersion') + ',' + (Quote $TargetVersion) + ',' + (Quote '-LockAlreadyHeld') + ') -TimeoutSeconds 2400' }
     @{ Label = '校验并切换暂存程序文件'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $deployScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-StagingRoot') + ',' + (Quote $StagingRoot) + ',' + (Quote '-DataRoot') + ') -TimeoutSeconds 2400' }
     @{ Label = '完成基础安装（数据库与服务交由初始化）'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote (Join-Path $InstallRoot 'install.ps1')) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-NoTray') + ',' + (Quote '-NoInitialize') + ',' + (Quote '-NoShortcuts') + ',' + (Quote '-Quiet') + ',' + (Quote '-LockAlreadyHeld') + ')' }
     @{ Label = '创建桌面和开始菜单快捷方式'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote (Join-Path $InstallRoot 'shortcuts.ps1')) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DesktopPath') + ',' + (Quote $DesktopPath) + ')' }
@@ -274,12 +274,17 @@ function Start-FullInstallRollback {
   $script:steps = @(@{ Label = '安装失败，恢复旧程序与原服务状态'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $recoveryScript) + ' -ScriptArguments @(' + $quoted + ') -TimeoutSeconds 2400' })
   $script:step = 0
 }
+function Test-FullInstallRollbackRequired {
+  return $FullInstall -and -not $Rollback -and $script:fullInstallFailure -eq 0 -and -not $script:recoveryMarkerAtStart -and (Test-Path -LiteralPath (Join-Path $DataRoot 'config\windows-install-recovery.json') -PathType Leaf)
+}
 # Inno owns the same OS mutex across file deployment. Direct runner invocation
 # instead acquires it below and keeps ownership on this UI thread.
 . (Join-Path $PSScriptRoot 'operation-progress.ps1')
 $runnerMaintenance = $null
 function Start-Step {
   $script:failed = $false
+  $script:timedOut = $false
+  $script:timeoutReason = $null
   Remove-Item -LiteralPath $progressPath -Force -ErrorAction SilentlyContinue
   $script:watch.Restart()
   $guard = ''
@@ -342,9 +347,9 @@ function Mark-StepTimeout([string]$Reason) {
 }
 try {
   if (-not $LockAlreadyHeld) { $runnerMaintenance = Enter-NovoraMaintenance $InstallRoot $DataRoot -AllowInstallRecovery:$RecoveryOnly }
-  # Each step runs a child PowerShell whose own script waits are bounded at 1200 s;
+  # Each step runs a child PowerShell whose own script waits are bounded at 2400 s;
   # this outer bound catches a child that ignores them and never returns.
-  $script:stepTimeoutSeconds = if ($PrepareOnly -or $DeployStagedOnly -or $ClearStagingOnly -or $QuarantineStagingOnly -or $CleanupOnly) { 2700 } else { 1500 }
+  $script:stepTimeoutSeconds = if ($PrepareOnly -or $DeployStagedOnly -or $ClearStagingOnly -or $QuarantineStagingOnly -or $CleanupOnly -or $FullInstall) { 2700 } else { 1500 }
   if ($Silent -or $Headless) {
     while ($script:step -lt $steps.Count) {
       Start-Step
@@ -353,17 +358,18 @@ try {
           $reason = "此步骤超过 $script:stepTimeoutSeconds 秒未完成，已停止等待并结束该步骤进程。"
           Stop-NovoraProcessTree -ProcessId $script:worker.Id
           $script:worker.WaitForExit(5000) | Out-Null
+          $script:timedOut = $true
           $journalSaved = Mark-StepTimeout $reason
           $recovery = if ($journalSaved) { '恢复记录已保留，请执行回退或重试。' } else { '恢复记录未能写入，请检查数据目录权限和日志后再手动恢复。' }
           Write-NovoraProgress -Stage install -Item $steps[$script:step].Label -Status failed -Message ($reason + $recovery)
-          exit 1
+          break
         }
       }
-      if ($script:worker.ExitCode -ne 0) {
-        $failureExitCode = $script:worker.ExitCode
+      if ($script:timedOut -or $script:worker.ExitCode -ne 0) {
+        $failureExitCode = if ($script:timedOut) { 1 } else { $script:worker.ExitCode }
         $script:worker.Dispose()
         $script:worker = $null
-        if ($FullInstall -and -not $Rollback -and $script:fullInstallFailure -eq 0 -and -not $script:recoveryMarkerAtStart -and (Test-Path -LiteralPath (Join-Path $DataRoot 'config\windows-install-recovery.json') -PathType Leaf)) {
+        if (Test-FullInstallRollbackRequired) {
           Start-FullInstallRollback $failureExitCode
           continue
         }
@@ -452,9 +458,14 @@ try {
       $code = $script:worker.ExitCode
       $script:worker.Dispose()
       $script:worker = $null
-      if ($code -ne 0) {
-        if ($FullInstall -and -not $Rollback -and $script:fullInstallFailure -eq 0 -and -not $script:recoveryMarkerAtStart -and (Test-Path -LiteralPath (Join-Path $DataRoot 'config\windows-install-recovery.json') -PathType Leaf)) {
-          Start-FullInstallRollback $code
+      if ($code -ne 0 -or $script:timeoutReason) {
+        if ($script:timeoutReason -and (Test-FullInstallRollbackRequired)) {
+          Start-FullInstallRollback 1
+          Start-Step
+          return
+        }
+        if (Test-FullInstallRollbackRequired) {
+          Start-FullInstallRollback $(if ($script:timeoutReason) { 1 } else { $code })
           Start-Step
           return
         }

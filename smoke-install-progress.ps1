@@ -217,6 +217,19 @@ function Wait-NovoraHealth { throw 'Base installer attempted health check' }
   $timeoutFailed = $false
   try { Wait-NovoraService Novora Running service 'fixture pending' 1 } catch { $timeoutFailed = $true }
   Assert ($timeoutFailed -and $watch.Elapsed.TotalSeconds -lt 3) 'SCM wait is bounded and reports timeout'
+  $global:NovoraFixturePoll = 0
+  $global:NovoraFixtureProgress = $null
+  function Get-CimInstance {
+    param($ClassName, $Filter, $ErrorAction)
+    $global:NovoraFixturePoll++
+    $state = if ($global:NovoraFixturePoll -ge 5) { 'Running' } else { 'Start Pending' }
+    $checkpoint = [Math]::Min(4, $global:NovoraFixturePoll)
+    return [pscustomobject]@{ State=$state; CheckPoint=$checkpoint; WaitHint=2000; ProcessId=0; ExitCode=0 }
+  }
+  function Write-NovoraProgress { param($Stage,$Item,$Status,$ElapsedSeconds,$TimeoutSeconds,$Message); $global:NovoraFixtureProgress = $Status }
+  Wait-NovoraService Novora Running service 'fixture progressing' 1 8
+  Assert ($global:NovoraFixtureProgress -eq 'succeeded') 'SCM checkpoint progress extends the initial wait and emits success progress'
+  Remove-Item Function:\Get-CimInstance, Function:\Write-NovoraProgress
   Write-Output 'INSTALL PROGRESS SMOKE PASS (real isolated PostgreSQL, mocked SCM; no installed data changes)'
 } finally {
   if ($started) { & (Join-Path $pg 'pg_ctl.exe') -D $cluster -w stop -m fast }

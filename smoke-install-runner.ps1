@@ -28,9 +28,9 @@ $runner = $runner.Substring(0, $start) + $mock + $runner.Substring($end)
 # Keep nested deadlines separate: the prerequisite timeout must be allowed to fire
 # before the outer runner timeout, otherwise the test races two independent killers.
 $runner = $runner.Replace('$runtimeWatch.Elapsed.TotalSeconds -ge 300', '$runtimeWatch.Elapsed.TotalSeconds -ge 2')
-$runner = $runner.Replace('$script:stepTimeoutSeconds = if ($PrepareOnly -or $DeployStagedOnly -or $ClearStagingOnly -or $QuarantineStagingOnly -or $CleanupOnly) { 2700 } else { 1500 }', '$script:stepTimeoutSeconds = if (Test-Path (Join-Path $InstallRoot ''force-timeout.txt'')) { 8 } elseif ($PrepareOnly -or $DeployStagedOnly -or $ClearStagingOnly -or $QuarantineStagingOnly -or $CleanupOnly) { 2700 } else { 1500 }')
+$runner = $runner.Replace('$script:stepTimeoutSeconds = if ($PrepareOnly -or $DeployStagedOnly -or $ClearStagingOnly -or $QuarantineStagingOnly -or $CleanupOnly -or $FullInstall) { 2700 } else { 1500 }', '$script:stepTimeoutSeconds = if (Test-Path (Join-Path $InstallRoot ''force-timeout.txt'')) { 8 } elseif ($PrepareOnly -or $DeployStagedOnly -or $ClearStagingOnly -or $QuarantineStagingOnly -or $CleanupOnly -or $FullInstall) { 2700 } else { 1500 }')
 if ($runner -notmatch '\$runtimeWatch\.Elapsed\.TotalSeconds -ge 2' -or -not $runner.Contains("force-timeout.txt')) { 8 }")) {
-  throw 'Timeout fixture did not separate the inner prerequisite and outer runner deadlines.'
+  throw 'Timeout fixture did not separate the inner prerequisite and outer runner deadlines or recognize the full-install outer timeout.'
 }
 [IO.File]::WriteAllText((Join-Path $root 'install-runner.ps1'), $runner, (New-Object Text.UTF8Encoding($true)))
 @'
@@ -51,11 +51,12 @@ function Assert-NovoraUpdateReady { }
 function Assert-NovoraFullInstall { }
 '@ | Add-Content -LiteralPath $helperPath -Encoding UTF8
 @'
-param($InstallRoot, $DataRoot, $StagingRoot, [switch]$LockAlreadyHeld)
+param($InstallRoot, $DataRoot, $StagingRoot, [string]$TargetVersion, [switch]$LockAlreadyHeld)
 $config = Join-Path $DataRoot 'config'
 New-Item -ItemType Directory -Force -Path $config | Out-Null
 [IO.File]::WriteAllText((Join-Path $config 'windows-install-recovery.json'), '{"attemptId":"fixture"}')
 [IO.File]::WriteAllText((Join-Path $InstallRoot 'prepare.marker'), 'entered')
+if (Test-Path -LiteralPath (Join-Path $InstallRoot 'force-timeout.txt')) { Start-Sleep -Seconds 20 }
 '@ | Set-Content -LiteralPath (Join-Path $root 'prepare-install.ps1') -Encoding UTF8
 @'
 param($InstallRoot, $StagingRoot, $DataRoot)
@@ -127,6 +128,17 @@ try {
   if (Test-Path -LiteralPath $fullInstallMarker) { throw 'Full-install rollback did not clear its current-attempt recovery marker.' }
   if (-not (Test-Path -LiteralPath (Join-Path $root 'recovery.marker')) -or [IO.File]::ReadAllText((Join-Path $root 'recovery.marker')) -ne ('rollback|' + $fullInstallData)) { throw 'Full-install rollback was blocked by its own recovery marker.' }
   Write-Output 'PASS: full-install deployment failure rolls back through its current-attempt recovery marker'
+  $timeoutFullInstallData = Join-Path $root 'full-install-timeout-data'
+  $timeoutFullInstallMarker = Join-Path $timeoutFullInstallData 'config\windows-install-recovery.json'
+  New-Item -ItemType Directory -Force -Path $timeoutFullInstallData | Out-Null
+  [IO.File]::WriteAllText((Join-Path $timeoutFullInstallData 'remove-recovery.txt'), '1')
+  [IO.File]::WriteAllText((Join-Path $root 'force-timeout.txt'), '1')
+  & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'install-runner.ps1') -InstallRoot $root -DataRoot $timeoutFullInstallData -TargetVersion '2.8.1' -StagingRoot $fullInstallStage -FullInstall -LockAlreadyHeld -Silent
+  $fullInstallTimeoutExit = $LASTEXITCODE
+  [IO.File]::Delete((Join-Path $root 'force-timeout.txt'))
+  if ($fullInstallTimeoutExit -eq 0 -or (Test-Path -LiteralPath $timeoutFullInstallMarker)) { throw "Full-install timeout did not fail and clear its recovery marker after rollback (exit=$fullInstallTimeoutExit)." }
+  if (-not (Test-Path -LiteralPath (Join-Path $root 'recovery.marker')) -or [IO.File]::ReadAllText((Join-Path $root 'recovery.marker')) -ne ('rollback|' + $timeoutFullInstallData)) { throw 'Full-install prepare timeout did not run current-attempt rollback.' }
+  Write-Output 'PASS: full-install prepare timeout rolls back through its current-attempt recovery marker'
   $stagingParent = Join-Path $root '.novora-staging'
   $stagingRoot = Join-Path $stagingParent '2.8.1'
   $userSentinel = Join-Path $root 'user-data\keep.txt'
