@@ -1,8 +1,9 @@
 ﻿[CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$InstallRoot)
+param([string]$InstallRoot, [switch]$ProgressOnly)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'operation-progress.ps1')
-$pg = Join-Path (Resolve-Path -LiteralPath $InstallRoot).Path 'postgres\bin'
+if (-not $ProgressOnly -and -not $InstallRoot) { throw 'InstallRoot is required unless -ProgressOnly is selected.' }
+$pg = if ($InstallRoot) { Join-Path (Resolve-Path -LiteralPath $InstallRoot).Path 'postgres\bin' } else { $null }
 $root = Join-Path $env:TEMP ('novora-install-check-' + [Guid]::NewGuid().ToString('N'))
 $cluster = Join-Path $root 'postgres-data'
 $started = $false
@@ -19,6 +20,26 @@ foreach ($name in @('Get-PostgresMemoryProfile','Set-PostgresMemoryProfile','Pro
 }
 try {
   New-Item -ItemType Directory -Force -Path $root, (Join-Path $root 'config') | Out-Null
+  if ($ProgressOnly) {
+    $env:NOVORA_PROGRESS_FILE = Join-Path $root 'progress.json'
+    Write-NovoraProgress -Stage initial -Item 'initial write'
+    $writerScript = Join-Path $root 'progress-writer.ps1'
+    [IO.File]::WriteAllText($writerScript, @'
+param([string]$Helper, [string]$Destination)
+. $Helper
+$env:NOVORA_PROGRESS_FILE = $Destination
+for ($index = 0; $index -lt 40; $index++) { Write-NovoraProgress -Stage race -Item "$PID-$index" }
+'@, (New-Object Text.UTF8Encoding($true)))
+    $helper = Join-Path $PSScriptRoot 'operation-progress.ps1'
+    $writers = @(
+      Start-Process powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',"`"$writerScript`"", "`"$helper`"", "`"$env:NOVORA_PROGRESS_FILE`"") -PassThru -WindowStyle Hidden
+      Start-Process powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',"`"$writerScript`"", "`"$helper`"", "`"$env:NOVORA_PROGRESS_FILE`"") -PassThru -WindowStyle Hidden
+    )
+    foreach ($writer in $writers) { $writer.WaitForExit(); if ($writer.ExitCode -ne 0) { throw "Concurrent progress writer failed: $($writer.ExitCode)" } }
+    $event = [IO.File]::ReadAllText($env:NOVORA_PROGRESS_FILE) | ConvertFrom-Json
+    Assert ($event.stage -eq 'race' -and -not (Get-ChildItem -LiteralPath $root -Filter 'progress.json.*.tmp' -File)) 'concurrent progress writes leave valid JSON and no shared temp-file residue'
+    return
+  }
   # Configuration consumed by Node, PostgreSQL and the control center must be UTF-8 without
   # the BOM that Windows PowerShell 5.1 adds for Set-Content -Encoding UTF8.
   $utf8Path = Join-Path $root 'config\utf8-check.txt'
@@ -235,5 +256,6 @@ function Wait-NovoraHealth { throw 'Base installer attempted health check' }
   if ($started) { & (Join-Path $pg 'pg_ctl.exe') -D $cluster -w stop -m fast }
   $env:PGPASSWORD = $previousPassword
   $env:NOVORA_PROGRESS_FILE = $previousProgress
-  Write-Output "Retained isolated fixtures: $root"
+  if ($ProgressOnly) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+  else { Write-Output "Retained isolated fixtures: $root" }
 }

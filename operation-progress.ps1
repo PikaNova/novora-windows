@@ -35,6 +35,17 @@ function Write-NovoraUtf8File {
   [IO.File]::WriteAllText($Path, $text + "`r`n", (New-Object Text.UTF8Encoding($false)))
 }
 
+function Write-NovoraAtomicUtf8File {
+  param([Parameter(Mandatory = $true)][string]$Path, [AllowNull()][object]$Content)
+  $temporary = "$Path.$([Guid]::NewGuid().ToString('N')).tmp"
+  try {
+    Write-NovoraUtf8File -Path $temporary -Content $Content
+    Move-Item -LiteralPath $temporary -Destination $Path -Force
+  } finally {
+    Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
+  }
+}
+
 function Update-NovoraInstallJournal {
   param([Parameter(Mandatory=$true)][string]$DataRoot, [Parameter(Mandatory=$true)][string]$Phase,
     [string]$AttemptId, [string]$ProductVersion, [AllowNull()][Nullable[bool]]$ServiceWasRunning,
@@ -65,8 +76,7 @@ function Update-NovoraInstallJournal {
     snapshotReady = if ($null -ne $SnapshotReady) { [bool]$SnapshotReady } elseif ($previous) { $previous.snapshotReady } else { $false }
     lastError = if ($PSBoundParameters.ContainsKey('LastError')) { Protect-NovoraMessage $LastError } elseif ($previous) { $previous.lastError } else { '' }
   }
-  Write-NovoraUtf8File -Path "$path.tmp" -Content ($value | ConvertTo-Json -Depth 4)
-  Move-Item -LiteralPath "$path.tmp" -Destination $path -Force
+  Write-NovoraAtomicUtf8File -Path $path -Content ($value | ConvertTo-Json -Depth 4)
   return $value
 }
 
@@ -179,10 +189,8 @@ function Write-NovoraProgress {
   $json = $event | ConvertTo-Json -Compress
   Write-Host "NOVORA_PROGRESS:$json"
   if ($env:NOVORA_PROGRESS_FILE) {
-    $temporary = "$($env:NOVORA_PROGRESS_FILE).tmp"
     try {
-      [IO.File]::WriteAllText($temporary, $json, (New-Object Text.UTF8Encoding($false)))
-      Move-Item -LiteralPath $temporary -Destination $env:NOVORA_PROGRESS_FILE -Force
+      Write-NovoraAtomicUtf8File -Path $env:NOVORA_PROGRESS_FILE -Content $json
     } catch { Write-Verbose '无法更新进度文件；操作仍会记录最终结果。' }
   }
 }

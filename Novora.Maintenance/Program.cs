@@ -90,13 +90,15 @@ internal sealed class MaintenanceOperation : IDisposable
     private readonly string controlPath = Path.Combine(Path.GetTempPath(), $"novora-maintenance-{Guid.NewGuid():N}.control");
     private readonly string decisionPath = Path.Combine(Path.GetTempPath(), $"novora-maintenance-{Guid.NewGuid():N}.decision");
     private readonly Stopwatch elapsed = new();
-    private readonly Stopwatch logThrottle = new();
     private readonly List<EnvironmentFinding> preflightFindings = [];
     private Mutex? maintenanceMutex;
     private bool ownsMutex;
     private bool preflightBlocked;
     private Process? process;
-    private readonly HashSet<int> descendantProcessIds = [];
+    private readonly Dictionary<int, ProcessIdentity> descendantProcesses = [];
+    private readonly object descendantSync = new();
+    private CancellationTokenSource? descendantMonitorCancellation;
+    private Task? descendantMonitor;
     private DateTime? descendantsObservedUtc;
     private bool descendantsFailureLogged;
     private string lastLoggedState = "";
@@ -170,7 +172,11 @@ internal sealed class MaintenanceOperation : IDisposable
             start.Environment["NOVORA_MAINTENANCE_CONTROL_FILE"] = controlPath;
             start.Environment["NOVORA_MAINTENANCE_DECISION_FILE"] = decisionPath;
         }
-        try { process = Process.Start(start) ?? throw new InvalidOperationException("未能启动安装维护 runner。"); }
+        try
+        {
+            process = Process.Start(start) ?? throw new InvalidOperationException("未能启动安装维护 runner。");
+            StartDescendantMonitor();
+        }
         catch { ReleaseMutex(); throw; }
     }
 
@@ -236,10 +242,21 @@ internal sealed class MaintenanceOperation : IDisposable
     {
         ReadProgress();
         if (process is null || Finished) return;
-        CaptureDescendants();
         if (process.HasExited)
         {
-            var remaining = descendantProcessIds.Where(ProcessTree.IsRunning).ToArray();
+            var exitCode = process.ExitCode;
+            // A successful runner owns the transaction result. Its service children may
+            // intentionally outlive the script, so never treat them as maintenance failure.
+            if (exitCode == 0)
+            {
+                ExitCode = 0;
+                Finished = true;
+                Status = "succeeded";
+                return;
+            }
+
+            CaptureDescendants(includeExited: true);
+            var remaining = GetTrackedDescendants().Where(ProcessTree.IsRunning).ToArray();
             if (remaining.Length > 0)
             {
                 Status = "failed";
@@ -256,11 +273,12 @@ internal sealed class MaintenanceOperation : IDisposable
                     return;
                 }
 
-                foreach (var processId in remaining)
+                foreach (var identity in remaining)
                 {
                     try
                     {
-                        using var child = Process.GetProcessById(processId);
+                        using var child = Process.GetProcessById(identity.ProcessId);
+                        if (!ProcessTree.IsRunning(identity)) continue;
                         child.Kill(entireProcessTree: true);
                     }
                     catch (ArgumentException) { }
@@ -281,7 +299,7 @@ internal sealed class MaintenanceOperation : IDisposable
                 return;
             }
             descendantsObservedUtc = null;
-            ExitCode = process.ExitCode;
+            ExitCode = exitCode;
             Finished = true;
             if (ExitCode == 0) Status = "succeeded";
             else
@@ -313,8 +331,9 @@ internal sealed class MaintenanceOperation : IDisposable
         {
             CaptureDescendants();
             process?.Kill(entireProcessTree: true);
+            var remaining = GetTrackedDescendants();
             if (process is not null && !process.WaitForExit(5000) && !process.HasExited ||
-                descendantProcessIds.Any(ProcessTree.IsRunning))
+                remaining.Any(ProcessTree.IsRunning))
             {
                 Status = "failed";
                 Message = message + "尚未确认整棵进程树退出，维护锁继续保持占用；请查看任务管理器与日志。";
@@ -336,10 +355,38 @@ internal sealed class MaintenanceOperation : IDisposable
         AppendLog(Message);
     }
 
-    private void CaptureDescendants()
+    private void CaptureDescendants(bool includeExited = false)
     {
-        if (process is null || process.HasExited) return;
-        foreach (var processId in ProcessTree.Descendants(process.Id)) descendantProcessIds.Add(processId);
+        if (process is null || (!includeExited && process.HasExited)) return;
+        var captured = ProcessTree.Descendants(process.Id);
+        lock (descendantSync)
+        {
+            foreach (var identity in captured) descendantProcesses[identity.ProcessId] = identity;
+        }
+    }
+
+    private ProcessIdentity[] GetTrackedDescendants()
+    {
+        lock (descendantSync) return [.. descendantProcesses.Values];
+    }
+
+    private void StartDescendantMonitor()
+    {
+        descendantMonitorCancellation = new CancellationTokenSource();
+        var token = descendantMonitorCancellation.Token;
+        descendantMonitor = Task.Run(async () =>
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try { CaptureDescendants(); }
+                catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    AppendLog($"无法读取维护进程树：{error.Message}");
+                }
+                try { await Task.Delay(1000, token); }
+                catch (OperationCanceledException) { return; }
+            }
+        }, token);
     }
 
     private void ReadProgress()
@@ -372,11 +419,10 @@ internal sealed class MaintenanceOperation : IDisposable
             StageElapsedSeconds = progress.ElapsedSeconds;
             StageTimeoutSeconds = progress.TimeoutSeconds;
             var state = $"{Stage}|{Item}|{Status}|{Message}";
-            if (state != lastLoggedState || logThrottle.Elapsed.TotalSeconds >= 3)
+            if (state != lastLoggedState)
             {
                 AppendLog($"{Stage} | {Item} | {Status} | {Message}");
                 lastLoggedState = state;
-                logThrottle.Restart();
             }
         }
         catch (IOException) { }
@@ -491,10 +537,13 @@ internal sealed class MaintenanceOperation : IDisposable
 
     public void Dispose()
     {
+        descendantMonitorCancellation?.Cancel();
+        try { descendantMonitor?.Wait(1500); } catch (AggregateException) { }
+        descendantMonitorCancellation?.Dispose();
         if (process is not null) { process.Dispose(); process = null; }
         ReleaseMutex();
         maintenanceMutex?.Dispose();
-        foreach (var path in new[] { progressPath, progressPath + ".tmp", controlPath, controlPath + ".tmp", decisionPath, decisionPath + ".tmp" })
+        foreach (var path in new[] { progressPath, controlPath, decisionPath })
             try { File.Delete(path); } catch (IOException) { }
     }
 }

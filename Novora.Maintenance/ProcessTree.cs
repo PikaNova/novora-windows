@@ -32,7 +32,7 @@ internal static class ProcessTree
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(nint handle);
 
-    public static IReadOnlyCollection<int> Descendants(int rootProcessId)
+    public static IReadOnlyCollection<ProcessIdentity> Descendants(int rootProcessId)
     {
         var snapshot = CreateToolhelp32Snapshot(SnapshotProcesses, 0);
         if (snapshot == (nint)(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -60,15 +60,41 @@ internal static class ProcessTree
                 foreach (var child in descendants)
                     if (result.Add(child)) pending.Enqueue(child);
             }
-            return result;
+            return result
+                .Select(TryGetIdentity)
+                .Where(identity => identity is not null)
+                .Select(identity => identity!)
+                .ToArray();
         }
         finally { CloseHandle(snapshot); }
     }
 
-    public static bool IsRunning(int processId)
+    public static bool IsRunning(ProcessIdentity identity)
     {
-        try { using var process = Process.GetProcessById(processId); return !process.HasExited; }
-        catch (ArgumentException) { return false; }
-        catch (InvalidOperationException) { return false; }
+        var current = TryGetIdentity(identity.ProcessId);
+        return current is not null && current.StartTimeUtc == identity.StartTimeUtc &&
+            (identity.ExecutablePath is null || current.ExecutablePath is null ||
+             string.Equals(identity.ExecutablePath, current.ExecutablePath, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static ProcessIdentity? TryGetIdentity(int processId)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(processId);
+            if (process.HasExited) return null;
+            var startTime = process.StartTime.ToUniversalTime();
+            string? executablePath = null;
+            try { executablePath = process.MainModule?.FileName; }
+            catch (System.ComponentModel.Win32Exception) { }
+            catch (InvalidOperationException) { }
+            catch (NotSupportedException) { }
+            return new ProcessIdentity(processId, startTime, executablePath);
+        }
+        catch (ArgumentException) { return null; }
+        catch (InvalidOperationException) { return null; }
+        catch (System.ComponentModel.Win32Exception) { return null; }
     }
 }
+
+internal sealed record ProcessIdentity(int ProcessId, DateTime StartTimeUtc, string? ExecutablePath);
