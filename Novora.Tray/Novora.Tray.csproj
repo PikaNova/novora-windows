@@ -13,5 +13,6 @@
   <ItemGroup>
     <ProjectReference Include="..\Novora.Ui\Novora.Ui.csproj" />
     <ProjectReference Include="..\Novora.Update\Novora.Update.csproj" />
+    <Content Include="..\Assets\favicon.ico" Link="favicon.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

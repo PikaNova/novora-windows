@@ -38,12 +38,18 @@ internal sealed class NativeTrayMenu : IDisposable
     private readonly IntPtr operationsMenu;
     private readonly IntPtr updatesMenu;
     private readonly IntPtr windowsMenu;
+    private readonly MenuOwner owner;
     private bool disposed;
 
     public NativeTrayMenu(bool autoUpdateEnabled)
     {
+        owner = new MenuOwner();
         handle = CreatePopupMenu();
-        if (handle == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error(), "无法创建托盘菜单。");
+        if (handle == IntPtr.Zero)
+        {
+            owner.Dispose();
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "无法创建托盘菜单。");
+        }
 
         try
         {
@@ -90,10 +96,9 @@ internal sealed class NativeTrayMenu : IDisposable
         if (disposed) return;
         if (!GetCursorPos(out var cursor)) return;
 
-        var foreground = GetForegroundWindow();
-        if (foreground != IntPtr.Zero) SetForegroundWindow(foreground);
-        var command = TrackPopupMenuEx(handle, TpmReturndcmd | TpmRightbutton, cursor.X, cursor.Y, foreground, IntPtr.Zero);
-        if (foreground != IntPtr.Zero) PostMessage(foreground, WmNull, IntPtr.Zero, IntPtr.Zero);
+        SetForegroundWindow(owner.Handle);
+        var command = TrackPopupMenuEx(handle, TpmReturndcmd | TpmRightbutton, cursor.X, cursor.Y, owner.Handle, IntPtr.Zero);
+        PostMessage(owner.Handle, WmNull, IntPtr.Zero, IntPtr.Zero);
         if (command != 0) commandHandler(command);
     }
 
@@ -145,7 +150,23 @@ internal sealed class NativeTrayMenu : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        owner.Dispose();
         DestroyMenu(handle);
+    }
+
+    private sealed class MenuOwner : NativeWindow, IDisposable
+    {
+        public MenuOwner()
+        {
+            CreateHandle(new CreateParams
+            {
+                Caption = "NovoraTrayMenuOwner",
+                ClassName = "STATIC",
+                Style = 0
+            });
+        }
+
+        public void Dispose() => DestroyHandle();
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]

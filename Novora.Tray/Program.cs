@@ -27,6 +27,7 @@ sealed class TrayApplicationContext : ApplicationContext
 {
     private readonly CancellationTokenSource updateExitLifetime = new();
     private readonly NotifyIcon icon;
+    private readonly Icon trayIcon;
     private readonly NativeTrayMenu nativeMenu;
     private TrayServiceState serviceState;
     private string? operationText;
@@ -58,9 +59,9 @@ sealed class TrayApplicationContext : ApplicationContext
         updateCheckState = updateCheckStore.Read();
         nativeMenu = new NativeTrayMenu(updateCheckState.Enabled);
         var iconPath = Path.Combine(root, "favicon.ico");
-        var trayIcon = File.Exists(iconPath) ? new Icon(iconPath) : SystemIcons.Application;
-        icon = new NotifyIcon { Icon = trayIcon, Text = "Novora", Visible = true };
-        icon.MouseUp += (_, e) =>
+        trayIcon = File.Exists(iconPath) ? new Icon(iconPath) : (Icon)SystemIcons.Application.Clone();
+        icon = new NotifyIcon { Icon = trayIcon, Text = "Novora" };
+        icon.MouseClick += (_, e) =>
         {
             if (e.Button == MouseButtons.Left) LaunchWinUi("--status-window");
             if (e.Button == MouseButtons.Right)
@@ -81,6 +82,7 @@ sealed class TrayApplicationContext : ApplicationContext
         timer = new System.Windows.Forms.Timer { Interval = 15000 };
         timer.Tick += async (_, _) => { await RefreshStatusAsync(); await CheckScheduledUpdateAsync(); };
         timer.Start();
+        icon.Visible = true;
         _ = RefreshStatusAsync();
         _ = ListenForUpdateExitAsync();
     }
@@ -439,7 +441,7 @@ sealed class TrayApplicationContext : ApplicationContext
     private static void OpenFolder(string path) { Directory.CreateDirectory(path); OpenUrl(path); }
     private static void OpenUrl(string target) { try { Process.Start(new ProcessStartInfo(target) { UseShellExecute = true }); } catch (Exception exception) { MessageBox.Show(exception.Message, "Novora"); } }
     private void ShowToast(string title, string text) => icon.ShowBalloonTip(3000, title, text, ToolTipIcon.Info);
-    protected override void ExitThreadCore() { exiting = true; updateExitLifetime.Cancel(); timer.Stop(); timer.Dispose(); icon.Visible = false; nativeMenu.Dispose(); icon.Dispose(); http.Dispose(); updateExitLifetime.Dispose(); base.ExitThreadCore(); }
+    protected override void ExitThreadCore() { exiting = true; updateExitLifetime.Cancel(); timer.Stop(); timer.Dispose(); icon.Visible = false; nativeMenu.Dispose(); icon.Dispose(); trayIcon.Dispose(); http.Dispose(); updateExitLifetime.Dispose(); base.ExitThreadCore(); }
     private sealed record HealthResponse(bool Ok, string? Version);
 }
 
