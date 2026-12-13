@@ -44,7 +44,7 @@ function Assert-Set {
 $project = Read-ProjectFile 'Novora.ControlCenter\Novora.ControlCenter.csproj'
 $xaml = Read-ProjectFile 'Novora.ControlCenter\MainWindow.xaml'
 $hostSource = Read-ProjectFile 'Novora.ControlCenter\MainWindow.xaml.cs'
-$updatesView = Read-ProjectFile 'Novora.ControlCenter\UpdatesView.xaml.cs'
+$updatesView = Read-ProjectFile 'Novora.ControlCenter\UpdateSessionController.cs'
 $bridge = Read-ProjectFile 'controlcenter-web\src\bridge.ts'
 $app = Read-ProjectFile 'controlcenter-web\src\App.tsx'
 $payloadIndex = Read-ProjectFile 'Novora.ControlCenter\Web\index.html'
@@ -81,26 +81,17 @@ foreach ($page in $expectedPages) {
 Write-Output 'React seven-page source PASS'
 
 Require-Match $xaml 'x:Name="StartupOverlay"' 'Startup overlay declaration'
-Require-Match $xaml 'x:Name="WebViewFailurePanel"[\s\S]{0,400}AutomationProperties\.Name="&#x63A7;&#x5236;&#x4E2D;&#x5FC3;&#x754C;&#x9762;&#x52A0;&#x8F7D;&#x5931;&#x8D25;"' 'Stable accessible WebView failure diagnostic panel'
+Require-Match $xaml 'x:Name="WebViewFailurePanel"[\s\S]{0,400}AutomationProperties\.Name="控制中心界面加载失败"' 'Stable accessible WebView failure diagnostic panel'
 Require-Match $hostSource 'WebMessageReceived\s*\+=' 'Host WebView message receiver'
 Require-Match $hostSource 'PostWebMessageAsJson' 'Host state bridge message'
 $webLayout = [regex]::Match($hostSource, '(?s)private\s+void\s+ApplyWebLayout\s*\(bool\s+embedded\)\s*\{(?<body>.*?)\n\s*\}')
 if (-not $webLayout.Success -or
     $webLayout.Groups['body'].Value -notmatch 'StartupOverlay\.Visibility\s*=\s*embedded\s*\|\|\s*fallback\s*\?\s*Visibility\.Collapsed\s*:\s*Visibility\.Visible' -or
     $webLayout.Groups['body'].Value -notmatch 'WebViewFailurePanel\.Visibility\s*=\s*fallback\s*\?\s*Visibility\.Visible\s*:\s*Visibility\.Collapsed' -or
-    $webLayout.Groups['body'].Value -notmatch 'LegacyContent\.Visibility\s*=\s*embedded\s*\?\s*Visibility\.Visible\s*:\s*Visibility\.Collapsed') {
+    $webLayout.Groups['body'].Value -notmatch 'WebViewSurface\.Visibility\s*=\s*embedded\s*\?\s*Visibility\.Visible\s*:\s*Visibility\.Collapsed') {
   $failures.Add('Startup, successful WebView, and failure diagnostic layouts must remain mutually exclusive')
 }
-$diagnosticPages = [regex]::Match($hostSource, '(?s)private\s+void\s+ShowDiagnosticPage\s*\(\)\s*\{(?<body>.*?)\n\s*\}')
-if (-not $diagnosticPages.Success -or
-    $diagnosticPages.Groups['body'].Value -notmatch 'OverviewPage\.Visibility\s*=\s*Visibility\.Collapsed' -or
-    $diagnosticPages.Groups['body'].Value -notmatch 'SettingsPage\.Visibility\s*=\s*Visibility\.Collapsed' -or
-    $diagnosticPages.Groups['body'].Value -notmatch 'UpdatesPage\.Visibility\s*=\s*Visibility\.Collapsed' -or
-    $diagnosticPages.Groups['body'].Value -notmatch 'LogsPage\.Visibility\s*=\s*Visibility\.Collapsed' -or
-    $diagnosticPages.Groups['body'].Value -notmatch 'BackupsPage\.Visibility\s*=\s*Visibility\.Collapsed' -or
-    $diagnosticPages.Groups['body'].Value -notmatch 'AboutPage\.Visibility\s*=\s*Visibility\.Collapsed') {
-  $failures.Add('Legacy WPF business pages must stay hidden after WebView success or failure')
-}
+Require-Match $xaml 'x:Name="WebViewSurface"[^>]*Visibility="Collapsed"' 'Legacy WPF business page tree is removed from the host shell'
 $startupGate = [regex]::Match($hostSource, '(?s)private\s+void\s+CompleteWebViewStartupIfReady\s*\(\)\s*\{(?<body>.*?)\n\s*\}')
 if (-not $startupGate.Success -or
     $startupGate.Groups['body'].Value -notmatch '!webViewNavigationSucceeded\s*\|\|\s*!webPageReady\s*\|\|\s*webViewFailed' -or
@@ -121,7 +112,49 @@ Require-Match $updatesView 'operationPhase' 'Explicit update operation phase sou
 Require-Match $updatesView 'cancellation is \{ IsCancellationRequested: false \}' 'Cancellation state follows the active operation token'
 Require-Match $updatesView 'progressIndeterminate' 'Unknown-length update progress has an explicit state'
 Require-Match $updatesView 'PublishWebState\(\)' 'Update progress publishes immediately to the WebView bridge'
-Require-Match $hostSource 'UpdatesPanel\.HostService' 'Windows update host service boundary'
+Require-Match $hostSource 'updates\.HostService' 'Windows update host service boundary'
+Require-Match $hostSource 'updates\.HostService\s*=\s*new UpdateHostService\(CanInstallUpdateAsync\)' 'Update install readiness is owned by the host service'
+Require-Match $updatesView 'HostService\.CanInstallAsync\(\)' 'Update page uses the host service for install readiness'
+Require-Match $xaml 'x:Name="WebViewSurface"[^>]*Visibility="Collapsed"' 'WebView host surface is hidden during the first frame'
+Require-Match $updatesView 'public sealed class UpdateSessionController : IDisposable' 'Update workflow is a headless controller'
+Require-Match $hostSource 'updates = new UpdateSessionController\(\)' 'Main window creates the update controller'
+Require-Match $hostSource 'updates\.Start\(\)' 'Main window starts the update controller'
+Require-Match $hostSource 'updates\.Dispose\(\)' 'Main window disposes the update controller'
+if ($xaml -match '<local:UpdatesView\b' -or (Test-Path (Join-Path $root 'Novora.ControlCenter\UpdatesView.xaml'))) {
+  $failures.Add('Legacy update page XAML must be removed')
+}
+if ($updatesView -match 'InitializeComponent|RoutedEventArgs|SetResourceReference|Window\.GetWindow|\bUserControl\b') {
+  $failures.Add('Update controller must not depend on WPF page controls or routed events')
+}
+if ($xaml -match '<ScrollViewer\b|x:Name="OverviewPage"|x:Name="SettingsPage"|x:Name="LogsPage"|x:Name="BackupsPage"|x:Name="AboutPage"') {
+  $failures.Add('MainWindow must not contain legacy WPF business page controls')
+}
+Require-Match $hostSource 'ControlCenterSettingsState' 'Structured settings state model'
+Require-Match $hostSource 'private Dictionary<string, bool\?> ReadWebOptions\(\)[\s\S]{0,700}settingsState\.' 'Web settings state is sourced from the host DTO'
+Require-Match $hostSource 'ControlCenterLogState' 'Structured log state model'
+Require-Match $hostSource 'private void ApplyWebLogOptions\(JsonElement root\)[\s\S]{0,1800}logState\.' 'Web log options are sourced into host state'
+Require-Match $hostSource 'ControlCenterBackupState' 'Structured backup state model'
+Require-Match $hostSource 'backups = new[\s\S]{0,700}backupState\.' 'Web backup state is sourced from the host DTO'
+Require-Match $hostSource 'aboutStatus|aboutSnapshot\?\.' 'About state is sourced from the host model'
+Require-Match $hostSource 'ControlCenterOperationState' 'Structured operation state model'
+Require-Match $hostSource 'operation = operationState\.Busy[\s\S]{0,300}operationState\.' 'Web operation state is sourced from the host DTO'
+Require-Match $hostSource 'case\s+"settingsApply":\s+ApplyWebOptions\(root\);\s+_ = ApplySettingsCommandAsync\(\)' 'Settings action uses a direct host command'
+Require-Match $hostSource 'case\s+"setupNext":\s+ApplyWebOptions\(root\);\s+WizardNextCommand\(\)' 'Setup navigation uses a direct host command'
+Require-Match $hostSource 'case\s+"backupCreate":\s+_ = CreateBackupCommandAsync\(\)' 'Backup creation uses a direct host command'
+Require-Match $hostSource 'case\s+"backupValidate":\s+_ = SelectedBackupAsync\(' 'Backup validation uses a direct host command'
+Require-Match $hostSource 'case\s+"stop":\s+_ = StopServiceCommandAsync\(\)' 'Service stop uses a direct host command'
+Require-Match $hostSource 'case\s+"exportDiagnosis":\s+_ = ExportDiagnosisCommandAsync\(\)' 'Diagnosis export uses a direct host command'
+Require-Match $hostSource 'case\s+"logExport":\s+_ = ExportLogCommandAsync\(\)' 'Log export uses a direct host command'
+Require-Match $hostSource 'case\s+"aboutCopy":\s+CopyAboutCommand\(\)' 'About copy uses a direct host command'
+Require-Match $updatesView 'public void WebCheck\(\)\s*=>\s*_ = CheckCommandAsync\(\)' 'Web update check uses a direct host command'
+Require-Match $updatesView 'public void WebDownload\(\)\s*=>\s*_ = DownloadCommandAsync\(\)' 'Web update download uses a direct host command'
+Require-Match $updatesView 'public void WebInstall\(\)\s*=>\s*_ = InstallCommandAsync\(\)' 'Web update install uses a direct host command'
+Require-Match $updatesView 'public void WebLater\(\)\s*=>\s*LaterCommand\(\)' 'Web update later action uses a direct host command'
+Require-Match $updatesView 'public void WebSetup\(\)\s*=>\s*_ = SetupCommandAsync\(\)' 'Web full setup download uses a direct host command'
+Require-Match $updatesView 'public void WebImport\(\)\s*=>\s*_ = ImportCommandAsync\(\)' 'Web offline import uses a direct host command'
+Require-Match $updatesView 'public void WebCancel\(\)\s*=>\s*CancelCommand\(\)' 'Web update cancellation uses a direct host command'
+Require-Match $updatesView 'public void WebHistory\(\)\s*=>\s*HistoryCommand\(\)' 'Web update history uses a direct host command'
+Require-Match $updatesView 'public void WebClearCache\(\)\s*=>\s*_ = ClearCacheCommandAsync\(\)' 'Web update cache cleanup uses a direct host command'
 Write-Output 'Startup overlay/WebView bridge PASS'
 
 if ($payloadIndex) {
