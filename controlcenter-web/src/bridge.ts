@@ -85,11 +85,13 @@ export interface UpdatesState {
   releaseNotes?: string;
   progress?: number;
   progressText?: string;
+  progressIndeterminate?: boolean;
   busy?: boolean;
   operation?: {
     item?: string;
     phase?: string;
     progress?: number;
+    progressIndeterminate?: boolean;
     canCancel?: boolean;
   };
   canCancel?: boolean;

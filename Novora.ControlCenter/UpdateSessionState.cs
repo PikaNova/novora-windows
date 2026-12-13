@@ -9,6 +9,8 @@ public sealed record UpdateOperationState(
     string Phase,
     [property: JsonPropertyName("progress")]
     double Progress,
+    [property: JsonPropertyName("progressIndeterminate")]
+    bool ProgressIndeterminate,
     [property: JsonPropertyName("canCancel")]
     bool CanCancel);
 
@@ -37,6 +39,8 @@ public sealed record UpdateSessionState(
     string ReleaseNotes,
     [property: JsonPropertyName("progress")]
     double Progress,
+    [property: JsonPropertyName("progressIndeterminate")]
+    bool ProgressIndeterminate,
     [property: JsonPropertyName("progressText")]
     string ProgressText,
     [property: JsonPropertyName("busy")]

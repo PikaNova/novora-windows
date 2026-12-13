@@ -41,6 +41,9 @@ public partial class UpdatesView : UserControl
     private string serverVersion = "";
     private bool restoredCache;
     private bool requiresFullSetup;
+    private string lastProgressText = "";
+
+    private void PublishWebState() => WebStateChanged?.Invoke(this, EventArgs.Empty);
 
     private void ShowResult(string title, string hint, string tone = "info")
     {
@@ -96,8 +99,9 @@ public partial class UpdatesView : UserControl
             }
             if (installing) ReadInstallerProgress();
             if (observing) ReadInstallerProgress();
-            if (OperationRunning) ProgressText.Text = $"{item} · 已等待 {(int)elapsed.Elapsed.TotalSeconds} 秒";
-            WebStateChanged?.Invoke(this, EventArgs.Empty);
+            if (OperationRunning && string.IsNullOrWhiteSpace(lastProgressText))
+                ProgressText.Text = $"{item} · 已等待 {(int)elapsed.Elapsed.TotalSeconds} 秒";
+            PublishWebState();
         };
         RefreshInstallAvailability();
     }
@@ -119,7 +123,8 @@ public partial class UpdatesView : UserControl
 
     public UpdateSessionState GetWebState()
     {
-        var progress = UpdateBar.Visibility == Visibility.Visible && UpdateBar.Maximum > 0
+        var progressIndeterminate = UpdateBar.Visibility == Visibility.Visible && UpdateBar.IsIndeterminate;
+        var progress = !progressIndeterminate && UpdateBar.Visibility == Visibility.Visible && UpdateBar.Maximum > 0
             ? Math.Clamp(UpdateBar.Value / UpdateBar.Maximum, 0, 1)
             : 0;
         var phase = observing ? "updater-running" : OperationRunning ? operationPhase : "idle";
@@ -132,6 +137,7 @@ public partial class UpdatesView : UserControl
             ResultHint.Text,
             ReleaseNotes.Visibility == Visibility.Visible ? ReleaseNotes.Text : "",
             progress,
+            progressIndeterminate,
             ProgressText.Text,
             OperationRunning,
             CheckButton.IsEnabled && !OperationRunning,
@@ -147,7 +153,7 @@ public partial class UpdatesView : UserControl
                 .ToArray(),
             TelemetryOptIn.IsChecked == true,
             TelemetryStatus.Text,
-            OperationRunning ? new UpdateOperationState(item, phase, progress,
+            OperationRunning ? new UpdateOperationState(item, phase, progress, progressIndeterminate,
                 !installing && cancellation is { IsCancellationRequested: false }) : null);
     }
     public void SetInstallationReady(bool ready)
@@ -326,7 +332,9 @@ public partial class UpdatesView : UserControl
         if (value.Total is > 0) UpdateBar.Value = Math.Clamp(value.Current * 100d / value.Total.Value, 0, 100);
         var source = string.IsNullOrWhiteSpace(value.Source) ? "" : $" · {value.Source}";
         var speed = value.BytesPerSecond is > 0 ? $" · {FormatRate(value.BytesPerSecond.Value)}" : "";
-        ProgressText.Text = item + source + speed;
+        lastProgressText = item + source + speed;
+        ProgressText.Text = lastProgressText;
+        PublishWebState();
     });
     private static string FormatRate(long bytesPerSecond) => bytesPerSecond >= 1024 * 1024
         ? $"{bytesPerSecond / 1024d / 1024:0.0} MiB/s"
@@ -336,6 +344,7 @@ public partial class UpdatesView : UserControl
         if (OperationRunning) return;
         if (CanStartOperation?.Invoke() == false) { ProgressText.Text = "请等待当前系统操作完成后更新。"; return; }
         OperationRunning = true; installing = install;
+        lastProgressText = "";
         operationPhase = install ? "installing" : "preparing";
         cancellation = new CancellationTokenSource();
         elapsed.Restart(); item = install ? "等待管理员授权" : "正在准备";
@@ -344,8 +353,8 @@ public partial class UpdatesView : UserControl
         UpdateBar.Visibility = Visibility.Visible; UpdateBar.IsIndeterminate = true;
         CancelButton.Visibility = install ? Visibility.Collapsed : Visibility.Visible;
         try { await action(cancellation.Token); }
-        catch (OperationCanceledException) { ShowResult("操作已取消", "可重新检查更新或下载；当前服务保持运行。", "warning"); ProgressText.Text = ""; }
-        catch (Exception error) { ShowResult("更新未完成", error.Message + " 请重试；安装异常可查看更新记录，未完成更新请使用恢复入口。", "error"); ProgressText.Text = ""; }
+        catch (OperationCanceledException) { ShowResult("操作已取消", "可重新检查更新或下载；当前服务保持运行。", "warning"); ProgressText.Text = ""; lastProgressText = ""; }
+        catch (Exception error) { ShowResult("更新未完成", error.Message + " 请重试；安装异常可查看更新记录。", "error"); ProgressText.Text = ""; lastProgressText = ""; }
         finally
         {
             var outcome = ProgressText.Text;
@@ -359,6 +368,8 @@ public partial class UpdatesView : UserControl
             RefreshInstallAvailability();
             if (HistoryPanel.Visibility == Visibility.Visible) LoadHistory();
             ProgressText.Text = outcome;
+            lastProgressText = outcome;
+            PublishWebState();
         }
     }
     private async void Check_Click(object sender, RoutedEventArgs e) => await ExecuteAsync(async token =>
@@ -646,7 +657,16 @@ public partial class UpdatesView : UserControl
             if (File.Exists(path))
             {
                 var value = JsonSerializer.Deserialize<UpdateProgress>(File.ReadAllText(path), UpdatePackage.Json);
-                if (value is not null) { item = value.Item; operationPhase = "updater-running"; UpdateBar.IsIndeterminate = value.Total is not > 0; if (value.Total is > 0) UpdateBar.Value = value.Current * 100d / value.Total.Value; }
+                if (value is not null)
+                {
+                    item = value.Item;
+                    operationPhase = "updater-running";
+                    UpdateBar.IsIndeterminate = value.Total is not > 0;
+                    if (value.Total is > 0) UpdateBar.Value = Math.Clamp(value.Current * 100d / value.Total.Value, 0, 100);
+                    lastProgressText = item;
+                    ProgressText.Text = lastProgressText;
+                    PublishWebState();
+                }
             }
         }
         catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException) { }

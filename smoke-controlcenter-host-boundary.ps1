@@ -119,6 +119,8 @@ Require-Match $hostSource 'case\s*"updateCancel"' 'Host update cancellation disp
 Require-Match $updatesView 'UpdateSessionState' 'Structured update session state DTO'
 Require-Match $updatesView 'operationPhase' 'Explicit update operation phase source'
 Require-Match $updatesView 'cancellation is \{ IsCancellationRequested: false \}' 'Cancellation state follows the active operation token'
+Require-Match $updatesView 'progressIndeterminate' 'Unknown-length update progress has an explicit state'
+Require-Match $updatesView 'PublishWebState\(\)' 'Update progress publishes immediately to the WebView bridge'
 Require-Match $hostSource 'UpdatesPanel\.HostService' 'Windows update host service boundary'
 Write-Output 'Startup overlay/WebView bridge PASS'
 
