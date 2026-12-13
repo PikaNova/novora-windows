@@ -16,6 +16,7 @@ internal static class Program
     [STAThread]
     private static void Main()
     {
+        Application.SetColorMode(SystemColorMode.System);
         ApplicationConfiguration.Initialize();
         using var instanceMutex = new Mutex(true, @"Local\NovoraTray.SingleInstance", out var isFirstInstance);
         if (!isFirstInstance) return;
