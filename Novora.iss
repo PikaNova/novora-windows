@@ -175,7 +175,8 @@ end;
 function RunUpdaterRepair: Boolean;
 var
   ResultCode: Integer;
-  UpdaterPath, Parameters, ResultPath, ResultContent: String;
+  UpdaterPath, Parameters, ResultPath: String;
+  ResultContent: AnsiString;
 begin
   UpdaterPath := StagingRoot + '\updater\NovoraUpdater.exe';
   ResultPath := StagingRoot + '\updater\result.json';
@@ -331,7 +332,8 @@ var
   ResultCode: Integer;
   Parameters: String;
   Succeeded: Boolean;
-  UpdaterPath, ResultPath, ResultContent: String;
+  UpdaterPath, ResultPath: String;
+  ResultContent: AnsiString;
 begin
   if CurUninstallStep <> usUninstall then exit;
   UpdaterPath := ExpandConstant('{app}\updater\NovoraUpdater.exe');
