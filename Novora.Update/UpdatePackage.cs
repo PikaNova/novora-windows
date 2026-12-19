@@ -20,14 +20,19 @@ public sealed record ComponentRequirement(string Component, string MinimumVersio
 
 public static class UpdatePackage
 {
-    public const string UpdaterVersion = "1.0.0";
+    public const string UpdaterVersion = "1.1.0";
     public const long MaximumPackageBytes = 1024L * 1024 * 1024;
     public const string AuthorHost = "update.pikachu2026.space";
     public const string LegacyAuthorHost = "telemetry.pikachu2026.space";
     public const string ServerPayload = "server";
     public const string WebPayload = "web";
     public const string ApiPayload = "api";
+    public const string WebApiPayload = "web-api";
     public const string ClientPayload = "client";
+    public const string ControlCenterPayload = "control-center";
+    public const string ServiceHostPayload = "service-host";
+    public const string UpdaterPayload = "updater";
+    public const string NodeRuntimePayload = "node-runtime";
     public static readonly IReadOnlyList<GitHubMirror> DefaultGitHubMirrors =
     [
         new("ghfast.top", "https://ghfast.top/{url}"),
@@ -146,12 +151,12 @@ public static class UpdatePackage
         ParseVersion(manifest.MinimumUpdater);
         if (manifest.Format != 1 || manifest.Platform != "win-x64")
             throw new InvalidDataException("此发布需要完整安装包。");
-        if (manifest.PayloadType is not (ServerPayload or WebPayload or ApiPayload or ClientPayload))
+        if (manifest.PayloadType is not (ServerPayload or WebPayload or ApiPayload or WebApiPayload or ClientPayload))
             throw new InvalidDataException("更新 payload 类型无效。");
         if (manifest.PayloadType is WebPayload or ClientPayload && (manifest.DatabaseMode != "none" || manifest.NodeMajor != 0))
             throw new InvalidDataException("Web 或客户端 payload 不得包含服务端运行时或数据库模式。");
-        if (manifest.PayloadType == ApiPayload && (manifest.NodeMajor != 24 || manifest.DatabaseMode != "backward-compatible"))
-            throw new InvalidDataException("API payload 必须声明 Node 24 和向后兼容数据库模式。");
+        if (manifest.PayloadType is ApiPayload or WebApiPayload && (manifest.NodeMajor != 24 || manifest.DatabaseMode != "backward-compatible"))
+            throw new InvalidDataException("API 或 web-api payload 必须声明 Node 24 和向后兼容数据库模式。");
         if (requireNewer && target <= ParseVersion(currentVersion)) throw new InvalidDataException("该包不是较新的版本，禁止降级或重复安装。");
         if (manifest.Size <= 0 || manifest.Size > MaximumPackageBytes || !Regex.IsMatch(manifest.Sha256 ?? "", "^[A-Fa-f0-9]{64}$"))
             throw new InvalidDataException("更新包大小或摘要无效。");
@@ -185,6 +190,8 @@ public static class UpdatePackage
         }
         if (requirements.Length > 8 || requirements.GroupBy(x => x.Component, StringComparer.OrdinalIgnoreCase).Any(x => x.Count() != 1))
             throw new InvalidDataException("组件兼容要求重复或过多。");
+        if (manifest.PayloadType == WebApiPayload && requirements.Length != 0)
+            throw new InvalidDataException("web-api payload 已同时包含两个组件，不得声明外部组件兼容范围。");
         if (expected is not null && (requirements.Length != 1 || requirements[0].Component != expected))
             throw new InvalidDataException($"{manifest.PayloadType} payload 必须声明其兼容的 {expected} 版本范围。");
         foreach (var requirement in requirements)
@@ -197,6 +204,34 @@ public static class UpdatePackage
         }
     }
 
+    public static ComponentReleaseManifest VerifyComponentReleaseManifest(byte[] bytes, byte[] signature, UpdateTrust trust)
+    {
+        if (bytes.Length > 64 * 1024 || signature.Length > 1024) throw new InvalidDataException("组件清单或签名超过大小限制。");
+        using var rsa = RSA.Create();
+        rsa.ImportFromPem(trust.PublicKeyPem);
+        if (rsa.KeySize < 2048 || !rsa.VerifyData(bytes, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1))
+            throw new InvalidDataException("组件清单签名验证失败。");
+        var manifest = JsonSerializer.Deserialize<ComponentReleaseManifest>(bytes, Json)
+            ?? throw new InvalidDataException("组件清单为空。");
+        var components = new[] { WebPayload, ApiPayload, WebApiPayload, ControlCenterPayload, "launcher", ServiceHostPayload, UpdaterPayload, NodeRuntimePayload };
+        if (manifest.Format != 1 || !components.Contains(manifest.Component, StringComparer.Ordinal) ||
+            manifest.Platform != "win-x64" || manifest.Channel is not ("stable" or "beta"))
+            throw new InvalidDataException("组件清单版本、组件、平台或渠道字段无效。");
+        ParseVersion(manifest.Version);
+        ParseVersion(manifest.MinimumUpdater);
+        if (manifest.Artifact is null || manifest.Artifact.Size <= 0 || manifest.Artifact.Size > 4L * MaximumPackageBytes ||
+            !Regex.IsMatch(manifest.Artifact.Sha256 ?? "", "^[A-Fa-f0-9]{64}$"))
+            throw new InvalidDataException("组件 artifact 大小或 SHA256 无效。");
+        ValidateDownloadUrl(manifest.Artifact.Url);
+        if (manifest.Requires is { } requirements)
+            foreach (var (component, version) in requirements)
+            {
+                if (!components.Contains(component, StringComparer.Ordinal)) throw new InvalidDataException("组件 requires 字段引用了未知组件。");
+                ParseVersion(version);
+            }
+        if (manifest.Notes is { Length: > 16000 }) throw new InvalidDataException("组件说明超过长度限制。");
+        return manifest;
+    }
     // Download locations are authorized by the signed manifest, not by a hosting provider.
     public static void ValidateDownloadUrl(string url)
     {
@@ -262,7 +297,7 @@ public static class UpdatePackage
 
     public static void ExtractPayload(string archivePath, string destination, IProgress<UpdateProgress>? progress, CancellationToken token, string payloadType = ServerPayload)
     {
-        if (payloadType is not (ServerPayload or WebPayload or ApiPayload or ClientPayload)) throw new InvalidDataException("更新 payload 类型无效。");
+        if (payloadType is not (ServerPayload or WebPayload or ApiPayload or WebApiPayload or ClientPayload or ControlCenterPayload or ServiceHostPayload or UpdaterPayload or NodeRuntimePayload)) throw new InvalidDataException("更新 payload 类型无效。");
         using var archive = ZipFile.OpenRead(archivePath);
         if (archive.Entries.Count > 100000) throw new InvalidDataException("更新包文件过多。");
         long total = 0;
@@ -281,6 +316,11 @@ public static class UpdatePackage
                 ServerPayload => parts[0] is "dist" or "server-build" or "node_modules" or "migrations" || name is "package.json" or "package-lock.json",
                 WebPayload => parts[0] == "dist",
                 ApiPayload => parts[0] is "server-build" or "node_modules" or "migrations" || name is "package.json" or "package-lock.json",
+                WebApiPayload => parts[0] is "dist" or "server-build" or "node_modules" or "migrations" || name is "package.json" or "package-lock.json",
+                ControlCenterPayload => parts[0] == "Web" || name is "NovoraLauncher.exe" or "NovoraLauncher.dll" or "NovoraLauncher.deps.json" or "NovoraLauncher.runtimeconfig.json" or "Novora.Ui.dll" or "Novora.Update.dll",
+                ServiceHostPayload => name == "NovoraServiceHost.exe",
+                UpdaterPayload => name == "updater/NovoraUpdater.exe",
+                NodeRuntimePayload => name == "runtime/node.exe",
                 _ => parts.Length > 1 ? parts[0] == "tray" : clientRootFile
             };
             if (!allowed) throw new InvalidDataException("更新包包含不属于该 payload 类型的文件。");
@@ -320,6 +360,11 @@ public static class UpdatePackage
             ServerPayload => new[] { "dist/index.html", "server-build/server/serve.js", "package.json", "node_modules" },
             WebPayload => new[] { "dist/index.html" },
             ApiPayload => new[] { "server-build/server/serve.js", "package.json", "node_modules" },
+            WebApiPayload => new[] { "dist/index.html", "server-build/server/serve.js", "package.json", "node_modules" },
+            ControlCenterPayload => new[] { "NovoraLauncher.exe", "NovoraLauncher.dll", "NovoraLauncher.deps.json", "NovoraLauncher.runtimeconfig.json", "Novora.Ui.dll", "Novora.Update.dll", "Web/index.html" },
+            ServiceHostPayload => new[] { "NovoraServiceHost.exe" },
+            UpdaterPayload => new[] { "updater/NovoraUpdater.exe" },
+            NodeRuntimePayload => new[] { "runtime/node.exe" },
             _ => new[] { "NovoraLauncher.exe", "tray/NovoraTray.exe" }
         };
         foreach (var required in requiredFiles)
@@ -333,7 +378,7 @@ public static class UpdatePackage
     /// </summary>
     public static void ValidatePayloadBoundary(string payloadType, string relativePath)
     {
-        if (payloadType is not (ServerPayload or WebPayload or ApiPayload)) return;
+        if (payloadType is not (ServerPayload or WebPayload or ApiPayload or WebApiPayload)) return;
         var path = relativePath.Replace('\\', '/').TrimStart('/');
         if (path.Length == 0) throw new InvalidDataException("更新包包含空路径。");
         var first = path.Split('/')[0];
