@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
   [string]$SourceRoot = $env:NOVORA_SOURCE_ROOT,
   [string]$OutputRoot,
@@ -101,9 +101,6 @@ $updaterProject = Join-Path $scriptRoot 'Novora.Updater\Novora.Updater.csproj'
 dotnet publish $updaterProject -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$stage\updater"
 if ($LASTEXITCODE -ne 0) { throw 'Publishing Windows updater failed.' }
 if ($updateTrustText) { [IO.File]::WriteAllText((Join-Path $stage 'updater\trust.json'), $updateTrustText, (New-Object Text.UTF8Encoding($false))) }
-$maintenanceProject = Join-Path $scriptRoot 'Novora.Maintenance\Novora.Maintenance.csproj'
-dotnet publish $maintenanceProject -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o $stage
-if ($LASTEXITCODE -ne 0) { throw 'Publishing Windows maintenance host failed.' }
 
 New-Item -ItemType Directory -Force -Path "$stage\assets\icons" | Out-Null
 Copy-Item "$scriptRoot\Assets\*" "$stage\assets\icons" -Recurse -Force
@@ -231,4 +228,3 @@ if ($compiler) {
 } else {
   Write-Warning "Payload staged; Inno Setup 6 compiler ISCC.exe was not found."
 }
-

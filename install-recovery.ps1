@@ -1,13 +1,14 @@
 ﻿# Only program files are snapshotted. PostgreSQL data and credentials stay in DataRoot.
-function Get-NovoraPayloadFiles([string]$Root, [string]$Relative = '') {
+function Get-NovoraPayloadFiles([string]$Root, [string]$Relative = '', [switch]$PreservePostgres) {
   $directory = if ($Relative) { Join-Path $Root $Relative } else { $Root }
   if (-not (Test-Path -LiteralPath $directory)) { return }
   foreach ($entry in Get-ChildItem -LiteralPath $directory -Force) {
     if (-not $Relative -and ($entry.Name -in @('versions', '.novora-staging') -or $entry.Name -match '^unins\d+\.(exe|dat|msg)$')) { continue }
+    if ($PreservePostgres -and -not $Relative -and $entry.Name -ieq 'postgres') { continue }
     if ($Relative -eq 'updater' -and ($entry.PSIsContainer -or $entry.Name -notmatch '\.(exe|dll|pdb|deps\.json|runtimeconfig\.json)$' -and $entry.Name -notin @('trust.json', 'components.json'))) { continue }
     if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '程序目录包含链接，无法安全执行覆盖安装。' }
     $name = if ($Relative) { "$Relative\$($entry.Name)" } else { $entry.Name }
-    if ($entry.PSIsContainer) { Get-NovoraPayloadFiles $Root $name } else { $name }
+    if ($entry.PSIsContainer) { Get-NovoraPayloadFiles $Root $name -PreservePostgres:$PreservePostgres } else { $name }
   }
 }
 

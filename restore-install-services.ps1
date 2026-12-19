@@ -4,7 +4,8 @@ param(
   [string]$DataRoot = "$env:ProgramData\Novora",
   [switch]$LockAlreadyHeld,
   [switch]$CurrentAttemptOnly,
-  [switch]$Rollback
+  [switch]$Rollback,
+  [switch]$PreservePostgres
 )
 $ErrorActionPreference = 'Stop'
 $persistentOperation = Join-Path $DataRoot 'install-recovery\engine\operation-progress.ps1'
@@ -89,6 +90,9 @@ try {
   Start-Transcript -Path (Join-Path $DataRoot 'logs\install-recovery.log') -Append | Out-Null
   $transcribing = $true
   $state = [IO.File]::ReadAllText($statePath) | ConvertFrom-Json
+  $preservePostgres = $state.preservePostgres -eq $true
+  if ($PreservePostgres -and -not $preservePostgres) { throw '恢复调用要求保留 PostgreSQL，但安装恢复记录未标记该模式。' }
+  $databaseManaged = if ($preservePostgres) { $false } elseif ($null -ne $state.databaseManaged) { $state.databaseManaged -eq $true } else { $true }
   $journalPath = Join-Path $DataRoot 'config\windows-install-state.json'
   $journal = if (Test-Path -LiteralPath $journalPath -PathType Leaf) { [IO.File]::ReadAllText($journalPath) | ConvertFrom-Json } else { $null }
   $stateAttemptId = [string]$state.attemptId
@@ -119,11 +123,11 @@ try {
     return
   }
   Assert-NovoraServicePath Novora (Join-Path $InstallRoot 'NovoraServiceHost.exe')
-  Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $InstallRoot 'postgres\bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data')
+  if (-not $preservePostgres) { Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $InstallRoot 'postgres\bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data') }
   if ($Rollback -and $state.snapshotReady) {
     Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'rolling-back' -AttemptId $state.attemptId -LastError '开始恢复旧程序和服务' | Out-Null
     $servicesToStop = @('Novora')
-    if ($null -eq $state.databaseManaged -or $state.databaseManaged -eq $true) { $servicesToStop += 'NovoraPostgreSQL' }
+    if ($databaseManaged) { $servicesToStop += 'NovoraPostgreSQL' }
     foreach ($name in $servicesToStop) {
       $service = Get-Service -Name $name -ErrorAction SilentlyContinue
       if ($service) {
@@ -142,14 +146,21 @@ try {
     if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) { $manifest = Join-Path $PSScriptRoot 'payload-files.json' }
     if (Test-Path -LiteralPath $manifest) {
       foreach ($name in ([IO.File]::ReadAllText($manifest) | ConvertFrom-Json)) {
+        if ($preservePostgres -and [string]$name -match '^(?i:postgres)[\\/]') { continue }
         $path = Resolve-NovoraPayloadFile $InstallRoot $name
         if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
       }
     }
-    Copy-NovoraPayloadFiles $snapshot $InstallRoot @($state.oldFiles) -Stage recovery
-    Get-ChildItem -LiteralPath $InstallRoot -File -Recurse -Force | Where-Object {
-      $_.Name -match '\.novora-[0-9a-f]{32}\.(partial|previous)$'
-    } | Remove-Item -Force
+    $oldFiles = @($state.oldFiles)
+    if ($preservePostgres) { $oldFiles = @($oldFiles | Where-Object { [string]$_ -notmatch '^(?i:postgres)[\\/]' }) }
+    Copy-NovoraPayloadFiles $snapshot $InstallRoot $oldFiles -Stage recovery
+    $partialFiles = @()
+    foreach ($entry in Get-ChildItem -LiteralPath $InstallRoot -Force) {
+      if ($preservePostgres -and $entry.Name -ieq 'postgres') { continue }
+      if ($entry.PSIsContainer) { $partialFiles += Get-ChildItem -LiteralPath $entry.FullName -File -Recurse -Force }
+      else { $partialFiles += $entry }
+    }
+    $partialFiles | Where-Object { $_.Name -match '\.novora-[0-9a-f]{32}\.(partial|previous)$' } | Remove-Item -Force
     Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'rollback-files-restored' -AttemptId $state.attemptId -LastError '' | Out-Null
   } elseif ($Rollback) {
     # A backup can be interrupted before the program snapshot exists. Mark the
@@ -167,7 +178,12 @@ try {
     $oldManifest = Join-Path $snapshot 'payload-files.json'
     if ((Test-Path -LiteralPath $manifestPath) -and (Test-Path -LiteralPath $oldManifest)) {
       $current = [string[]]([IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json)
-      foreach ($name in ([IO.File]::ReadAllText($oldManifest) | ConvertFrom-Json)) {
+      $oldNames = [string[]]([IO.File]::ReadAllText($oldManifest) | ConvertFrom-Json)
+      if ($preservePostgres) {
+        $current = @($current | Where-Object { [string]$_ -notmatch '^(?i:postgres)[\\/]' })
+        $oldNames = @($oldNames | Where-Object { [string]$_ -notmatch '^(?i:postgres)[\\/]' })
+      }
+      foreach ($name in $oldNames) {
         if ($name -notin $current) {
           $path = Resolve-NovoraPayloadFile $InstallRoot $name
           if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
@@ -177,12 +193,12 @@ try {
     Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'commit-files-ready' -AttemptId $state.attemptId -LastError '' | Out-Null
   }
   $databaseWasRunning = $state.databaseWasRunning -eq $true
-  $databaseManaged = if ($null -ne $state.databaseManaged) { $state.databaseManaged -eq $true } else { $true }
+
   $serviceWasRunning = $state.serviceWasRunning -eq $true
   # A rollback must start the old executable, while a normal commit starts the
   # newly deployed one. In both cases the database state is restored explicitly,
   # including the stopped state that was previously lost after backup interruption.
-  if ($Rollback) { $script:NovoraPostgresVersion = '' }
+  if ($Rollback -and -not $preservePostgres) { $script:NovoraPostgresVersion = '' }
   if ($Rollback -or $state.snapshotReady -or $state.recoveryPhase -eq 'database-backup') {
     if ($databaseManaged) { Assert-NovoraPostgresMajor -InstallRoot $InstallRoot -DataRoot $DataRoot }
     Assert-NovoraServicePath Novora (Join-Path $InstallRoot 'NovoraServiceHost.exe')

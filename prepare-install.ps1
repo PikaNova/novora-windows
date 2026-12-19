@@ -4,7 +4,8 @@ param(
   [string]$DataRoot = "$env:ProgramData\Novora",
   [string]$StagingRoot,
   [string]$TargetVersion,
-  [switch]$LockAlreadyHeld
+  [switch]$LockAlreadyHeld,
+  [switch]$PreservePostgres
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'operation-progress.ps1')
@@ -27,11 +28,12 @@ try {
   $service = Get-Service -Name Novora -ErrorAction SilentlyContinue
   $database = Get-Service -Name NovoraPostgreSQL -ErrorAction SilentlyContinue
   foreach ($entry in @(@{ Name = 'Novora'; Service = $service }, @{ Name = 'NovoraPostgreSQL'; Service = $database })) {
+    if ($PreservePostgres -and $entry.Name -eq 'NovoraPostgreSQL') { continue }
     if ($entry.Service -and $entry.Service.Status.ToString() -notin @('Running', 'Stopped')) {
       throw "$($entry.Name) 正在切换状态（$($entry.Service.Status)），请等待服务进入运行或停止状态后重试。"
     }
   }
-  if ($service -and $service.Status -eq 'Running' -and $database -and $database.Status -ne 'Running') {
+  if (-not $PreservePostgres -and $service -and $service.Status -eq 'Running' -and $database -and $database.Status -ne 'Running') {
     throw 'Novora 正在运行但 PostgreSQL 未运行，当前服务状态不一致；请先检查服务再重试升级。'
   }
   $hasExistingCluster = Test-Path -LiteralPath (Join-Path $DataRoot 'postgres-data\PG_VERSION') -PathType Leaf
@@ -40,13 +42,16 @@ try {
     $payloadNames = [string[]]([IO.File]::ReadAllText((Join-Path $StagingRoot 'payload-files.json')) | ConvertFrom-Json)
     $payloadIncludesPostgres = @($payloadNames | Where-Object { $_ -match '^(?i:postgres)[\\/]' }).Count -gt 0
   }
+  if ($PreservePostgres -and $hasExistingCluster -and (-not $database -or $database.Status -ne 'Running')) {
+    throw '检测到现有 PostgreSQL 数据，但 NovoraPostgreSQL 未运行；请先启动 PostgreSQL 再完整覆盖安装，以创建最新保护备份。'
+  }
   $port = 3000
   $envPath = Join-Path $DataRoot 'config\.env'
   if (Test-Path -LiteralPath $envPath) {
     $match = [regex]::Match([IO.File]::ReadAllText($envPath), '(?m)^\s*PORT\s*=\s*["'']?(\d+)')
     if ($match.Success) { $port = [int]$match.Groups[1].Value }
   }
-  $oldFiles = @(Get-NovoraPayloadFiles $InstallRoot)
+  $oldFiles = @(Get-NovoraPayloadFiles $InstallRoot -PreservePostgres:$PreservePostgres)
   $componentPointer = Join-Path $InstallRoot 'updater\components.json'
   if ((Test-Path -LiteralPath $componentPointer -PathType Leaf) -and ($oldFiles -notcontains 'updater\components.json')) { $oldFiles += 'updater\components.json' }
   $snapshot = Join-Path $DataRoot 'install-recovery\files'
@@ -63,19 +68,20 @@ try {
   $drive = New-Object IO.DriveInfo([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($DataRoot)))
   if ($drive.AvailableFreeSpace -lt ($bytes + 256MB)) { throw '数据盘空间不足以保存程序回退快照，未覆盖文件。' }
 
-  # Persist the pre-backup service state before pg_dump starts. If the process is
-  # terminated while a stopped database is temporarily started for the backup,
-  # recovery can still put both owned services back in their original states.
+  # Persist recovery mode before any backup begins. PreservePostgres only backs up
+  # an already-running database, so that path never changes PostgreSQL service state.
+  $shouldBackupDatabase = if ($PreservePostgres) { $hasExistingCluster } else { $payloadIncludesPostgres -and $hasExistingCluster }
   $state = [ordered]@{
     attemptId = $journal.attemptId
     productVersion = [string]$journal.productVersion
     targetVersion = $resolvedTargetVersion
     installRoot = [IO.Path]::GetFullPath($InstallRoot)
     recoverySource = [IO.Path]::GetFullPath((Join-Path $DataRoot 'install-recovery\engine'))
-    recoveryPhase = if ($payloadIncludesPostgres -and $hasExistingCluster) { 'database-backup' } else { 'program-snapshot' }
+    recoveryPhase = if ($shouldBackupDatabase) { 'database-backup' } else { 'program-snapshot' }
+    preservePostgres = [bool]$PreservePostgres
     databaseProtected = $false
-    backupInProgress = $payloadIncludesPostgres -and $hasExistingCluster
-    databaseManaged = $payloadIncludesPostgres
+    backupInProgress = $shouldBackupDatabase
+    databaseManaged = [bool]($payloadIncludesPostgres -and -not $PreservePostgres)
     snapshotReady = $false
     oldFiles = $oldFiles
     serviceWasRunning = [bool]($service -and $service.Status -eq 'Running')
@@ -86,16 +92,17 @@ try {
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $statePath) | Out-Null
   Write-NovoraUtf8File -Path "$statePath.tmp" -Content ($state | ConvertTo-Json -Depth 4)
   Move-Item -LiteralPath "$statePath.tmp" -Destination $statePath -Force
-  if ($payloadIncludesPostgres) {
+  if ($shouldBackupDatabase) {
     Invoke-NovoraPreInstallBackup -InstallRoot $InstallRoot -DataRoot $DataRoot
   }
-  Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'database-protected' -AttemptId $journal.attemptId -DatabaseProtected ($payloadIncludesPostgres -and $hasExistingCluster) | Out-Null
+  $databaseProtected = $shouldBackupDatabase -and $hasExistingCluster
+  Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'database-protected' -AttemptId $journal.attemptId -DatabaseProtected $databaseProtected | Out-Null
   $state.recoveryPhase = 'database-protected'
-  $state.databaseProtected = $payloadIncludesPostgres -and $hasExistingCluster
+  $state.databaseProtected = $databaseProtected
   $state.backupInProgress = $false
   Write-NovoraUtf8File -Path "$statePath.tmp" -Content ($state | ConvertTo-Json -Depth 4)
   Move-Item -LiteralPath "$statePath.tmp" -Destination $statePath -Force
-  if ($payloadIncludesPostgres) { Assert-NovoraPostgresMajor -InstallRoot $InstallRoot -DataRoot $DataRoot }
+  if ($payloadIncludesPostgres -and -not $PreservePostgres) { Assert-NovoraPostgresMajor -InstallRoot $InstallRoot -DataRoot $DataRoot }
 
   $state.recoveryPhase = 'program-snapshot'
   Write-NovoraUtf8File -Path "$statePath.tmp" -Content ($state | ConvertTo-Json -Depth 4)
@@ -112,7 +119,7 @@ try {
   }
   Write-NovoraProgress -Stage upgrade -Item '确认 Novora 受管进程已退出'
   Stop-NovoraOwnedProcessTrees -InstallRoot $InstallRoot | Out-Null
-  if ($payloadIncludesPostgres) {
+  if ($payloadIncludesPostgres -and -not $PreservePostgres) {
     $existing = Get-Service -Name 'NovoraPostgreSQL' -ErrorAction SilentlyContinue
     if ($existing -and $existing.Status -ne 'Stopped') {
       Write-NovoraProgress -Stage upgrade -Item '停止 NovoraPostgreSQL'

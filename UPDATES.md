@@ -2,7 +2,11 @@
 
 设置页优先读取作者端的 Windows 稳定版推荐，作者端不可达时使用可信 GitHub Releases 中的签名应用包兜底。首次安装、修复安装及原生组件/运行时升级使用完整安装包。更新包不覆盖学校配置、数据库、日志或备份。
 
-## 已实现的边界
+## 完整安装包部署
+
+完整安装包现在统一先将载荷暂存到安装目录下的版本化 .novora-staging 子目录，再在 Setup 退出后由暂存包内的 NovoraUpdater 接管。首次安装和已有安装走不同任务计划：首次安装先部署受管载荷再运行基础安装；覆盖安装先检查并备份现有 PostgreSQL，再停止 Novora 服务、快照并部署应用文件，之后校验版本并恢复 Novora 原运行状态。覆盖安装不停止、替换或重建 PostgreSQL 程序、服务与数据；成功路径不导入保护备份。失败时按安装恢复状态回滚应用文件并保留暂存材料供诊断或重试；若 Updater 进程在事务中被中断，同目标、同安装类型的完整安装会先恢复旧快照（覆盖安装）或从暂存载荷重做（新装），类型或目标版本不匹配时停止并要求人工处理。
+
+Updater 的完整安装、客户端更新、application-fast、完整应用更新及应用恢复现由 Novora.MaintenanceCore 协调器承载，各计划共享维护锁并保留各自操作步骤。完整安装进程中断后，同目标、同安装类型的计划会先恢复/回滚旧状态再续跑；不匹配时停止等待处理。`/NOVORAREPAIR` 由 Updater 执行受管文件修复，普通失败自动回退，中断后再次修复先恢复同类事务。Inno 卸载使用独立的保留数据或完整删除计划：非静默时明确询问是否永久删除数据库、配置、备份和日志，默认选择保留；静默卸载一律保留。完整删除的 journal 位于数据目录之外并在成功后清理。完整安装成功后由 `launch-setup.ps1` 等 Updater 进程退出并校验成功回执后清理暂存目录；安装失败时保留恢复材料。Maintenance WPF 宿主已从源码及打包链移除。真实 Windows VM 安装、修复和卸载验收尚未完成。
 
 应用包和完整安装包下载地址分别读取作者端签名清单中的 `packageUrl` 与 `setup.url`，支持 Gitee、自有下载站等 HTTPS 地址（允许查询参数，拒绝用户凭据和 URL 片段）。作者端通过 `downloads.packageUrl` / `downloads.setupUrl` 提供的网盘直链始终保留为首选来源；只有签名清单中的可信 GitHub Release 地址才会追加 `updater/trust.json` 中的公共镜像候选。下载前并发测速可用来源，失败时按测速顺序切换，最终仍验证发行签名、实际文件大小和 SHA256。GitHub 仅保留为作者端不可达时的清单查询兜底。更换下载地址后必须重新签名并在作者端导入、发布推荐，不能直接修改已签名清单。
 
@@ -69,14 +73,14 @@ Windows 更新器、维护宿主、服务宿主和恢复脚本属于独立的 Wi
 ```json
 {
   "repository": "PikaNova/Novora",
-  "authorBaseUrl": "https://update.pikachu2026.space",
+  "authorBaseUrl": "https://update.novorahub.top",
   "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
 }
 ```
 
 公钥须在首次带更新能力的完整安装包中随附。私钥保存在发行环境的秘密存储，不提交仓库、不放进安装包，也不在命令行传入私钥内容。密钥轮换需先通过完整包部署新信任配置。已有旧版安装器不具备此机制，必须先安装一次带更新程序与新服务宿主的完整包。
 
-完整安装包构建可传入 `build.ps1 -UpdateTrustFile <可信配置路径>`，将该配置随安装器发布；未传入时通道保持关闭。仓库精确限定 `PikaNova/Novora`；作者端只允许 `update.pikachu2026.space`（兼容 `telemetry.pikachu2026.space`）、默认 443 端口和根路径，无用户信息、查询或片段。构建保留原始配置的全部字段。
+完整安装包构建可传入 `build.ps1 -UpdateTrustFile <可信配置路径>`，将该配置随安装器发布；未传入时通道保持关闭。仓库精确限定 `PikaNova/Novora`；作者端只允许 `update.novorahub.top`（兼容 `telemetry.novorahub.top`）、默认 443 端口和根路径，无用户信息、查询或片段。构建保留原始配置的全部字段。
 
 从已完成生产构建的 Windows stage 创建旧版合并 `server` 更新包：
 
@@ -103,7 +107,7 @@ stage 的 `package.json` 必须已经是目标版本；目标必须高于最低�
 
 ## 作者端推荐与 GitHub 兜底
 
-首选请求为 `GET https://update.pikachu2026.space/api/release-manifest?platform=win-x64&channel=stable`，每个来源的检查有 30 秒总时限。成功响应要求 `ok:true`、`source:"author"`、布尔 `available`；有推荐时还要求 `version`、`repository`、`manifestBase64`、`signatureBase64`。清单按 Base64 解码后的原始字节验签，不能重新序列化后验证；外层版本、仓库与签名清单及本机信任配置必须一致。
+首选请求为 `GET https://update.novorahub.top/api/release-manifest?platform=win-x64&channel=stable`，每个来源的检查有 30 秒总时限。成功响应要求 `ok:true`、`source:"author"`、布尔 `available`；有推荐时还要求 `version`、`repository`、`manifestBase64`、`signatureBase64`。清单按 Base64 解码后的原始字节验签，不能重新序列化后验证；外层版本、仓库与签名清单及本机信任配置必须一致。
 
 | 作者端结果                                | 客户端行为                                |
 | ----------------------------------------- | ----------------------------------------- |
@@ -121,7 +125,7 @@ stage 的 `package.json` 必须已经是目标版本；目标必须高于最低�
 
 默认不开启、不开标识、不发送；只有用户在设置页开启后才生成当前 Windows 用户的随机 UUID。跨 UAC 账号时把该 UUID、尝试 UUID 与来源传给提权更新器，更新器不继承管理员账号自身的偏好。此标识不代表学校/设备业务身份；不同 Windows 用户各自独立。
 
-事件仅发送到 `POST https://update.pikachu2026.space/api/release-manifest?platform=win-x64&resource=events`，字段为 `eventId/installationId/attemptId/stage/currentVersion/targetVersion/errorCode/source`。前三项为 UUID，阶段限于 `check/available/verified/installing/succeeded/failed/rolled-back`；版本为稳定三段版号；错误只用枚举式大写码，不包含异常正文、路径、账号或连接串。`source` 为 `author/github/offline`，旧事件未提供或 null 由作者端按 `unknown` 处理；至少 available/verified 记录实际来源。
+事件仅发送到 `POST https://update.novorahub.top/api/release-manifest?platform=win-x64&resource=events`，字段为 `eventId/installationId/attemptId/stage/currentVersion/targetVersion/errorCode/source`。前三项为 UUID，阶段限于 `check/available/verified/installing/succeeded/failed/rolled-back`；版本为稳定三段版号；错误只用枚举式大写码，不包含异常正文、路径、账号或连接串。`source` 为 `author/github/offline`，旧事件未提供或 null 由作者端按 `unknown` 处理；至少 available/verified 记录实际来源。
 
 先持久化本地事件，每个队列最多 100 条、单文件最多 4 KB；整批上报限时 5 秒，失败保留原 eventId 重试，不影响检查/下载/安装的结果。作者端按 eventId 去重，每安装标识每小时限制 100 条。提权队列按发起用户 UUID 隔离，并在操作结束（包括失败）时尝试发送；下次同一用户明确启用统计并发起维护时重试。关闭统计清除普通用户的标识与待发队列，此后不发送；重新启用会生成新标识，不再继续旧提权队列。卸载是否清除安装目录仍由卸载流程决定。
 
@@ -147,7 +151,7 @@ stage 的 `package.json` 必须已经是目标版本；目标必须高于最低�
 
 备份名为 `novora-before-update-*.dump`，先写 `.partial`，pg_dump 成功且 pg_restore --list 通过才提交。保护备份与恢复前保护备份一样不参与普通保留数量清理。需要足够备份空间；首期固定最低检查为应用盘 5 GB、备份盘 1 GB，不能保证所有大型数据库空间足够，实际写入失败将中止更新。
 
-application-fast、完整 Maintenance、备份和恢复共用 `Global\Novora.DatabaseMaintenance` 排他锁。两种应用更新都会用限时 `psql` 查询实际角色、端口和 `DataRoot\postgres-data`，避免误连到本机另一套 PostgreSQL；application-fast 不创建数据库保护备份、不停止 PostgreSQL。只有完整 Maintenance 事务创建 `novora-before-update-*.dump` 保护备份。
+Updater 内的在线应用更新、完整安装和应用恢复通过 Novora.MaintenanceCore 协调器共用 `Global\Novora.DatabaseMaintenance` 排他锁及 `ProgramData\Novora\config\maintenance-transaction.json` 原子 journal；完整安装、application-fast、完整应用更新和恢复仍使用各自操作步骤。备份和旧 Maintenance 路径仍使用原有互斥锁入口。应用/客户端恢复入口在恢复前校验未完成 journal 的 PlanId，协调器拿到共享锁后会再次核对，拒绝接管完整安装、卸载、修复或另一类更新留下的事务。完整在线更新提交后的暂存清理改为尽力处理；清理失败记录在 `updater/cleanup-pending.json`，不再把已提交更新误报为回滚。两种应用更新都会用限时 `psql` 查询实际角色、端口和 `DataRoot\postgres-data`，避免误连到本机另一套 PostgreSQL；application-fast 不创建数据库保护备份、不停止 PostgreSQL。只有完整 Maintenance 事务创建 `novora-before-update-*.dump` 保护备份。
 
 新版启动或健康失败时恢复上一应用指向，再启动验证；数据库保持兼容迁移后的状态，不自动用备份覆盖可能已产生的新数据。旧版也无法恢复时显示 `repair-required`，保留应用、状态与保护备份。
 
@@ -162,7 +166,7 @@ application-fast、完整 Maintenance、备份和恢复共用 `Global\Novora.Dat
 | verifying、rolling-back、repair-required | 更新结果未确认，需要恢复；运行中的 updater 持有锁时不能重复执行 |
 | succeeded、failed、rolled-back           | 终态，记录结果后允许下一次操作                                  |
 
-服务端恢复入口切回上次更新前的应用版本并验证健康，不恢复数据库。客户端 journal 独立保存在 `updater/client-state.json`；控制中心不可用时，可由管理员从提升终端直接运行 `updater/NovoraUpdater.exe --recover-client` 恢复旧客户端文件。客户端恢复只读 `updater/client-backup-*` 并替换客户端文件，不连接数据库或操作 Windows 服务。控制中心关闭不会杀掉更新程序；再次进入设置可观察仍在运行的更新程序。
+服务端恢复入口切回上次更新前的应用版本并验证健康，不恢复数据库。客户端 journal 独立保存在 `updater/client-state.json`；控制中心不可用时，可由管理员从提升终端直接运行 `updater/NovoraUpdater.exe --recover-client` 恢复旧客户端文件。客户端恢复只读 `updater/client-backup-*` 并替换客户端文件，不连接数据库或操作 Windows 服务。 客户端引擎已持久化成功、失败或已回滚终态时，恢复入口幂等结束，协调器可安全提交自己的 journal。 若当前尝试的底层更新已成功提交而维护 journal 尚未落终态，补偿会保留可恢复状态；对应恢复入口确认同一事务后对齐 journal，不会把已提交程序误判为回滚。控制中心关闭不会杀掉更新程序；再次进入设置可观察仍在运行的更新程序。
 
 ## 验证与剩余验收
 

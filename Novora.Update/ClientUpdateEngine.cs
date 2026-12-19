@@ -122,6 +122,7 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
     public async Task RecoverAsync(int? parentProcessId, CancellationToken token)
     {
         var state = ReadState() ?? throw new InvalidOperationException("没有客户端更新恢复记录。");
+        if (state.Phase is "succeeded" or "failed" or "rolled-back") return;
         if (state.Phase is not ("switching" or "verifying" or "rolling-back" or "repair-required") ||
             state.ClientBackupDirectory is null || state.ClientFiles is null || state.ClientPreviousFiles is null)
             throw new InvalidOperationException("当前没有可恢复的客户端更新。");

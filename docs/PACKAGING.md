@@ -49,7 +49,7 @@ $env:NOVORA_SOURCE_ROOT = 'G:/Documents/Codex/Novora-Develop/Novora-development/
 1. 从 `-SourceRoot` 读取 `package.json` 版本，校验 `major.minor.patch`。
 2. 在该源码目录执行 `npm ci`、`npm run build`、`npm run serve:build`。
 3. 创建 `artifacts/windows/stage`，复制 `dist/`、`server-build/`、`package.json`、`package-lock.json`，并安装生产依赖。
-4. 发布 `Novora.ServiceHost`、`Novora.Tray`、`Novora.ControlCenter`（输出名 `NovoraLauncher.exe`）、`Novora.Updater`、`Novora.Maintenance`。
+4. 发布 `Novora.ServiceHost`、`Novora.Tray`、`Novora.ControlCenter`（输出名 `NovoraLauncher.exe`）、`Novora.Updater`。
 5. 下载并解压固定版本的 Node.js、PostgreSQL 运行库与 VC++ Redistributable。
 6. 复制安装/初始化/备份/恢复/维修脚本与图标。
 7. 把版本号写入暂存 `operation-progress.ps1` 的两个标记（产品版本、PostgreSQL 版本），并保持 UTF-8 BOM；标记数量不为 1 会直接失败。
@@ -76,89 +76,10 @@ artifacts/windows/
 
 `artifacts/` 已被 Git 忽略，不得提交安装包或运行库。
 
-## 4. 更新公钥与信任配置
+## 安装与部署流程
 
-更新通道的公钥位于安装目录 `updater/trust.json`，格式：
+完整安装包的新装和覆盖安装均由 Inno Setup 将载荷暂存到 {app}\.novora-staging\<版本>-<本次标识>，然后在 Setup 退出后启动暂存目录中的 NovoraUpdater。Updater 持有维护互斥锁并启动暂存包内的安装 runner；runner 根据安装类型执行各自的完整安装任务。运行库需要重启时，Inno 保存续跑脚本并通过 RunOnce 在重启后继续。
 
-```json
-{
-  "repository": "PikaNova/Novora",
-  "authorBaseUrl": "https://update.pikachu2026.space",
-  "publicKeyPem": "-----BEGIN PUBLIC KEY-----\n...\n-----END PUBLIC KEY-----"
-}
-```
+新装先校验目标环境，再复制受管载荷并运行基础安装，随后打开初始化向导。覆盖安装先对运行中的现有 PostgreSQL 创建并验证保护备份，再停止 Novora、保存旧应用文件快照并部署新应用文件；PG 程序目录、服务和数据目录均从部署与恢复清单中排除，正常成功路径不恢复或导入备份。更新失败时，持久化恢复状态用于回滚旧应用文件并恢复 Novora 原运行状态；暂存与恢复材料在失败时保留；Updater 进程中断后，同目标、同安装类型的计划会按旧快照回滚并续跑覆盖安装，或从暂存载荷重做新装。
 
-- 构建时通过 `-UpdateTrustFile <路径>` 传入；`build.ps1` 校验 `repository` 必须为 `PikaNova/Novora`，`authorBaseUrl` 只允许 `https://update.pikachu2026.space/`（兼容 `telemetry.pikachu2026.space`）。
-- 未传入时安装包不带信任配置，检查/下载/离线导入保持关闭。
-- 私钥只保存在 GitHub `windows-release` 环境的 `NOVORA_UPDATE_SIGNING_KEY_PEM` secret；不要写入仓库或安装包。
-- 公钥轮换必须先通过完整安装包部署新的 `trust.json`，旧安装器不认识新密钥。
-
-本机历史暂存副本（2.8.2）可用于核对字段，但 2.8.5 的权威公钥以该版本安装包内的 `updater/trust.json` 为准。
-
-## 5. 构建签名应用更新包
-
-先用上一步生成 `stage`，再执行：
-
-```powershell
-powershell -NoProfile -File build-update.ps1 `
-  -Stage artifacts/windows/stage `
-  -Output artifacts/windows-update/<version> `
-  -Repository PikaNova/Novora `
-  -MinimumVersion <最低兼容源版本> `
-  -NotesFile <发行说明.md> `
-  -SigningKeyFile <私钥.pem>
-```
-
-可选参数：
-
-- `-PackageUrl <HTTPS 应用包地址>`
-- `-SetupFile <安装包文件> -SetupUrl <HTTPS 安装包地址>`
-
-输出：
-
-- `Novora-App-<version>-win-x64.zip`
-- `release-manifest.json`、`release-manifest.sig`
-- `Novora-App-<version>-win-x64.nvu`（离线导入容器）
-
-打包器会计算实际大小与 SHA-256 并写入签名清单；构建命令不上传、不创建 Release。
-
-## 6. GitHub 工作流
-
-| 工作流 | 用途 | 所需配置 |
-| --- | --- | --- |
-| `.github/workflows/build-test-installer.yml` | 手动构建测试安装包，产物保留 14 天 | `NOVORA_SOURCE_TOKEN`（对 `PikaNova/Novora-future` 有 Contents: Read 的 PAT） |
-| `.github/workflows/windows-app-update.yml` | 手动构建签名应用更新资产 | `windows-release` 环境中的 `NOVORA_UPDATE_SIGNING_KEY_PEM` |
-
-两个工作流都会单独 checkout Novora 源码，再调用本仓库的脚本；不会把主项目源码提交进 Windows 仓库。
-
-## 7. 验证
-
-```powershell
-dotnet run --project Novora.ControlCenter.Tests -c Release
-dotnet run --project Novora.Update.Tests -c Release
-pwsh -NoProfile -File smoke-full-install.ps1
-pwsh -NoProfile -File smoke-staged-deploy.ps1
-pwsh -NoProfile -File smoke-install-progress.ps1 -InstallRoot artifacts/windows/stage
-pwsh -NoProfile -File smoke-backups.ps1 -InstallRoot artifacts/windows/stage
-pwsh -NoProfile -File smoke-updates.ps1 -InstallRoot artifacts/windows/stage
-```
-
-隔离 smoke 会模拟 SCM/HTTP，并使用临时 PostgreSQL 集群；它们不能替代干净 Windows 虚拟机上的真实安装、UAC、服务与卸载验收。
-
-## 8. 常见失败
-
-| 现象 | 原因与处理 |
-| --- | --- |
-| `Pass -SourceRoot or set NOVORA_SOURCE_ROOT` | 未指定 Novora 源码目录 |
-| `SourceRoot is not a Novora source checkout` | 目录缺少 `package.json` |
-| `package.json version must be major.minor.patch` | 源码版本号不符合稳定三段式 |
-| `Inno Setup 6 compiler ISCC.exe was not found` | 只暂存了 payload；安装 Inno Setup 6 后重跑 |
-| 标签与版本不一致（更新工作流） | `release_tag` 必须是 `v<package.json version>` |
-| PowerShell 中文乱码/解析失败 | 脚本必须保留 UTF-8 BOM；不要用无 BOM 工具重写 |
-| 长路径导致删除/移动失败 | 使用 PowerShell 7 或启用 Windows 长路径支持 |
-
-## 9. 清理与回滚
-
-- 构建缓存与暂存目录可整体删除；源码与 Git 历史不受影响。
-- 旧暂存规则见 [STAGING-CLEANUP.md](../STAGING-CLEANUP.md)。
-- 发布失败时保留 `updater/state.json`、`updater/result.json` 与保护备份，按 [UPDATES.md](../UPDATES.md) 的中断状态表恢复。
+Updater 的完整安装、在线客户端/应用更新、应用恢复、`/NOVORAREPAIR` 和 Inno 卸载入口均由 Novora.MaintenanceCore 维护协调器持有共享锁并记录事务；各操作仍使用独立步骤。修复失败自动调用脚本回退，进程中断后先恢复同类事务。完整安装同目标、同安装类型中断后回滚覆盖快照或从载荷重做新装；不匹配事务会阻止继续。卸载分为默认保留 ProgramData 的计划和需非静默用户明确确认的完整删除计划；静默卸载默认保留。完整删除的 journal 存在数据目录外，成功后删除。完整安装成功后由 `launch-setup.ps1` 在 Updater 进程退出并验证成功回执后清理本次暂存目录；失败时保留恢复材料。旧 Maintenance WPF 宿主已从源码及打包链移除。Updater 构建通过；Inno 编译及真实 Windows VM 新装、修复和卸载验收尚未完成。

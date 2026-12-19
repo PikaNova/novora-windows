@@ -2,7 +2,8 @@
 param(
   [Parameter(Mandatory=$true)][string]$InstallRoot,
   [Parameter(Mandatory=$true)][string]$StagingRoot,
-  [Parameter(Mandatory=$true)][string]$DataRoot
+  [Parameter(Mandatory=$true)][string]$DataRoot,
+  [switch]$PreservePostgres
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'operation-progress.ps1')
@@ -34,6 +35,10 @@ $stagePrefix = $stage + '\'
 $manifestPath = Join-Path $stage 'payload-files.json'
 if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) { throw '暂存 payload 缺少文件清单，未部署程序文件。' }
 $names = [string[]]([IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json)
+$recoveryStatePath = Join-Path $DataRoot 'config\windows-install-recovery.json'
+$recoveryState = if (Test-Path -LiteralPath $recoveryStatePath -PathType Leaf) { [IO.File]::ReadAllText($recoveryStatePath) | ConvertFrom-Json } else { $null }
+$preservePostgres = $PreservePostgres -or ($recoveryState -and $recoveryState.preservePostgres -eq $true)
+if ($preservePostgres) { $names = @($names | Where-Object { [string]$_ -notmatch '^(?i:postgres)[\\/]' }) }
 if ($names.Count -eq 0 -or 'payload-files.json' -notin $names) { throw '暂存 payload 文件清单无效，未部署程序文件。' }
 $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 $entries = New-Object 'System.Collections.Generic.List[object]'

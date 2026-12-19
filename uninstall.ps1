@@ -3,6 +3,8 @@ param(
   [string]$InstallRoot = "$env:ProgramFiles\Novora",
   [string]$DataRoot = "$env:ProgramData\Novora",
   [switch]$PurgeData,
+  [string]$DesktopPath,
+  [string]$StartupPath,
   [switch]$LockAlreadyHeld
 )
 $ErrorActionPreference = "Stop"
@@ -34,17 +36,17 @@ if (-not $LockAlreadyHeld) { $maintenance = Enter-NovoraMaintenance $InstallRoot
 Assert-NovoraUpdateReady $InstallRoot
 try {
 Assert-NovoraServicePath Novora (Join-Path $InstallRoot 'NovoraServiceHost.exe')
-Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $InstallRoot 'postgres\bin\pg_ctl.exe') (Join-Path $env:ProgramData 'Novora\postgres-data')
+Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $InstallRoot 'postgres\bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data')
 Write-NovoraProgress -Stage uninstall -Item '停止 Novora 服务与独立数据库'
 $serviceName = "Novora"
 $postgresServiceName = "NovoraPostgreSQL"
-$logDirectory = Join-Path $env:ProgramData 'Novora\logs'
+$logDirectory = Join-Path $DataRoot 'logs'
 New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
 try { Start-Transcript -Path (Join-Path $logDirectory 'uninstall.log') -Append | Out-Null } catch { }
 $installPrefix = [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\') + '\'
 Get-Process -Name NovoraTray, NovoraLauncher -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction Stop
-$desktop = [Environment]::GetFolderPath('Desktop')
-$startup = [Environment]::GetFolderPath('Startup')
+$desktop = if ($DesktopPath) { [IO.Path]::GetFullPath($DesktopPath) } else { [Environment]::GetFolderPath('Desktop') }
+$startup = if ($StartupPath) { [IO.Path]::GetFullPath($StartupPath) } else { [Environment]::GetFolderPath('Startup') }
 $startMenu = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Novora'
 if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
   Request-NovoraService $serviceName stop
@@ -102,7 +104,6 @@ foreach ($shortcut in @((Join-Path $desktop 'Novora.lnk'), (Join-Path $startup '
   Remove-NovoraUninstallPath '快捷方式' $shortcut
 }
 Remove-NovoraUninstallPath '开始菜单目录' $startMenu -Recurse
-if ($PurgeData) { Remove-NovoraUninstallPath '业务数据目录' "$env:ProgramData\Novora" -Recurse }
 if ($UninstallResidue.Count) {
   foreach ($entry in $UninstallResidue) { Write-Warning "卸载残留：$entry" }
   $detail = "Novora 服务与系统入口已移除，但有 $($UninstallResidue.Count) 项残留（文件被占用或权限不足）：$($UninstallResidue -join '；')。请关闭占用程序或以管理员身份重试后手动清理。"
@@ -111,6 +112,10 @@ if ($UninstallResidue.Count) {
   Write-NovoraProgress -Stage uninstall -Item '移除服务注册与系统入口' -Status failed -Message $detail
   exit 1
 }
-Write-Host "Novora 服务、内嵌 Node.js/PostgreSQL 和托盘已停止并移除。默认保留数据；使用 -PurgeData 才会删除业务数据。"
+if ($PurgeData) {
+  Remove-NovoraUninstallPath '业务数据目录' $DataRoot -Recurse
+  if ($UninstallResidue.Count) { throw '本机数据目录未能完整删除；请检查文件占用或权限后重新运行完整卸载。' }
+}
+Write-Host 'Novora 服务、内嵌 Node.js/PostgreSQL 和托盘已停止并移除。'
 
 } finally { if ($maintenance) { $maintenance.ReleaseMutex(); $maintenance.Dispose() } }

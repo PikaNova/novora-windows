@@ -1,4 +1,4 @@
-﻿#define AppName "Novora School Server"
+#define AppName "Novora School Server"
 #define AppId "4B9F8E0C-7A58-4F2D-BF62-4E9E7F5E8C12"
 #ifndef AppVersion
   #error build.ps1 must pass /DAppVersion with the external Novora source package.json version
@@ -40,7 +40,6 @@ Source: "{#PayloadDir}\operation-progress.ps1"; Flags: dontcopy
 Source: "install-preflight.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\vc_redist.x64.exe"; Flags: dontcopy
 Source: "{#PayloadDir}\webview2-runtime-installer.exe"; Flags: dontcopy
-Source: "{#PayloadDir}\NovoraMaintenance.exe"; Flags: dontcopy
 Source: "{#PayloadDir}\backup.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\prepare-install.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\restore-install-services.ps1"; Flags: dontcopy
@@ -48,10 +47,10 @@ Source: "{#PayloadDir}\install-recovery.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\deploy-staged-payload.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\repair-install.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\payload-files.json"; Flags: dontcopy
+Source: "launch-setup.ps1"; Flags: dontcopy
 ; A clean install is intentionally a direct Inno copy. Existing installs stay isolated in staging
-; until NovoraMaintenance validates, snapshots and commits the payload.
-Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion; Check: IsFreshInstall
-Source: "{#PayloadDir}\*"; DestDir: "{code:GetStagingRoot}"; Flags: recursesubdirs ignoreversion; Check: IsExistingInstall
+; Full installer payloads are always staged and applied by NovoraUpdater.
+Source: "{#PayloadDir}\*"; DestDir: "{code:GetStagingRoot}"; Flags: recursesubdirs ignoreversion
 
 [Icons]
 Name: "{userdesktop}\Novora"; Filename: "{app}\NovoraLauncher.exe"; WorkingDir: "{app}"; IconFilename: "{app}\favicon.ico"; Check: IsFreshInstall
@@ -59,20 +58,17 @@ Name: "{group}\Novora"; Filename: "{app}\NovoraLauncher.exe"; WorkingDir: "{app}
 Name: "{group}\Novora 托盘"; Filename: "{app}\NovoraLauncher.exe"; Parameters: "--tray-host"; WorkingDir: "{app}"; IconFilename: "{app}\favicon.ico"; Check: IsFreshInstall
 Name: "{userstartup}\Novora 托盘"; Filename: "{app}\NovoraLauncher.exe"; Parameters: "--tray-host"; WorkingDir: "{app}"; IconFilename: "{app}\favicon.ico"; Check: IsFreshInstall
 
-[Run]
-; runasoriginaluser keeps the finish-page wizard off the installer's administrator token.
-; The hidden handoff waits for Setup and its bootstrapper to exit before starting initialization/UAC.
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\launch-setup.ps1"" -InstallRoot ""{app}"" -Mode ""{code:GetLaunchSetupMode}"" -SetupProcessId ""{code:GetSetupProcessId}"""; Flags: postinstall nowait runhidden skipifsilent runasoriginaluser; Description: "安装程序退出后打开 Novora"; Check: ShouldLaunchSetup
-
 [Code]
 var
-  InstallCommitted: Boolean;
   RepairMode: Boolean;
+  PurgeDataMode: Boolean;
   StagingRoot: String;
   StagingSuffix: String;
   StagingCleanupAttempted: Boolean;
   ExistingInstall: Boolean;
   RuntimeNeedsRestart: Boolean;
+  LaunchScheduled: Boolean;
+  InstallKind: String;
 
 function GetCurrentProcessId: LongWord;
   external 'GetCurrentProcessId@kernel32.dll stdcall';
@@ -167,7 +163,7 @@ begin
   { Fresh installs and successful overwrite/repair installs should return the
     desktop session to the normal launcher. Inno's runasoriginaluser handoff
     keeps the long-lived UI out of the elevated setup process. }
-  Result := InstallCommitted and not RuntimeNeedsRestart;
+  Result := False;
 end;
 
 function GetLaunchSetupMode(Param: String): String;
@@ -176,56 +172,29 @@ begin
   else Result := 'Resume';
 end;
 
-function RunInstallerStep(const Extra: String; const ShowMaintenance: Boolean): Boolean;
+function RunUpdaterRepair: Boolean;
 var
   ResultCode: Integer;
-  Parameters: String;
-  MaintenancePath: String;
-  ShowMode: Integer;
+  UpdaterPath, Parameters, ResultPath, ResultContent: String;
 begin
-  MaintenancePath := ExpandConstant('{app}\NovoraMaintenance.exe');
-  if FileExists(ExpandConstant('{tmp}\NovoraMaintenance.exe')) then MaintenancePath := ExpandConstant('{tmp}\NovoraMaintenance.exe');
-  if not FileExists(MaintenancePath) then begin Result := False; exit; end;
-  Parameters := '--runner "' + ExpandConstant('{tmp}\install-runner.ps1') + '" --install-root "' + ExpandConstant('{app}') + '" --data-root "' + ExpandConstant('{commonappdata}\Novora') + '" --target-version "{#AppVersion}"';
-  if ShowMaintenance then ShowMode := SW_SHOW
-  else begin
-    ShowMode := SW_HIDE;
-    Parameters := '--silent ' + Parameters;
-  end;
-  Parameters := Parameters + ' -- ' + Extra + ' -DesktopPath "' + ExpandConstant('{userdesktop}') + '"';
-  if ShowMaintenance then WizardForm.Hide;
-  try
-    Result := Exec(MaintenancePath, Parameters, ExpandConstant('{app}'), ShowMode, ewWaitUntilTerminated, ResultCode);
-    Log(Format('NovoraMaintenance: started=%d, code=%d', [Ord(Result), ResultCode]));
-    if Result then Result := ResultCode = 0;
-  finally
-    if ShowMaintenance then begin
-      WizardForm.Show;
-      WizardForm.BringToFront;
-    end;
-  end;
-end;
-
-function CleanupStaging: Boolean;
-var
-  Extra: String;
-begin
-  Result := True;
-  if StagingCleanupAttempted then exit;
-  StagingCleanupAttempted := True;
-  if (StagingRoot = '') or not FileExists(ExpandConstant('{tmp}\install-runner.ps1')) then exit;
-  Extra := '-QuarantineStagingOnly -CurrentStagingOnly -StagingRoot "' + StagingRoot + '"';
+  UpdaterPath := StagingRoot + '\updater\NovoraUpdater.exe';
+  ResultPath := StagingRoot + '\updater\result.json';
+  if not FileExists(UpdaterPath) then begin Result := False; exit; end;
+  DeleteFile(ResultPath);
+  Parameters := '--offline-repair --install-root "' + ExpandConstant('{app}') +
+    '" --data-root "' + ExpandConstant('{commonappdata}\Novora') +
+    '" --staging-root "' + StagingRoot + '" --version "{#AppVersion}"';
+  if WizardSilent then Parameters := Parameters + ' --silent true';
   if not WizardSilent then WizardForm.Hide;
   try
-    Result := RunInstallerStep(Extra, False);
+    Result := Exec(UpdaterPath, Parameters, StagingRoot, SW_SHOW, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
   finally
-    if not WizardSilent then begin
-      WizardForm.Show;
-      WizardForm.BringToFront;
-    end;
+    if not WizardSilent then begin WizardForm.Show; WizardForm.BringToFront; end;
   end;
+  if Result then
+    Result := LoadStringFromFile(ResultPath, ResultContent) and
+      (Pos('"ok":true', Lowercase(ResultContent)) > 0);
 end;
-
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
@@ -250,7 +219,8 @@ begin
     exit;
   end;
   if IsFreshInstall then begin
-    StagingRoot := '';
+    StagingRoot := GetStagingRoot('');
+    InstallKind := 'fresh';
     ExtractTemporaryFile('install-preflight.ps1');
     if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
       '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\install-preflight.ps1') +
@@ -283,10 +253,11 @@ begin
     RuntimeNeedsRestart := RuntimeNeedsRestart or (ResultCode = 3010);
     NeedsRestart := RuntimeNeedsRestart;
   end else begin
+    InstallKind := 'existing';
     StagingRoot := GetStagingRoot('');
     ExtractTemporaryFile('install-runner.ps1');
     ExtractTemporaryFile('operation-progress.ps1');
-    ExtractTemporaryFile('NovoraMaintenance.exe');
+
     StagingCleanupAttempted := False;
     ExtractTemporaryFile('backup.ps1');
     ExtractTemporaryFile('prepare-install.ps1');
@@ -308,20 +279,10 @@ begin
   if CurStep = ssPostInstall then begin
     if RepairMode then begin
       WizardForm.StatusLabel.Caption := '正在修复受管程序文件与服务注册（保留数据）...';
-      if not RunInstallerStep('-RepairOnly -StagingRoot "' + StagingRoot + '"', not WizardSilent) then
+      if not RunUpdaterRepair then
         RaiseException('Novora 修复未完成，修复恢复记录和程序快照已保留，请查看 ProgramData\Novora\logs。');
-    end else if IsExistingInstall then begin
-      WizardForm.StatusLabel.Caption := '正在执行完整维护事务（备份、部署、恢复）...';
-      if not RunInstallerStep('-FullInstall -StagingRoot "' + StagingRoot + '"', not WizardSilent) then
-        RaiseException('完整维护事务未完成，旧程序快照、journal 和恢复记录已保留，请查看 ProgramData\Novora\logs。');
-    end;
-    InstallCommitted := True;
-    if IsExistingInstall then begin
-      if not CleanupStaging then
-        SuppressibleMsgBox('安装已完成，但暂存目录未能转入后台清理。残留目录已保留。', mbError, MB_OK, IDOK);
-    end else begin
-      InstallCommitted := True;
-    end;
+    end else
+      LaunchScheduled := True;
   end;
 end;
 
@@ -331,13 +292,37 @@ begin
 end;
 
 procedure DeinitializeSetup;
+var
+  ResultCode: Integer;
+  Parameters: String;
 begin
-  if IsExistingInstall and not InstallCommitted and not CleanupStaging then
-    SuppressibleMsgBox('安装暂存目录未能转入后台清理。残留目录已保留。', mbError, MB_OK, IDOK);
+  if not LaunchScheduled then exit;
+  ExtractTemporaryFile('launch-setup.ps1');
+  if not ForceDirectories(StagingRoot) or not FileCopy(ExpandConstant('{tmp}\launch-setup.ps1'), StagingRoot + '\launch-setup.ps1', False) then begin
+    SuppressibleMsgBox('无法保存安装续跑文件，完整安装载荷已保留。请重新运行安装器。', mbError, MB_OK, IDOK);
+    exit;
+  end;
+  Parameters := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\launch-setup.ps1') +
+    '" -InstallRoot "' + ExpandConstant('{app}') + '" -StagingRoot "' + StagingRoot +
+    '" -DataRoot "' + ExpandConstant('{commonappdata}\Novora') + '" -Version "{#AppVersion}" -InstallKind "' + InstallKind +
+    '" -Mode "' + GetLaunchSetupMode('') + '" -SetupProcessId "' + IntToStr(GetCurrentProcessId()) + '"';
+  if WizardSilent then Parameters := Parameters + ' -Silent';
+  if RuntimeNeedsRestart then begin
+    if WizardSilent then Parameters := Parameters + ' -Silent';
+    RegWriteStringValue(HKLM, 'Software\Microsoft\Windows\CurrentVersion\RunOnce', 'NovoraFullInstallResume',
+      '"' + ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe') + '" -NoProfile -ExecutionPolicy Bypass -File "' +
+      StagingRoot + '\launch-setup.ps1" -InstallRoot "' + ExpandConstant('{app}') + '" -StagingRoot "' + StagingRoot +
+      '" -DataRoot "' + ExpandConstant('{commonappdata}\Novora') + '" -Version "{#AppVersion}" -InstallKind "' + InstallKind +
+      '" -Mode "' + GetLaunchSetupMode('') + '" -Continue');
+  end else
+    Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Parameters, '', SW_HIDE, ewNoWait, ResultCode);
 end;
 
 function InitializeUninstall: Boolean;
 begin
+  PurgeDataMode := False;
+  if not UninstallSilent then
+    PurgeDataMode := MsgBox('是否同时永久删除本机 Novora 数据目录中的 PostgreSQL 数据库、配置、备份和日志？此操作无法撤销。选择“否”将保留这些数据。', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
   Result := True;
 end;
 
@@ -346,27 +331,28 @@ var
   ResultCode: Integer;
   Parameters: String;
   Succeeded: Boolean;
-  MaintenancePath: String;
+  UpdaterPath, ResultPath, ResultContent: String;
 begin
   if CurUninstallStep <> usUninstall then exit;
-  MaintenancePath := ExpandConstant('{app}\NovoraMaintenance.exe');
-  Parameters := '--runner "' + ExpandConstant('{app}\install-runner.ps1') + '" --install-root "' + ExpandConstant('{app}') + '" --data-root "' + ExpandConstant('{commonappdata}\Novora') + '"';
-  if UninstallSilent then Parameters := '--silent ' + Parameters;
-  Parameters := Parameters + ' -- -UninstallOnly -DesktopPath "' + ExpandConstant('{userdesktop}') + '"';
-  if not UninstallSilent then UninstallProgressForm.Hide;
-  try
-    Succeeded := FileExists(MaintenancePath) and Exec(MaintenancePath, Parameters, ExpandConstant('{app}'), SW_SHOW, ewWaitUntilTerminated, ResultCode);
-  finally
-    if not UninstallSilent then begin
-      UninstallProgressForm.Show;
-      UninstallProgressForm.BringToFront;
-    end;
-  end;
-  if Succeeded then Succeeded := ResultCode = 0;
+  UpdaterPath := ExpandConstant('{app}\updater\NovoraUpdater.exe');
+  ResultPath := ExpandConstant('{app}\updater\result.json');
+  if not FileExists(UpdaterPath) then
+    RaiseException('未找到 Novora 更新程序，服务尚未移除，卸载已停止。请先运行最新完整安装包，再重试卸载。');
+  DeleteFile(ResultPath);
+  Parameters := '--offline-uninstall --install-root "' + ExpandConstant('{app}') +
+    '" --data-root "' + ExpandConstant('{commonappdata}\Novora') +
+    '" --desktop-path "' + ExpandConstant('{userdesktop}') +
+    '" --startup-path "' + ExpandConstant('{userstartup}') + '"';
+  if UninstallSilent then Parameters := Parameters + ' --silent true';
+  if PurgeDataMode then Parameters := Parameters + ' --purge-data true';
+  if not UninstallSilent then UninstallProgressForm.StatusLabel.Caption := '正在停止 Novora 服务并处理本机数据...';
+  Succeeded := Exec(UpdaterPath, Parameters, ExpandConstant('{app}'), SW_SHOW, ewWaitUntilTerminated, ResultCode);
+  if Succeeded and (ResultCode = 0) then
+    Succeeded := LoadStringFromFile(ResultPath, ResultContent) and
+      (Pos('"ok":true', Lowercase(ResultContent)) > 0);
   if not Succeeded then
-    RaiseException('服务移除未完成，卸载已停止。请查看日志；上次软件更新需要恢复时先到 Windows 设置处理。');
+    RaiseException('卸载未完成，安装文件未删除。请检查 ProgramData\Novora\logs\uninstall.log；如果上次选择了完整删除，请再次选择“是”以继续。');
 end;
-
 procedure DeinitializeUninstall;
 begin
 end;

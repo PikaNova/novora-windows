@@ -1,5 +1,5 @@
-﻿[CmdletBinding()]
-param([string]$InstallRoot = "$env:ProgramFiles\Novora", [string]$DataRoot = "$env:ProgramData\Novora", [string]$DesktopPath, [string]$StagingRoot, [string]$TargetVersion, [string]$CleanupPath, [switch]$Silent, [switch]$Headless, [switch]$FullInstall, [switch]$RepairOnly, [switch]$PrepareOnly, [switch]$DeployStagedOnly, [switch]$ClearStagingOnly, [switch]$QuarantineStagingOnly, [switch]$CurrentStagingOnly, [switch]$CleanupOnly, [switch]$RecoveryOnly, [switch]$Rollback, [switch]$CurrentAttemptOnly, [switch]$LockAlreadyHeld, [switch]$UninstallOnly)
+[CmdletBinding()]
+param([string]$InstallRoot = "$env:ProgramFiles\Novora", [string]$DataRoot = "$env:ProgramData\Novora", [string]$DesktopPath, [string]$StagingRoot, [string]$TargetVersion, [string]$CleanupPath, [switch]$Silent, [switch]$Headless, [switch]$FullInstall, [switch]$RepairOnly, [switch]$PrepareOnly, [switch]$DeployStagedOnly, [switch]$ClearStagingOnly, [switch]$QuarantineStagingOnly, [switch]$CurrentStagingOnly, [switch]$CleanupOnly, [switch]$RecoveryOnly, [switch]$Rollback, [switch]$CurrentAttemptOnly, [switch]$LockAlreadyHeld, [switch]$UninstallOnly, [switch]$PreservePostgres)
 $ErrorActionPreference = 'Stop'
 $ownsProgressDirectory = -not $env:NOVORA_PROGRESS_FILE
 $directory = if ($ownsProgressDirectory) { Join-Path ([IO.Path]::GetTempPath()) ("novora-install-" + [Guid]::NewGuid().ToString('N')) } else { $null }
@@ -178,7 +178,7 @@ function New-NovoraStagingCleanupStart([string]$CleanupTarget) {
     ' -InstallRoot ' + (ConvertTo-NovoraNativeArgument $installRoot) +
     ' -DataRoot ' + (ConvertTo-NovoraNativeArgument $dataRoot) +
     ' -TargetVersion ' + (ConvertTo-NovoraNativeArgument $targetVersion) +
-    ' -CleanupOnly -CleanupPath ' + (ConvertTo-NovoraNativeArgument $CleanupTarget) + ' -LockAlreadyHeld -Silent'
+    ' -CleanupOnly -CleanupPath ' + (ConvertTo-NovoraNativeArgument $CleanupTarget) + ' -Silent'
   $start.UseShellExecute = $false
   $start.CreateNoWindow = $true
   if ($start.EnvironmentVariables.ContainsKey('NOVORA_PROGRESS_FILE')) { [void]$start.EnvironmentVariables.Remove('NOVORA_PROGRESS_FILE') }
@@ -217,7 +217,7 @@ $steps = @(
 if ($DeployStagedOnly) {
   if (-not $StagingRoot) { throw '暂存目录未指定。' }
   $deployScript = Join-Path $PSScriptRoot 'deploy-staged-payload.ps1'
-  $steps = @(@{ Label = '校验并切换暂存程序文件'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $deployScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-StagingRoot') + ',' + (Quote $StagingRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ') -TimeoutSeconds 2400' })
+  $steps = @(@{ Label = '校验并切换暂存程序文件'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $deployScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-StagingRoot') + ',' + (Quote $StagingRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + $(if ($PreservePostgres) { ',' + (Quote '-PreservePostgres') } else { '' }) + ') -TimeoutSeconds 2400' })
 } elseif ($PrepareOnly) {
   $prepareScript = Join-Path $PSScriptRoot 'prepare-install.ps1'
   $steps = @(@{ Label = '创建保护备份、校验数据版本并停止服务'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $prepareScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-TargetVersion') + ',' + (Quote $TargetVersion) + ',' + (Quote '-LockAlreadyHeld') + ') -TimeoutSeconds 2400' })
@@ -226,12 +226,15 @@ if ($DeployStagedOnly) {
   $prepareScript = Join-Path $PSScriptRoot 'prepare-install.ps1'
   $deployScript = Join-Path $PSScriptRoot 'deploy-staged-payload.ps1'
   $steps = @(
-    @{ Label = '创建保护备份、校验数据版本并停止必要服务'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $prepareScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-StagingRoot') + ',' + (Quote $StagingRoot) + ',' + (Quote '-TargetVersion') + ',' + (Quote $TargetVersion) + ',' + (Quote '-LockAlreadyHeld') + ') -TimeoutSeconds 2400' }
+    @{ Label = '创建保护备份、校验数据版本并停止必要服务'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $prepareScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-StagingRoot') + ',' + (Quote $StagingRoot) + ',' + (Quote '-TargetVersion') + ',' + (Quote $TargetVersion) + ',' + (Quote '-LockAlreadyHeld') + $(if ($PreservePostgres) { ',' + (Quote '-PreservePostgres') } else { '' }) + ') -TimeoutSeconds 2400' }
     @{ Label = '校验并切换暂存程序文件'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $deployScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-StagingRoot') + ',' + (Quote $StagingRoot) + ',' + (Quote '-DataRoot') + ') -TimeoutSeconds 2400' }
     @{ Label = '完成基础安装（数据库与服务交由初始化）'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote (Join-Path $InstallRoot 'install.ps1')) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-NoTray') + ',' + (Quote '-NoInitialize') + ',' + (Quote '-NoShortcuts') + ',' + (Quote '-Quiet') + ',' + (Quote '-LockAlreadyHeld') + ')' }
     @{ Label = '创建桌面和开始菜单快捷方式'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote (Join-Path $InstallRoot 'shortcuts.ps1')) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DesktopPath') + ',' + (Quote $DesktopPath) + ')' }
-    @{ Label = '提交安装并恢复原服务运行状态'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote (Join-Path $PSScriptRoot 'restore-install-services.ps1')) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-LockAlreadyHeld') + ') -TimeoutSeconds 1200' }
+    @{ Label = '提交安装并恢复原服务运行状态'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote (Join-Path $PSScriptRoot 'restore-install-services.ps1')) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-LockAlreadyHeld') + $(if ($PreservePostgres) { ',' + (Quote '-PreservePostgres') } else { '' }) + ') -TimeoutSeconds 1200' }
   )
+  if ($PreservePostgres) {
+    $steps = @($steps | Where-Object { $_.Label -ne '完成基础安装（数据库与服务交由初始化）' })
+  }
 } elseif ($RepairOnly) {
   if (-not $StagingRoot -and -not $Rollback) { throw '修复缺少暂存目录。' }
   $repairScript = Join-Path $PSScriptRoot 'repair-install.ps1'

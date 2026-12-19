@@ -1,6 +1,8 @@
 # Novora Windows 安装与更新改造排期
 
 - 初版：2026-11-25
+
+> 当前实现更新（2026-12-19）：完整安装、在线更新、修复和卸载由 Updater 调度独立计划，共用 `Novora.MaintenanceCore`；`NovoraMaintenance.exe` 已从源码与安装包移除。完整安装成功后由 `launch-setup.ps1` 在 Updater 退出后清理暂存目录。以下交接快照和阶段规划保留原日期背景，不代表当前实现状态。
 - 最近修订：2026-12-06
 - 开发目标：WPF + C# + .NET 10 LTS，最低目标 Windows 10。
 - 状态：Windows 发布链核心项目已迁移到 .NET 10，桌面/更新/维护及更新测试构建通过，服务端/Tray/Launcher/Updater/Maintenance 的 win-x64 自包含 publish 已在隔离临时目录通过；正式 Inno 已增加 Windows 10 build 17763 安装门禁。单前台窗体、PID 启动屏障、Maintenance 残留进程有界收敛、WPF Maintenance、独立 WPF Updater、Tray 自动检查和两套残余预检源码已完成。完整更新预检与全新安装轻量预检均已通过各自定向检查，独立只读审查已完成；审查指出的服务归属不可读时 fail-open、新装服务账户及 Novora 专属标记覆盖仍是最终候选前门禁。`artifacts/windows-test-20261206-r4` 有完整 stage、updater 公钥和安装包产物，但 Setup 文件名为 `Novora-Setup-2.8.5-4.exe`，stage 的 `build-info.json`/`package.json` 为 `2.8.4`；该版本/文件名不一致的候选不得交付或验收，必须重新构建并核对同源性。两套预检尚未纳入可交付候选。Windows 10 VM、真实 UAC/SCM/用户会话、Inno 安装运行和服务状态验收仍待完成。尚无目标机验收通过包，不向学校批量推送。

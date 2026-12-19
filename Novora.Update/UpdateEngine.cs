@@ -143,15 +143,23 @@ public sealed class UpdateEngine(string root, IUpdatePlatform platform, IProgres
         }
         finally
         {
-            // Only this invocation's exact GUID staging directory is removed.
-            if (Directory.Exists(staging)) Directory.Delete(staging, true);
+            // Cleanup after a committed update is best-effort; it must not turn success into a rollback.
+            var stagingClean = TryDeleteDirectory(staging);
+            var versionClean = true;
             // Failed prepared code can be downloaded/retried again. Never delete an active or unrecovered version.
             if (createdVersion && ReadState()?.Phase is "failed" or "rolled-back" && ReadActive().Version != manifest.Version)
             {
                 var expected = Path.GetFullPath(Path.Combine(root, "versions", manifest.Version));
                 if (Path.GetFullPath(destination) != expected || Path.GetDirectoryName(expected) != Path.GetFullPath(Path.Combine(root, "versions")))
                     throw new InvalidDataException("更新清理路径超出版本目录。");
-                if (Directory.Exists(expected)) Directory.Delete(expected, true);
+                versionClean = TryDeleteDirectory(expected);
+            }
+            if (!stagingClean || !versionClean)
+            {
+                try { UpdatePackage.WriteAtomic(Path.Combine(root, "updater", "cleanup-pending.json"), new { attemptId, staging = stagingClean ? null : staging, version = versionClean ? null : destination, time = DateTimeOffset.Now }); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+                try { progress?.Report(new("部分更新临时文件暂未清理")); }
+                catch (UnauthorizedAccessException) { }
             }
         }
     }
@@ -285,7 +293,8 @@ public sealed class UpdateEngine(string root, IUpdatePlatform platform, IProgres
             {
                 try { UpdatePackage.WriteAtomic(Path.Combine(root, "updater", "cleanup-pending.json"), new { attemptId, staging = stagingClean ? null : staging, snapshot = snapshotClean ? null : snapshot, time = DateTimeOffset.Now }); }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
-                progress?.Report(new("更新成功，暂存文件将在后台清理", AttemptId: attemptId));
+                try { progress?.Report(new("更新成功，部分临时文件暂未清理", AttemptId: attemptId)); }
+                catch (UnauthorizedAccessException) { }
             }
         }
     }
@@ -382,6 +391,7 @@ public sealed class UpdateEngine(string root, IUpdatePlatform platform, IProgres
     public async Task RecoverAsync()
     {
         var state = ReadState() ?? throw new InvalidOperationException("没有更新记录。");
+        if (state.Phase is "succeeded" or "rolled-back" or "failed") return;
         if (!NeedsRecovery(state.Phase)) throw new InvalidOperationException("当前没有需要恢复的更新。");
         UpdatePackage.ParseVersion(state.Previous.Version);
         if (state.Previous.Directory != "." && state.Previous.Directory != "versions/" + state.Previous.Version) throw new InvalidDataException("恢复路径无效。");
