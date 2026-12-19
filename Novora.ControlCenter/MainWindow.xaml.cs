@@ -269,6 +269,7 @@ public partial class MainWindow : Window
                 case "updateSetup": updates.WebSetup(); break;
                 case "updateImport": updates.WebImport(); break;
                 case "updateHistory": updates.WebHistory(); break;
+                case "componentUpdateUi": LaunchComponentUpdateUi(); break;
                 case "updateClearCache": updates.WebClearCache(); break;
                 case "updateTelemetry": if (root.TryGetProperty("enabled", out var enabled) && enabled.ValueKind is JsonValueKind.True or JsonValueKind.False) updates.WebTelemetry(enabled.GetBoolean()); break;
             }
@@ -874,6 +875,32 @@ public partial class MainWindow : Window
         if (MessageBox.Show("确定停止 Novora 服务吗？局域网访问将暂时不可用。", "Novora", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes)
             await ExecuteAsync(() => RunServiceOperationAsync("stop"), "服务已停止。", "等待管理员授权并停止服务");
     }
+    private void LaunchComponentUpdateUi()
+    {
+        var updaterPath = Path.Combine(Runtime.Root, "updater", "NovoraUpdater.exe");
+        if (!File.Exists(updaterPath))
+        {
+            SetMessage("无法打开组件更新：安装目录中未找到 Updater 窗口程序。");
+            return;
+        }
+
+        try
+        {
+            var process = Process.Start(new ProcessStartInfo
+            {
+                FileName = updaterPath,
+                Arguments = "--component-ui",
+                WorkingDirectory = Path.GetDirectoryName(updaterPath)!,
+                UseShellExecute = false
+            });
+            if (process is null) SetMessage("无法打开组件更新窗口。");
+        }
+        catch (Exception exception)
+        {
+            SetMessage($"无法打开组件更新：{exception.Message}");
+        }
+    }
+
     private void SetMessage(string message)
     {
         overviewState.Message = message;

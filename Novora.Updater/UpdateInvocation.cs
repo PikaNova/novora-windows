@@ -24,7 +24,9 @@ public sealed record UpdateInvocation(
     bool OfflineUninstall = false,
     string? DesktopPath = null,
     string? StartupPath = null,
-    bool PurgeData = false)
+    bool PurgeData = false,
+    bool InstallComponents = false,
+    string? ComponentPackageRoot = null)
 {
     public static string? TryGetAttemptId(string[] args)
     {
@@ -35,6 +37,8 @@ public sealed record UpdateInvocation(
 
     public static UpdateInvocation Parse(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--install-components")
+            return ParseComponentInstall(args);
         if (args.Length > 0 && args[0] == "--offline-full-install")
             return ParseOfflineFullInstall(args);
         if (args.Length > 0 && args[0] == "--offline-repair")
@@ -74,6 +78,13 @@ public sealed record UpdateInvocation(
         return new(recover, recoverClient, client, applicationFast, recover || recoverClient ? null : Path.GetFullPath(args[1]), installation, attempt, source, parent, launcher, tray, acknowledgment);
     }
 
+    private static UpdateInvocation ParseComponentInstall(string[] args)
+    {
+        if (args.Length != 3 || args[1] != "--component-package-root" || string.IsNullOrWhiteSpace(args[2]))
+            throw new ArgumentException("组件更新参数无效；用法：--install-components --component-package-root <dir>。");
+        return new(false, false, false, false, null, null, null, "offline", null, null, null, null,
+            InstallComponents: true, ComponentPackageRoot: Path.GetFullPath(args[2]));
+    }
     private static UpdateInvocation ParseOfflineRepair(string[] args)
     {
         if ((args.Length - 1) % 2 != 0) throw new ArgumentException("离线修复参数无效。");

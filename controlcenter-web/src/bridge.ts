@@ -20,6 +20,7 @@ export type PageAction =
   | 'settingsApply' | 'settingsReset'
   | 'updateCheck' | 'updateDownload' | 'updateInstall' | 'updateLater' | 'updateSetup' | 'updateCancel'
   | 'updateImport' | 'updateHistory' | 'updateClearCache' | 'updateTelemetry'
+  | 'componentUpdateUi'
   | 'logRefresh' | 'logExport' | 'logOpenFolder' | 'logOptions'
   | 'backupCreate' | 'backupValidate' | 'backupRestore' | 'backupDelete' | 'backupOpenFolder' | 'backupSelect'
   | 'aboutCopy';

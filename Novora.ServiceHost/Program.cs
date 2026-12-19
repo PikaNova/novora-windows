@@ -102,7 +102,7 @@ sealed class NovoraRuntime
     public Task StartAsync(CancellationToken cancellationToken)
     {
         var installRoot = Path.GetFullPath(GetArgument("--app-root") ?? AppContext.BaseDirectory);
-        nodePath = GetArgument("--node-path") ?? Path.Combine(installRoot, "runtime", "node.exe");
+        nodePath = GetArgument("--node-path") ?? RuntimeVersionState.ResolveNodePath(installRoot);
         envFile = GetArgument("--env-file") ?? Path.Combine(installRoot, "config", ".env");
         var entrypoint = GetArgument("--entrypoint") ?? Path.Combine(installRoot, "server-build", "server", "serve.js");
         var configDirectory = Path.GetDirectoryName(envFile);

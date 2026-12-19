@@ -4,7 +4,7 @@ using Novora.Update;
 
 namespace Novora.Updater;
 
-public sealed class WindowsPlatform(string root, string data, IProgress<UpdateProgress> progress) : IUpdatePlatform, IFastApplicationPlatform
+public sealed class WindowsPlatform(string root, string data, IProgress<UpdateProgress> progress) : IComponentUpdatePlatform, IFastApplicationPlatform
 {
     public bool ServiceWasRunning { get; private set; } = true;
     private static async Task<string> RunAsync(string executable, IEnumerable<string> arguments, TimeSpan timeout, Dictionary<string, string>? environment = null, string? input = null)
@@ -89,10 +89,42 @@ public sealed class WindowsPlatform(string root, string data, IProgress<UpdatePr
         var serviceState = await PowerShell("$s=Get-Service Novora; if ($s.Status -notin @('Running','Stopped')) { throw 'Novora 服务正在切换状态，请稍后重试。' }; $s.Status.ToString()");
         ServiceWasRunning = serviceState.Trim() == "Running";
         await PowerShell("if ((Get-Service NovoraPostgreSQL).Status -ne 'Running') { throw '请先启动 Novora PostgreSQL 服务。' }");
-        var node = await RunAsync(Path.Combine(root, "runtime", "node.exe"), new[] { "--version" }, TimeSpan.FromSeconds(10));
+        var node = await RunAsync(RuntimeVersionState.ResolveNodePath(root), new[] { "--version" }, TimeSpan.FromSeconds(10));
         if (!node.Trim().StartsWith("v24.", StringComparison.Ordinal)) throw new InvalidOperationException("需要 Node.js 24，请使用完整安装包升级。");
         if (new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace < 5L * 1024 * 1024 * 1024) throw new IOException("应用磁盘至少需要 5 GB 可用空间。");
         if (ServiceWasRunning && !await HealthyAsync(UpdateEngine.ReadActive(root).Version)) throw new InvalidOperationException("当前版本健康检查未通过，请先修复服务。");
+    }
+    public async Task PreflightComponentsAsync(long requiredBytes, bool recovery)
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("组件更新仅支持 Windows。");
+        if (!Environment.Is64BitProcess) throw new InvalidOperationException("更新程序需要 Windows x64。");
+        var elevated = await PowerShell("([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator).ToString()");
+        if (!elevated.Trim().Equals("True", StringComparison.OrdinalIgnoreCase)) throw new UnauthorizedAccessException("组件更新需要管理员权限。");
+
+        var database = Database();
+        var environment = EnvironmentPreflight.Scan(root, data, OperationProfile.ApplicationFast, ReadApplicationPort(data), database.Uri.Port);
+        var relevantFindings = environment.Findings.Where(finding =>
+            (finding.Severity is EnvironmentSeverity.Blocking or EnvironmentSeverity.Recoverable) &&
+            (!recovery || finding.Code.StartsWith("novora-service-", StringComparison.Ordinal) || finding.Code == "service-registration-unreadable"));
+        var blocking = relevantFindings.ToArray();
+        if (blocking.Length != 0)
+            throw new InvalidOperationException("组件更新环境预检未通过：" + string.Join("；", blocking.Select(finding => finding.Message)));
+
+        var serviceState = await PowerShell("$s=Get-Service Novora; if ($s.Status -notin @('Running','Stopped')) { throw 'Novora 服务正在切换状态，请稍后重试。' }; $s.Status.ToString()");
+        ServiceWasRunning = serviceState.Trim().Equals("Running", StringComparison.OrdinalIgnoreCase);
+        if (recovery) return;
+
+        await ValidateDatabaseIdentityAsync(database);
+        await PowerShell("$s=Get-Service NovoraPostgreSQL; if ($s.Status -ne 'Running') { throw '请先启动 Novora PostgreSQL 服务。' }");
+        var node = await RunAsync(RuntimeVersionState.ResolveNodePath(root), new[] { "--version" }, TimeSpan.FromSeconds(10));
+        if (!node.Trim().StartsWith("v24.", StringComparison.Ordinal)) throw new InvalidOperationException("组件更新要求 Node.js 24，请使用完整安装包升级运行时。");
+        if (requiredBytes < 0) throw new ArgumentOutOfRangeException(nameof(requiredBytes));
+        var driveRoot = Path.GetPathRoot(root) ?? throw new InvalidOperationException("无法确定安装磁盘。");
+        if (new DriveInfo(driveRoot).AvailableFreeSpace < requiredBytes) throw new IOException("安装磁盘可用空间不足，无法安全部署组件。");
+
+        var currentApiVersion = ComponentVersionState.Read(root).Api.Version;
+        if (ServiceWasRunning && !await HealthyAsync(currentApiVersion))
+            throw new InvalidOperationException("当前 API 健康检查未通过，请先恢复现有服务。");
     }
     public async Task PreflightApplicationFastAsync()
     {
@@ -107,7 +139,7 @@ public sealed class WindowsPlatform(string root, string data, IProgress<UpdatePr
         var serviceState = await PowerShell("$s=Get-Service Novora; if ($s.Status -notin @('Running','Stopped')) { throw 'Novora 服务正在切换状态，请稍后重试。' }; $s.Status.ToString()");
         ServiceWasRunning = serviceState.Trim() == "Running";
         await PowerShell("if ((Get-Service NovoraPostgreSQL).Status -ne 'Running') { throw '请先启动 Novora PostgreSQL 服务。' }");
-        var node = await RunAsync(Path.Combine(root, "runtime", "node.exe"), new[] { "--version" }, TimeSpan.FromSeconds(10));
+        var node = await RunAsync(RuntimeVersionState.ResolveNodePath(root), new[] { "--version" }, TimeSpan.FromSeconds(10));
         if (!node.Trim().StartsWith("v24.", StringComparison.Ordinal)) throw new InvalidOperationException("应用快速更新要求现有 Node.js 24；请使用完整安装包。");
         if (new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace < 512L * 1024 * 1024)
             throw new IOException("应用磁盘至少需要 512 MB 可用空间。");
@@ -120,7 +152,9 @@ public sealed class WindowsPlatform(string root, string data, IProgress<UpdatePr
         var output = await PowerShell($"$prefix='{escapedRoot}'; Get-CimInstance Win32_Process | Where-Object {{ $_.Name -in @('NovoraServiceHost.exe','node.exe') -and $_.ExecutablePath.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) }} | Select-Object -ExpandProperty ProcessId");
         if (!string.IsNullOrWhiteSpace(output)) throw new IOException("安装目录中的 Node/ServiceHost 进程仍在运行，已安全停止更新。");
     }
-    public async Task BackupAsync()
+    public async Task BackupAsync() => _ = await BackupComponentDatabaseAsync();
+
+    public async Task<string> BackupComponentDatabaseAsync()
     {
         var database = Database();
         await ValidateDatabaseIdentityAsync(database);
@@ -134,6 +168,7 @@ public sealed class WindowsPlatform(string root, string data, IProgress<UpdatePr
             await RunAsync(Path.Combine(root, "postgres", "bin", "pg_dump.exe"), new[] { "-w", "-h", "127.0.0.1", "-p", database.Uri.Port.ToString(), "-U", "novora", "-d", "novora", "-Fc", "--no-owner", "--no-privileges", "-f", partial }, TimeSpan.FromHours(2), database.Environment);
             await RunAsync(Path.Combine(root, "postgres", "bin", "pg_restore.exe"), new[] { "--list", partial }, TimeSpan.FromMinutes(5));
             File.Move(partial, path);
+            return path;
         }
         finally { if (File.Exists(partial)) File.Delete(partial); }
     }

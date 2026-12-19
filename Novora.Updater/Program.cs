@@ -11,6 +11,8 @@ if (args.Length > 0 && args[0].Equals("--client-ui", StringComparison.OrdinalIgn
     return ClientUpdateWindow.Run(root, args[1..]);
 if (args.Length > 0 && args[0].Equals("--application-ui", StringComparison.OrdinalIgnoreCase))
     return ClientUpdateWindow.Run(root, args[1..], clientMode: false);
+if (args.Length > 0 && args[0].Equals("--component-ui", StringComparison.OrdinalIgnoreCase))
+    return RunComponentUpdateUi(root);
 
 UpdateTelemetry? telemetry = null;
 UpdateInvocation? invocation = null;
@@ -121,6 +123,13 @@ try
     if (invocation.InstallationId is not null)
         telemetry = new UpdateTelemetry(trust, optedInInstallationId: invocation.InstallationId,
             stateDirectory: Path.Combine(root, "updater", "telemetry", invocation.InstallationId));
+    await RecoverPendingComponentUpdateAsync(root, data, progress);
+    if (invocation.InstallComponents)
+    {
+        await InstallComponentsAsync(root, data, invocation.ComponentPackageRoot!, trust, progress);
+        WriteComponentResult(root, "component-update");
+        return 0;
+    }
     if (invocation.RecoverClient)
     {
         var clientRecovery = new MaintenanceCoordinator(Path.Combine(data, "config", "maintenance-transaction.json"));
@@ -181,6 +190,94 @@ finally
     telemetry?.Dispose();
 }
 
+static int RunComponentUpdateUi(string root) => ComponentUpdateUiHost.Run(root);
+static async Task RecoverPendingComponentUpdateAsync(string root, string data, IProgress<UpdateProgress> progress)
+{
+    var coordinator = new MaintenanceCoordinator(Path.Combine(data, "config", "maintenance-transaction.json"));
+    var pending = coordinator.ReadJournal();
+    var componentJournalPath = Path.Combine(root, "updater", "component-update-transaction.json");
+    var hasComponentJournal = File.Exists(componentJournalPath);
+    var hasPendingComponentPlan = MaintenanceCoordinator.NeedsRecovery(pending) &&
+        pending!.PlanId.StartsWith("component-update", StringComparison.Ordinal);
+
+    if (MaintenanceCoordinator.NeedsRecovery(pending) && !hasPendingComponentPlan)
+    {
+        if (hasComponentJournal) throw new MaintenanceRecoveryRequiredException(pending!);
+        return;
+    }
+    if (!hasComponentJournal && !hasPendingComponentPlan) return;
+
+    var recoverablePlanIds = hasPendingComponentPlan
+        ? new[] { pending!.PlanId, "component-update-recovery" }.Distinct(StringComparer.Ordinal).ToArray()
+        : new[] { "component-update-recovery" };
+    var engine = new ComponentUpdateEngine(root, new WindowsPlatform(root, data, progress), progress);
+    var journal = await coordinator.RunAsync(new MaintenancePlan("component-update-recovery", null,
+        [ new MaintenanceStage("recover-component-update", _ => engine.RecoverAsync()) ],
+        IsRecovery: true, RecoverablePlanIds: recoverablePlanIds));
+    if (journal.Status != MaintenanceStatus.Succeeded)
+        throw new RepairRequiredException(journal.RecoveryFailure ?? journal.Failure ?? "Web/API 组件更新恢复未完成。");
+}
+
+static async Task InstallComponentsAsync(string root, string data, string packageRoot, UpdateTrust trust, IProgress<UpdateProgress> progress)
+{
+    if (!Directory.Exists(packageRoot)) throw new DirectoryNotFoundException("组件包目录不存在：" + packageRoot);
+    var webApiDirectory = Path.Combine(packageRoot, "web-api");
+    var webDirectory = Path.Combine(packageRoot, "web");
+    var apiDirectory = Path.Combine(packageRoot, "api");
+    var hasWebApi = Directory.Exists(webApiDirectory);
+    var hasWeb = Directory.Exists(webDirectory);
+    var hasApi = Directory.Exists(apiDirectory);
+    if ((hasWebApi && (hasWeb || hasApi)) || (!hasWebApi && !hasWeb && !hasApi))
+        throw new InvalidDataException("组件包目录必须包含 web-api，或包含 web/api 组件目录。");
+
+    var engine = new ComponentUpdateEngine(root, new WindowsPlatform(root, data, progress), progress);
+    var coordinator = new MaintenanceCoordinator(Path.Combine(data, "config", "maintenance-transaction.json"));
+    MaintenanceStage stage;
+    if (hasWebApi)
+    {
+        var package = ReadComponentPackage(webApiDirectory);
+        stage = new MaintenanceStage("install-web-api-components",
+            _ => engine.InstallWebApiAsync(package, trust, CancellationToken.None),
+            _ => engine.RecoverAsync());
+    }
+    else
+    {
+        var current = ComponentVersionState.Read(root);
+        var webPackage = hasWeb ? ReadComponentPackage(webDirectory) : null;
+        var apiPackage = hasApi ? ReadComponentPackage(apiDirectory) : null;
+        var webManifest = webPackage is null ? null : ReadComponentManifest(webPackage, trust, current.Web.Version);
+        var apiManifest = apiPackage is null ? null : ReadComponentManifest(apiPackage, trust, current.Api.Version);
+        var plan = ComponentUpdatePlan.Create(webManifest, apiManifest, current.Web.Version, current.Api.Version);
+        stage = new MaintenanceStage("install-web-api-components",
+            _ => engine.InstallAsync(plan, webPackage, apiPackage, trust, CancellationToken.None),
+            _ => engine.RecoverAsync());
+    }
+
+    var journal = await coordinator.RunAsync(new MaintenancePlan("component-update", null, [stage]));
+    if (journal.Status != MaintenanceStatus.Succeeded)
+        throw new RepairRequiredException(journal.RecoveryFailure ?? journal.Failure ?? "Web/API 组件更新未完成。");
+}
+
+static ComponentUpdatePackage ReadComponentPackage(string directory)
+{
+    var manifestPath = Path.Combine(directory, "release-manifest.json");
+    var signaturePath = Path.Combine(directory, "release-manifest.sig");
+    var payloadPath = Path.Combine(directory, "payload.zip");
+    if (!File.Exists(manifestPath) || !File.Exists(signaturePath) || !File.Exists(payloadPath))
+        throw new InvalidDataException("组件目录必须包含 release-manifest.json、release-manifest.sig 和 payload.zip：" + directory);
+    return new(manifestPath, signaturePath, payloadPath);
+}
+
+static ReleaseManifest ReadComponentManifest(ComponentUpdatePackage package, UpdateTrust trust, string currentVersion)
+{
+    var manifestBytes = UpdatePackage.ReadBounded(package.ManifestPath, 64 * 1024);
+    var signature = UpdatePackage.ReadBounded(package.SignaturePath, 1024);
+    return UpdatePackage.VerifyManifest(manifestBytes, signature, trust, currentVersion);
+}
+
+static void WriteComponentResult(string root, string operation) =>
+    UpdatePackage.WriteAtomic(Path.Combine(root, "updater", "result.json"),
+        new { ok = true, exitCode = 0, operation, time = DateTimeOffset.Now });
 static Task RecoverClientUpdateAsync(string root, IProgress<UpdateProgress> progress, int? parentProcessId, string? attemptId)
 {
     var engine = new ClientUpdateEngine(root, progress);
