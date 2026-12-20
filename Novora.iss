@@ -302,8 +302,7 @@ begin
   SetupLogPath := ExpandConstant('{log}');
   if (SetupLogPath <> '') and FileExists(SetupLogPath) then begin
     if ForceDirectories(ExpandConstant('{commonappdata}\Novora\logs')) then begin
-      PersistedLogPath := ExpandConstant('{commonappdata}\Novora\logs\inno-setup-') + GetDateTimeString('yyyymmdd-hhnnss', '-', ':') + '.log';
-      if FileCopy(SetupLogPath, PersistedLogPath, False) then
+      PersistedLogPath := ExpandConstant('{commonappdata}\Novora\logs\inno-setup-') + GetDateTimeString('yyyymmdd-hhnnss', '-', ':') + '.log';      if FileCopy(SetupLogPath, PersistedLogPath, False) then
         Log('Novora diagnostic: persisted Inno setup log to ' + PersistedLogPath)
       else
         Log('Novora diagnostic: could not persist Inno setup log from ' + SetupLogPath);
