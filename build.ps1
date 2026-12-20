@@ -180,7 +180,7 @@ if (-not (Test-WindowsExecutable $webView2RuntimeInstaller)) {
 }
 Copy-Item $webView2RuntimeInstaller (Join-Path $stage 'webview2-runtime-installer.exe') -Force
 
-Copy-Item "$scriptRoot\service-operation.ps1", "$scriptRoot\operation-progress.ps1", "$scriptRoot\install-runner.ps1", "$scriptRoot\prepare-install.ps1", "$scriptRoot\install-recovery.ps1", "$scriptRoot\restore-install-services.ps1", "$scriptRoot\deploy-staged-payload.ps1", "$scriptRoot\repair-install.ps1", "$scriptRoot\install.ps1", "$scriptRoot\initialize.ps1", "$scriptRoot\provision-services.ps1", "$scriptRoot\inspect.ps1", "$scriptRoot\shortcuts.ps1", "$scriptRoot\launch-setup.ps1", "$scriptRoot\uninstall.ps1", "$scriptRoot\status.ps1", "$scriptRoot\backup.ps1", "$scriptRoot\validate-backup.ps1", "$scriptRoot\remove-backup.ps1", "$scriptRoot\restore-backup.ps1" $stage
+Copy-Item "$scriptRoot\service-operation.ps1", "$scriptRoot\operation-progress.ps1", "$scriptRoot\stop-running-clients.ps1", "$scriptRoot\install-runner.ps1", "$scriptRoot\prepare-install.ps1", "$scriptRoot\install-recovery.ps1", "$scriptRoot\restore-install-services.ps1", "$scriptRoot\deploy-staged-payload.ps1", "$scriptRoot\repair-install.ps1", "$scriptRoot\install.ps1", "$scriptRoot\initialize.ps1", "$scriptRoot\provision-services.ps1", "$scriptRoot\inspect.ps1", "$scriptRoot\shortcuts.ps1", "$scriptRoot\launch-setup.ps1", "$scriptRoot\uninstall.ps1", "$scriptRoot\status.ps1", "$scriptRoot\backup.ps1", "$scriptRoot\validate-backup.ps1", "$scriptRoot\remove-backup.ps1", "$scriptRoot\restore-backup.ps1" $stage
 
 # Stamp the release version into the staged helper. Inno embeds the staged copy of
 # operation-progress.ps1 for its pre-install step, so the version must be resolved here
