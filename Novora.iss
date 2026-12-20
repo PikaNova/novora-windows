@@ -48,6 +48,7 @@ Source: "{#PayloadDir}\install-recovery.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\deploy-staged-payload.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\repair-install.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\payload-files.json"; Flags: dontcopy
+Source: "stop-running-clients.ps1"; Flags: dontcopy
 Source: "launch-setup.ps1"; Flags: dontcopy
 ; A clean install is intentionally a direct Inno copy. Existing installs stay isolated in staging
 ; Full installer payloads are always staged and applied by NovoraUpdater.
@@ -197,6 +198,49 @@ begin
     Result := LoadStringFromFile(ResultPath, ResultContent) and
       (Pos('"ok":true', Lowercase(ResultContent)) > 0);
 end;
+function RunNovoraClientShutdown(const CheckOnly: Boolean; var ResultCode: Integer): Boolean;
+var
+  Parameters, ScriptPath: String;
+begin
+  ScriptPath := ExpandConstant('{tmp}\stop-running-clients.ps1');
+  Parameters := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath + '" -InstallRoot "' + ExpandConstant('{app}') + '"';
+  if CheckOnly then Parameters := Parameters + ' -CheckOnly';
+  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+function EnsureNovoraClientsClosed: Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := True;
+  if not IsExistingInstall then exit;
+  ExtractTemporaryFile('stop-running-clients.ps1');
+  if not RunNovoraClientShutdown(True, ResultCode) then begin
+    Log('Novora preflight: failed to inspect running client processes; result=' + IntToStr(ResultCode) + '.');
+    Result := False;
+    exit;
+  end;
+  if ResultCode = 0 then exit;
+  if ResultCode <> 10 then begin
+    Log('Novora preflight: running client inspection failed; result=' + IntToStr(ResultCode) + '.');
+    Result := False;
+    exit;
+  end;
+  Log('Novora preflight: running Novora client detected under the install root.');
+  if not WizardSilent then begin
+    if MsgBox('检测到 Novora 控制中心或托盘仍在运行。安装前需要关闭旧版本，点击“是”后安装程序会自动关闭它们。', mbConfirmation, MB_YESNO or MB_DEFBUTTON1) <> IDYES then begin
+      Result := False;
+      exit;
+    end;
+  end;
+  if not RunNovoraClientShutdown(False, ResultCode) or (ResultCode <> 0) then begin
+    Log('Novora preflight: could not close running client processes; result=' + IntToStr(ResultCode) + '.');
+    Result := False;
+    exit;
+  end;
+  Log('Novora preflight: running Novora client processes closed before staging.');
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
@@ -256,6 +300,10 @@ begin
     NeedsRestart := RuntimeNeedsRestart;
   end else begin
     InstallKind := 'existing';
+    if not EnsureNovoraClientsClosed then begin
+      Result := '检测到 Novora 仍在运行，无法安全关闭旧版本。请先关闭控制中心和托盘后重新运行安装程序。';
+      exit;
+    end;
     StagingRoot := GetStagingRoot('');
     ExtractTemporaryFile('install-runner.ps1');
     ExtractTemporaryFile('operation-progress.ps1');
@@ -293,10 +341,8 @@ begin
   Result := RuntimeNeedsRestart;
 end;
 
-procedure DeinitializeSetup;
+procedure PersistSetupLog;
 var
-  ResultCode: Integer;
-  Parameters: String;
   SetupLogPath, PersistedLogPath: String;
 begin
   SetupLogPath := ExpandConstant('{log}');
@@ -310,11 +356,22 @@ begin
     end else
       Log('Novora diagnostic: could not create ProgramData log directory.');
   end;
-  if not LaunchScheduled then exit;
+end;
+
+procedure DeinitializeSetup;
+var
+  ResultCode: Integer;
+  Parameters: String;
+begin
+  if not LaunchScheduled then begin
+    PersistSetupLog;
+    exit;
+  end;
   ExtractTemporaryFile('launch-setup.ps1');
   if not ForceDirectories(StagingRoot) or not FileCopy(ExpandConstant('{tmp}\launch-setup.ps1'), StagingRoot + '\launch-setup.ps1', False) then begin
     Log('Novora handoff failed: could not copy launch-setup.ps1 into staging.');
     SuppressibleMsgBox('无法保存安装续跑文件，完整安装载荷已保留。请重新运行安装器。', mbError, MB_OK, IDOK);
+    PersistSetupLog;
     exit;
   end;
   Log('Novora handoff: prepared staged launcher for version {#AppVersion}; kind=' + InstallKind + '; mode=' + GetLaunchSetupMode('') + '.');
@@ -340,8 +397,8 @@ begin
       SuppressibleMsgBox('安装文件已暂存，但未能启动安装后续处理。请保留安装目录和诊断日志，并重新运行安装器。', mbError, MB_OK, IDOK);
     end;
   end;
+  PersistSetupLog;
 end;
-
 function InitializeUninstall: Boolean;
 begin
   PurgeDataMode := False;
