@@ -9,6 +9,7 @@ $data = Join-Path $root 'data'
 function Assert($Condition, $Description) { if (-not $Condition) { throw $Description }; Write-Output "PASS: $Description" }
 New-Item -ItemType Directory -Force -Path $scripts, $install, $data | Out-Null
 Copy-Item "$PSScriptRoot/operation-progress.ps1", "$PSScriptRoot/install-recovery.ps1", "$PSScriptRoot/prepare-install.ps1", "$PSScriptRoot/restore-install-services.ps1" $scripts
+[IO.File]::WriteAllText((Join-Path $scripts 'provision-services.ps1'), 'exit 0')
 [IO.File]::WriteAllText((Join-Path $scripts 'payload-files.json'), '[]')
 # These overrides live only in disposable copies. No SCM or HTTP call reaches the machine.
 [IO.File]::AppendAllText((Join-Path $scripts 'operation-progress.ps1'), @'
@@ -30,6 +31,7 @@ function Request-NovoraService($Name, $Action) {
   if ($Name -notin @('Novora','NovoraPostgreSQL')) { throw 'Unexpected service in fixture' }
   $global:NovoraFixtureServices[$Name] = if ($Action -eq 'start') { 'Running' } else { 'Stopped' }
 }
+function Invoke-NovoraNative { param($FilePath, $Arguments, $TimeoutSeconds) return [pscustomobject]@{ ExitCode = 0; Output = '' } }
 function Wait-NovoraHealth { param($Port, $TimeoutSeconds) if ($global:NovoraFixtureFailHealth) { throw 'Simulated failed health' } }
 '@, (New-Object Text.UTF8Encoding($false)))
 $global:NovoraFixtureServices = @{Novora='Running'; NovoraPostgreSQL='Running'}
@@ -66,10 +68,10 @@ try {
   & "$scripts/prepare-install.ps1" -InstallRoot $install -DataRoot $data -TargetVersion '2.8.4' -LockAlreadyHeld
   $journalPath = Join-Path $data 'config\windows-install-state.json'
   $journal = [IO.File]::ReadAllText($journalPath) | ConvertFrom-Json
-  Assert ($journal.phase -eq 'snapshot-ready' -and $journal.attemptId) 'install journal records protected snapshot phase and attempt'
+  Assert ($journal.phase -eq 'program-root-cleaned' -and $journal.attemptId) 'install journal records protected snapshot phase and attempt'
   $statePath = Join-Path $data 'config\windows-install-recovery.json'
   $recoveryState = [IO.File]::ReadAllText($statePath) | ConvertFrom-Json
-  Assert ($recoveryState.productVersion -eq '2.8.3' -and $recoveryState.targetVersion -eq '2.8.4') 'recovery records the previous and target application versions'
+  Assert ($recoveryState.productVersion -eq '2.8.3' -and $recoveryState.targetVersion -eq '2.8.4' -and $recoveryState.programRootSnapshotReady -eq $true -and $recoveryState.programRootCleaned -eq $true) 'recovery records versions and a clean program-root transition'
   Assert ($global:NovoraFixtureServices.Novora -eq 'Stopped') 'preparation stops owned services after snapshot protection'
   $retryRejected = $false
   try { & "$scripts/prepare-install.ps1" -InstallRoot $install -DataRoot $data -LockAlreadyHeld } catch { $retryRejected = $true }
@@ -118,7 +120,7 @@ try {
   Assert (-not (Test-Path (Join-Path $install 'updater\components.json'))) 'full install returns web/api component pointers to the root payload'
   Assert (([IO.File]::ReadAllText((Join-Path $install 'package.json')) | ConvertFrom-Json).version -eq '2.8.4') 'successful commit retains the new application manifest'
   Assert (-not (Test-Path (Join-Path $install 'old.txt'))) 'obsolete manifest-owned file removed'
-  Assert ([IO.File]::ReadAllText((Join-Path $install 'custom.txt')) -eq 'user file') 'unknown user file preserved'
+  Assert (-not (Test-Path (Join-Path $install 'custom.txt'))) 'successful clean install removes stale files outside the new payload'
   Assert ([IO.File]::ReadAllText((Join-Path $data 'postgres-data\sentinel')) -eq 'retained database') 'database directory untouched by commit and rollback'
   Assert (-not (Test-Path (Join-Path $data 'config\windows-install-recovery.json'))) 'successful installation clears recovery marker'
   Assert (-not (Test-Path (Join-Path $data 'install-recovery\engine'))) 'successful installation clears its persisted recovery engine'

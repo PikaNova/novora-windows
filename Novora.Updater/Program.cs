@@ -14,6 +14,8 @@ if (args.Length > 0 && args[0].Equals("--application-ui", StringComparison.Ordin
     return ClientUpdateWindow.Run(root, args[1..], clientMode: false);
 if (args.Length > 0 && args[0].Equals("--component-ui", StringComparison.OrdinalIgnoreCase))
     return RunComponentUpdateUi(root, args[1..]);
+if (args.Length > 0 && args[0].Equals("--full-install-ui", StringComparison.OrdinalIgnoreCase))
+    return FullInstallWindow.Run(FullInstallWindowOptions.Parse(args[1..]));
 
 UpdateTelemetry? telemetry = null;
 UpdateInvocation? invocation = null;
@@ -371,7 +373,7 @@ static bool SameAttempt(string? first, string? second) =>
     Guid.TryParse(first, out var firstId) && Guid.TryParse(second, out var secondId) && firstId == secondId;
 static void WriteOfflineResult(UpdateInvocation invocation, string operation) =>
     UpdatePackage.WriteAtomic(Path.Combine(invocation.OfflineUninstall ? invocation.InstallRoot! : invocation.StagingRoot!, "updater", "result.json"),
-        new { ok = true, exitCode = 0, version = invocation.Version, operation, time = DateTimeOffset.Now });
+        new { ok = true, exitCode = 0, version = invocation.Version, operation, time = DateTimeOffset.Now, attemptId = invocation.AttemptId });
 
 static async Task RunOfflineUninstallAsync(UpdateInvocation invocation)
 {
@@ -484,10 +486,12 @@ static void RunOfflineFullInstall(UpdateInvocation invocation)
     if (!File.Exists(runner)) throw new InvalidDataException("完整安装包缺少 install-runner.ps1。");
     var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     var start = new ProcessStartInfo(powershell) { UseShellExecute = false, WorkingDirectory = stagingRoot };
+    start.Environment["NOVORA_PROGRESS_FILE"] = Path.Combine(stagingRoot, "updater", "progress.json");
+    start.Environment["NOVORA_ATTEMPT_ID"] = invocation.AttemptId ?? Guid.NewGuid().ToString("D");
     foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", runner, "-InstallRoot", installRoot, "-DataRoot", dataRoot, "-TargetVersion", invocation.Version!, "-LockAlreadyHeld" }) start.ArgumentList.Add(arg);
     if (invocation.InstallKind == "existing")
     {
-        foreach (var arg in new[] { "-FullInstall", "-PreservePostgres", "-StagingRoot", stagingRoot }) start.ArgumentList.Add(arg);
+        foreach (var arg in new[] { "-FullInstall", "-StagingRoot", stagingRoot }) start.ArgumentList.Add(arg);
     }
     if (invocation.Silent) start.ArgumentList.Add("-Silent");
     using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动安装事务运行器。");

@@ -27,6 +27,37 @@ function Resolve-NovoraPayloadFile([string]$Root, [string]$Name) {
   return $path
 }
 
+function Copy-NovoraProgramRootSnapshot([string]$Source, [string]$Destination) {
+  $sourceRoot = [IO.Path]::GetFullPath($Source).TrimEnd('\')
+  $destinationRoot = [IO.Path]::GetFullPath($Destination).TrimEnd('\')
+  if ($sourceRoot.Equals($destinationRoot, [StringComparison]::OrdinalIgnoreCase)) { throw '程序快照目录不能与安装目录相同。' }
+  New-Item -ItemType Directory -Force -Path $destinationRoot | Out-Null
+  foreach ($entry in Get-ChildItem -LiteralPath $sourceRoot -Force) {
+    if ($entry.Name -ieq '.novora-staging') { continue }
+    if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "程序目录包含链接，无法创建完整回退快照：$($entry.FullName)" }
+    Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $destinationRoot $entry.Name) -Recurse -Force
+  }
+}
+
+function Clear-NovoraProgramRoot([string]$Root) {
+  $rootPath = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+  foreach ($entry in @(Get-ChildItem -LiteralPath $rootPath -Force)) {
+    if ($entry.Name -ieq '.novora-staging') { continue }
+    if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "程序目录包含链接，拒绝清理：$($entry.FullName)" }
+    Remove-Item -LiteralPath $entry.FullName -Recurse -Force
+  }
+}
+
+function Restore-NovoraProgramRootSnapshot([string]$Snapshot, [string]$Destination) {
+  if (-not (Test-Path -LiteralPath $Snapshot -PathType Container)) { throw "缺少完整程序快照：$Snapshot" }
+  Clear-NovoraProgramRoot $Destination
+  $destinationRoot = [IO.Path]::GetFullPath($Destination).TrimEnd('\')
+  foreach ($entry in Get-ChildItem -LiteralPath $Snapshot -Force) {
+    if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "程序快照包含链接，拒绝恢复：$($entry.FullName)" }
+    Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $destinationRoot $entry.Name) -Recurse -Force
+  }
+}
+
 function Copy-NovoraPayloadFiles([string]$Source, [string]$Destination, [string[]]$Names, [string]$Stage = 'snapshot') {
   $totalFiles = $Names.Count
   $totalBytes = 0L

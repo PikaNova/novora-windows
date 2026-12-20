@@ -9,6 +9,7 @@ $data = Join-Path $root 'data'
 function Assert($Condition, $Description) { if (-not $Condition) { throw $Description }; Write-Output "PASS: $Description" }
 New-Item -ItemType Directory -Force -Path $scripts, $install, $data, (Join-Path $data 'postgres-data') | Out-Null
 Copy-Item "$PSScriptRoot/operation-progress.ps1", "$PSScriptRoot/install-recovery.ps1", "$PSScriptRoot/prepare-install.ps1", "$PSScriptRoot/restore-install-services.ps1" $scripts
+[IO.File]::WriteAllText((Join-Path $scripts 'provision-services.ps1'), 'exit 0')
 [IO.File]::WriteAllText((Join-Path $install 'app.txt'), 'old program')
 [IO.File]::WriteAllText((Join-Path $data 'postgres-data\PG_VERSION'), '16')
 [IO.File]::WriteAllText((Join-Path $data 'config-placeholder'), '')
@@ -35,6 +36,7 @@ function Copy-NovoraPayloadFiles([string]$Source, [string]$Destination, [string[
 function Get-Service { param([string]$Name, [string]$ErrorAction) return [pscustomobject]@{ Status = $global:NovoraFixtureServices[$Name] } }
 function Get-Process { param([string]$Name, [string]$ErrorAction) return @() }
 function Request-NovoraService { param([string]$Name, [string]$Action); if ($Action -eq 'start' -and $global:NovoraFixtureServices[$Name] -eq 'StartPending') { throw 'duplicate service start request' }; $global:NovoraFixtureServices[$Name] = if ($Action -eq 'start') { 'Running' } else { 'Stopped' } }
+function Invoke-NovoraNative { param($FilePath, $Arguments, $TimeoutSeconds) return [pscustomobject]@{ ExitCode = 0; Output = '' } }
 function Wait-NovoraService { param([string]$Name, [string]$State); if ($global:NovoraFixtureServices[$Name] -eq 'StartPending' -and $State -eq 'Running') { $global:NovoraFixtureServices[$Name] = 'Running' }; if ($global:NovoraFixtureServices[$Name] -ne $State) { throw "fixture service did not reach $State" } }
 function Wait-NovoraHealth { }
 function Assert-NovoraPostgresMajor { }
