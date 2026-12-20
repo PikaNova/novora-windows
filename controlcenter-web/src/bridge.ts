@@ -21,7 +21,7 @@ export type PageAction =
   | 'updateCheck' | 'updateDownload' | 'updateInstall' | 'updateLater' | 'updateSetup' | 'updateCancel'
   | 'updateImport' | 'updateHistory' | 'updateClearCache' | 'updateTelemetry'
   | 'componentUpdateUi'
-  | 'logRefresh' | 'logExport' | 'logOpenFolder' | 'logOptions'
+  | 'logRefresh' | 'logExport' | 'logDiagnosticsBundle' | 'logOpenFolder' | 'logOptions'
   | 'backupCreate' | 'backupValidate' | 'backupRestore' | 'backupDelete' | 'backupOpenFolder' | 'backupSelect'
   | 'aboutCopy';
 

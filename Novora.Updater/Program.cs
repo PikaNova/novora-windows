@@ -7,12 +7,13 @@ using Novora.MaintenanceCore;
 
 var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
 var data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Novora");
+if (args.Length == 1 && args[0].Equals("--self-health", StringComparison.OrdinalIgnoreCase)) return 0;
 if (args.Length > 0 && args[0].Equals("--client-ui", StringComparison.OrdinalIgnoreCase))
     return ClientUpdateWindow.Run(root, args[1..]);
 if (args.Length > 0 && args[0].Equals("--application-ui", StringComparison.OrdinalIgnoreCase))
     return ClientUpdateWindow.Run(root, args[1..], clientMode: false);
 if (args.Length > 0 && args[0].Equals("--component-ui", StringComparison.OrdinalIgnoreCase))
-    return RunComponentUpdateUi(root);
+    return RunComponentUpdateUi(root, args[1..]);
 
 UpdateTelemetry? telemetry = null;
 UpdateInvocation? invocation = null;
@@ -127,7 +128,13 @@ try
     if (invocation.InstallComponents)
     {
         await InstallComponentsAsync(root, data, invocation.ComponentPackageRoot!, trust, progress);
-        WriteComponentResult(root, "component-update");
+        WriteComponentResult(root, "component-update", invocation.AttemptId);
+        return 0;
+    }
+    if (invocation.InstallReleaseComponent)
+    {
+        var transactionId = await InstallReleaseComponentAsync(root, data, invocation, trust, progress);
+        WriteComponentResult(root, invocation.ReleaseComponent == "node-runtime" ? NodeRuntimeOnlineUpdate.PlanId : "windows-component-update", invocation.AttemptId, transactionId);
         return 0;
     }
     if (invocation.RecoverClient)
@@ -190,32 +197,97 @@ finally
     telemetry?.Dispose();
 }
 
-static int RunComponentUpdateUi(string root) => ComponentUpdateUiHost.Run(root);
-static async Task RecoverPendingComponentUpdateAsync(string root, string data, IProgress<UpdateProgress> progress)
+static int RunComponentUpdateUi(string root, string[] args) => ComponentUpdateUiHost.Run(root, args);
+static async Task<string?> InstallReleaseComponentAsync(string root, string data, UpdateInvocation invocation,
+    UpdateTrust trust, IProgress<UpdateProgress> progress)
 {
     var coordinator = new MaintenanceCoordinator(Path.Combine(data, "config", "maintenance-transaction.json"));
-    var pending = coordinator.ReadJournal();
-    var componentJournalPath = Path.Combine(root, "updater", "component-update-transaction.json");
-    var hasComponentJournal = File.Exists(componentJournalPath);
-    var hasPendingComponentPlan = MaintenanceCoordinator.NeedsRecovery(pending) &&
-        pending!.PlanId.StartsWith("component-update", StringComparison.Ordinal);
-
-    if (MaintenanceCoordinator.NeedsRecovery(pending) && !hasPendingComponentPlan)
+    var component = invocation.ReleaseComponent!;
+    if (component == "node-runtime")
     {
-        if (hasComponentJournal) throw new MaintenanceRecoveryRequiredException(pending!);
+        var journal = await NodeRuntimeOnlineUpdate.ApplyOnlineAsync(coordinator, root, data, trust, invocation.ComponentChannel!, progress, invocation.ComponentTargetVersion);
+        if (journal.Status != MaintenanceStatus.Succeeded)
+            throw new RepairRequiredException(journal.RecoveryFailure ?? journal.Failure ?? "Node.js runtime 更新未完成。");
+        return null;
+    }
+    var platform = new WindowsComponentUpdatePlatform(root, progress, data);
+    var engine = new WindowsComponentUpdateEngine(root, platform, platform);
+    var target = component == "updater" ? Path.Combine(root, "updater") : root;
+    string? transactionId = null;
+    var plan = new MaintenancePlan("windows-component-update-" + component, null,
+    [ new MaintenanceStage("deploy-" + component, async token =>
+    {
+        var result = await engine.InstallAsync(component, target, invocation.ComponentArtifactPath!, trust,
+            component == "service-host" ? "Novora" : null, invocation.ComponentParentProcessId, token, invocation.ComponentTargetVersion);
+        if (result.Status is not ("Succeeded" or "PendingHelper"))
+            throw new InvalidOperationException(result.Detail ?? "Windows 管理组件更新未完成。");
+        transactionId = result.TransactionId;
+    }) ]);
+    var completed = await coordinator.RunAsync(plan);
+    if (completed.Status != MaintenanceStatus.Succeeded)
+        throw new RepairRequiredException(completed.RecoveryFailure ?? completed.Failure ?? "Windows 管理组件更新未完成。");
+    return transactionId;
+}
+static async Task RecoverPendingComponentUpdateAsync(string root, string data, IProgress<UpdateProgress> progress)
+{
+    var windowsPlatform = new WindowsComponentUpdatePlatform(root, progress, data);
+    await new WindowsComponentUpdateEngine(root, windowsPlatform, windowsPlatform).RecoverPendingAsync();
+    var coordinator = new MaintenanceCoordinator(Path.Combine(data, "config", "maintenance-transaction.json"));
+    var pending = coordinator.ReadJournal();
+    if (!MaintenanceCoordinator.NeedsRecovery(pending)) return;
+
+    if (pending!.PlanId.StartsWith("component-update", StringComparison.Ordinal))
+    {
+        var engine = new ComponentUpdateEngine(root, new WindowsPlatform(root, data, progress), progress);
+        var journal = await coordinator.RunAsync(new MaintenancePlan("component-update-recovery", null,
+            [ new MaintenanceStage("recover-component-update", _ => engine.RecoverAsync()) ],
+            IsRecovery: true, RecoverablePlanIds: [pending.PlanId, "component-update-recovery"]));
+        if (journal.Status != MaintenanceStatus.Succeeded)
+            throw new RepairRequiredException(journal.RecoveryFailure ?? journal.Failure ?? "Web/API 组件更新恢复未完成。");
         return;
     }
-    if (!hasComponentJournal && !hasPendingComponentPlan) return;
 
-    var recoverablePlanIds = hasPendingComponentPlan
-        ? new[] { pending!.PlanId, "component-update-recovery" }.Distinct(StringComparer.Ordinal).ToArray()
-        : new[] { "component-update-recovery" };
-    var engine = new ComponentUpdateEngine(root, new WindowsPlatform(root, data, progress), progress);
-    var journal = await coordinator.RunAsync(new MaintenancePlan("component-update-recovery", null,
-        [ new MaintenanceStage("recover-component-update", _ => engine.RecoverAsync()) ],
-        IsRecovery: true, RecoverablePlanIds: recoverablePlanIds));
-    if (journal.Status != MaintenanceStatus.Succeeded)
-        throw new RepairRequiredException(journal.RecoveryFailure ?? journal.Failure ?? "Web/API 组件更新恢复未完成。");
+    if (pending.PlanId.StartsWith("windows-component-update-", StringComparison.Ordinal))
+    {
+        var platform = new WindowsComponentUpdatePlatform(root, progress, data);
+        var engine = new WindowsComponentUpdateEngine(root, platform, platform);
+        var plan = new MaintenancePlan("windows-component-recovery", null,
+            [ new MaintenanceStage("recover-windows-component", _ => engine.RecoverPendingAsync()) ],
+            IsRecovery: true, RecoverablePlanIds: [pending.PlanId, "windows-component-recovery"]);
+        var journal = await coordinator.RunAsync(plan);
+        if (journal.Status != MaintenanceStatus.Succeeded)
+            throw new RepairRequiredException(journal.RecoveryFailure ?? journal.Failure ?? "Windows 管理组件恢复未完成。");
+        return;
+    }
+
+    if (pending.PlanId == "updater-helper-replacement")
+    {
+        var journalDirectory = Path.Combine(root, "updater", "windows-component-transactions");
+        if (!Directory.Exists(journalDirectory)) throw new RepairRequiredException("Updater helper journal 目录不存在；请保留维护日志并手动修复。");
+        var updaterJournal = Directory.EnumerateFiles(journalDirectory, "transaction.json", SearchOption.AllDirectories)
+            .Select(path => (Path: path, Journal: JsonSerializer.Deserialize<WindowsComponentUpdateJournal>(File.ReadAllText(path), UpdatePackage.Json)))
+            .Where(item => item.Journal is { Component: "updater" })
+            .OrderByDescending(item => item.Journal!.UpdatedAt)
+            .FirstOrDefault();
+        if (updaterJournal.Path is null)
+            throw new RepairRequiredException("Updater 替换事务没有可恢复的终态 journal；请保留快照并进入维护修复。");
+        var recoveryPlan = new MaintenancePlan("updater-helper-replacement-recovery", null,
+            [ new MaintenanceStage("confirm-helper-replacement-terminal", _ =>
+                WindowsComponentUpdateEngine.RecoverUpdaterHelperJournalAsync(updaterJournal.Path, root)) ],
+            IsRecovery: true, RecoverablePlanIds: [pending.PlanId, "updater-helper-replacement-recovery"]);
+        var journal = await coordinator.RunAsync(recoveryPlan);
+        if (journal.Status != MaintenanceStatus.Succeeded)
+            throw new RepairRequiredException(journal.RecoveryFailure ?? journal.Failure ?? "Updater helper 维护恢复未完成。");
+        return;
+    }
+
+    if (pending.PlanId is NodeRuntimeOnlineUpdate.PlanId or "node-runtime-recovery")
+    {
+        var journal = await NodeRuntimeOnlineUpdate.RecoverAsync(coordinator, root, data, progress);
+        if (journal.Status != MaintenanceStatus.Succeeded)
+            throw new RepairRequiredException(journal.RecoveryFailure ?? journal.Failure ?? "Node.js runtime 恢复未完成。");
+        return;
+    }
 }
 
 static async Task InstallComponentsAsync(string root, string data, string packageRoot, UpdateTrust trust, IProgress<UpdateProgress> progress)
@@ -275,9 +347,9 @@ static ReleaseManifest ReadComponentManifest(ComponentUpdatePackage package, Upd
     return UpdatePackage.VerifyManifest(manifestBytes, signature, trust, currentVersion);
 }
 
-static void WriteComponentResult(string root, string operation) =>
+static void WriteComponentResult(string root, string operation, string? attemptId, string? transactionId = null) =>
     UpdatePackage.WriteAtomic(Path.Combine(root, "updater", "result.json"),
-        new { ok = true, exitCode = 0, operation, time = DateTimeOffset.Now });
+        new { ok = true, exitCode = 0, operation, attemptId, transactionId, time = DateTimeOffset.Now });
 static Task RecoverClientUpdateAsync(string root, IProgress<UpdateProgress> progress, int? parentProcessId, string? attemptId)
 {
     var engine = new ClientUpdateEngine(root, progress);

@@ -136,7 +136,8 @@ public sealed class ComponentUpdateWindowModel : INotifyPropertyChanged
         string? apiVersion,
         string? nodeRuntimeVersion,
         IEnumerable<ComponentUpdateRowModel> components,
-        UpdateChannel channel = UpdateChannel.Stable)
+        UpdateChannel channel = UpdateChannel.Stable,
+        IReadOnlyDictionary<string, string?>? managementVersions = null)
     {
         this.channel = channel;
         Versions = new ObservableCollection<ComponentVersionSummary>
@@ -144,6 +145,9 @@ public sealed class ComponentUpdateWindowModel : INotifyPropertyChanged
             new("control-center", "Windows 控制中心", controlCenterVersion),
             new("web", "Web", webVersion),
             new("api", "API / Novora 服务端", apiVersion),
+            new("launcher", "Launcher", managementVersions?.GetValueOrDefault("launcher")),
+            new("service-host", "ServiceHost", managementVersions?.GetValueOrDefault("service-host")),
+            new("updater", "Updater", managementVersions?.GetValueOrDefault("updater")),
             new("node-runtime", "Node.js runtime", nodeRuntimeVersion)
         };
         Channels = new ObservableCollection<UpdateChannelOption>

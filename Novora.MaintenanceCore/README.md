@@ -6,6 +6,8 @@
 
 - Complete setup keeps separate fresh-install and existing-install plans. The existing-install plan uses the durable Windows install snapshot and service recovery scripts, preserving PostgreSQL.
 - Online client and application updates and application recovery wrap their existing `UpdateEngine` work in coordinator plans.
+- Web/API component updates, Windows management-component updates, and Node.js runtime updates each enter through their own plans. Windows management files use a signed per-file package and durable snapshots; ServiceHost returns to its prior running state, and Updater replacement is handed to `NovoraUpdateHelper.exe`, which waits for the parent process and takes the same global coordinator lock before replacing files. Node.js runtime uses versioned directories and an active pointer; interrupted runtime deployment restores the prior pointer and service state.
+- When a Web/API release requires a specific control-center version, the UI can run both compatible updates in order and reports a partial commit if the second plan fails. The two updates still have separate coordinator journals; there is no durable combination journal to resume the second step after a power loss.
 - Managed-file repair calls `repair-install.ps1`; an interrupted repair is rolled back before another repair starts.
 - Uninstall is forward-recoverable. The default plan preserves data; the explicit full-delete plan removes the data directory only after the other cleanup steps succeed. Its journal is outside that directory and is removed after successful completion.
 

@@ -27,11 +27,11 @@ if ($UpdateTrustFile) {
   $trust = $updateTrustText | ConvertFrom-Json
   if ($trust.repository -ne 'PikaNova/Novora' -or -not $trust.publicKeyPem -or $trust.publicKeyPem -notmatch 'BEGIN PUBLIC KEY') { throw '更新信任配置必须包含 PikaNova/Novora repository 和公钥。' }
   $authorUri = $null
-  $authorHosts = @('update.pikachu2026.space', 'telemetry.pikachu2026.space')
+  $authorHosts = @('update.novorahub.top', 'telemetry.novorahub.top')
   if (-not $trust.authorBaseUrl -or -not [Uri]::TryCreate([string]$trust.authorBaseUrl, [UriKind]::Absolute, [ref]$authorUri) -or
       $authorUri.Scheme -ne 'https' -or $authorHosts -notcontains $authorUri.Host -or $authorUri.Port -ne 443 -or
       $authorUri.AbsolutePath -ne '/' -or $authorUri.UserInfo -or $authorUri.Query -or $authorUri.Fragment) {
-    throw '作者端更新地址必须是 https://update.pikachu2026.space/（兼容 https://telemetry.pikachu2026.space/），且不能包含凭据、额外路径、查询参数或片段。'
+    throw '作者端更新地址必须是 https://update.novorahub.top/（兼容 https://telemetry.novorahub.top/），且不能包含凭据、额外路径、查询参数或片段。'
   }
 
 }
@@ -100,6 +100,10 @@ if ($LASTEXITCODE -ne 0) { throw "Publishing Windows payload failed." }
 $updaterProject = Join-Path $scriptRoot 'Novora.Updater\Novora.Updater.csproj'
 dotnet publish $updaterProject -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$stage\updater"
 if ($LASTEXITCODE -ne 0) { throw 'Publishing Windows updater failed.' }
+$updateHelperProject = Join-Path $scriptRoot 'Novora.UpdateHelper\Novora.UpdateHelper.csproj'
+dotnet publish $updateHelperProject -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$stage\updater"
+if ($LASTEXITCODE -ne 0) { throw 'Publishing Windows update helper failed.' }
+if (-not (Test-Path -LiteralPath "$stage\updater\NovoraUpdateHelper.exe")) { throw 'Published Windows update helper is missing.' }
 if ($updateTrustText) { [IO.File]::WriteAllText((Join-Path $stage 'updater\trust.json'), $updateTrustText, (New-Object Text.UTF8Encoding($false))) }
 
 New-Item -ItemType Directory -Force -Path "$stage\assets\icons" | Out-Null

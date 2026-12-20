@@ -47,7 +47,7 @@
         <Border Grid.Row="0" Padding="28,22,28,18" BorderBrush="{DynamicResource BorderWeak}" BorderThickness="0,0,0,1">
             <StackPanel>
                 <TextBlock Text="Novora 更新" FontSize="24" FontWeight="SemiBold" />
-                <TextBlock Text="查看各组件版本，选择更新方式并安排安装。" Style="{StaticResource BodyText}" Margin="0,5,0,16" />
+                <TextBlock Text="查看各组件当前版本、可用更新和维护结果。" Style="{StaticResource BodyText}" Margin="0,5,0,16" />
                 <ItemsControl ItemsSource="{Binding Versions}">
                     <ItemsControl.ItemsPanel>
                         <ItemsPanelTemplate><UniformGrid Columns="4" /></ItemsPanelTemplate>
@@ -88,8 +88,8 @@
                             <TextBlock Text="更新策略" Style="{StaticResource SectionTitle}" Margin="0,20,0,8" />
                             <Border Background="{DynamicResource AccentSoft}" CornerRadius="6" Padding="12">
                                 <StackPanel>
-                                    <TextBlock Text="智能选择" FontSize="14" FontWeight="SemiBold" />
-                                    <TextBlock Text="根据所选组件和可用更新包决定部署方式；当前没有差分包时使用全量部署。"
+                                    <TextBlock Text="全量部署" FontSize="14" FontWeight="SemiBold" />
+                                    <TextBlock Text="当前发布使用已签名完整组件包；差分包发布后才会显示增量部署选项。"
                                                Style="{StaticResource BodyText}" Margin="0,5,0,0" />
                                 </StackPanel>
                             </Border>
@@ -182,7 +182,7 @@
                 <TextBlock Text="安装将由维护事务执行；此窗口只收集安装意图并展示传入状态。"
                            Style="{StaticResource BodyText}" VerticalAlignment="Center" DockPanel.Dock="Left" />
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" DockPanel.Dock="Right">
-                    <Button Content="稍后安装" Style="{StaticResource SecondaryButton}" Margin="0,0,10,0"
+                    <Button Content="关闭" Style="{StaticResource SecondaryButton}" Margin="0,0,10,0"
                             Click="Later_Click" />
                     <Button Content="立即更新" Style="{StaticResource PrimaryButton}" Click="Install_Click" />
                 </StackPanel>

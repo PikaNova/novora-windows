@@ -26,7 +26,13 @@ public sealed record UpdateInvocation(
     string? StartupPath = null,
     bool PurgeData = false,
     bool InstallComponents = false,
-    string? ComponentPackageRoot = null)
+    string? ComponentPackageRoot = null,
+    bool InstallReleaseComponent = false,
+    string? ReleaseComponent = null,
+    string? ComponentArtifactPath = null,
+    int? ComponentParentProcessId = null,
+    string? ComponentTargetVersion = null,
+    string? ComponentChannel = null)
 {
     public static string? TryGetAttemptId(string[] args)
     {
@@ -39,6 +45,8 @@ public sealed record UpdateInvocation(
     {
         if (args.Length > 0 && args[0] == "--install-components")
             return ParseComponentInstall(args);
+        if (args.Length > 0 && args[0] == "--install-release-component")
+            return ParseReleaseComponentInstall(args);
         if (args.Length > 0 && args[0] == "--offline-full-install")
             return ParseOfflineFullInstall(args);
         if (args.Length > 0 && args[0] == "--offline-repair")
@@ -80,10 +88,48 @@ public sealed record UpdateInvocation(
 
     private static UpdateInvocation ParseComponentInstall(string[] args)
     {
-        if (args.Length != 3 || args[1] != "--component-package-root" || string.IsNullOrWhiteSpace(args[2]))
-            throw new ArgumentException("组件更新参数无效；用法：--install-components --component-package-root <dir>。");
-        return new(false, false, false, false, null, null, null, "offline", null, null, null, null,
+        if (args.Length is not (3 or 5) || args[1] != "--component-package-root" || string.IsNullOrWhiteSpace(args[2]) ||
+            args.Length == 5 && args[3] != "--attempt-id")
+            throw new ArgumentException("组件更新参数无效；用法：--install-components --component-package-root <dir> [--attempt-id <guid>]。");
+        var attempt = args.Length == 5 ? args[4] : null;
+        if (attempt is not null && (!Guid.TryParseExact(attempt, "D", out var id) || id == Guid.Empty))
+            throw new ArgumentException("组件更新 attempt ID 无效。");
+        return new(false, false, false, false, null, null, attempt, "offline", null, null, null, null,
             InstallComponents: true, ComponentPackageRoot: Path.GetFullPath(args[2]));
+    }
+    private static UpdateInvocation ParseReleaseComponentInstall(string[] args)
+    {
+        if ((args.Length - 1) % 2 != 0) throw new ArgumentException("在线组件更新参数无效。");
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (var i = 1; i < args.Length; i += 2)
+            if (!values.TryAdd(args[i], args[i + 1])) throw new ArgumentException("在线组件更新参数重复。");
+        if (values.Keys.Any(key => key is not ("--component" or "--artifact" or "--channel" or "--parent-pid" or "--version" or "--attempt-id")))
+            throw new ArgumentException("在线组件更新参数无效。");
+        string Required(string key) => values.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value)
+            ? value : throw new ArgumentException("在线组件更新缺少参数：" + key);
+        var component = Required("--component");
+        var channel = Required("--channel");
+        var targetVersion = Required("--version");
+        var attempt = values.TryGetValue("--attempt-id", out var attemptValue) && !string.IsNullOrWhiteSpace(attemptValue) ? attemptValue : null;
+        if (attempt is not null && (!Guid.TryParseExact(attempt, "D", out var attemptId) || attemptId == Guid.Empty))
+            throw new ArgumentException("组件更新 attempt ID 无效。");
+        if (!System.Text.RegularExpressions.Regex.IsMatch(targetVersion, @"^\d+\.\d+\.\d+$"))
+            throw new ArgumentException("在线组件目标版本无效。");
+        var artifact = values.TryGetValue("--artifact", out var artifactValue) && !string.IsNullOrWhiteSpace(artifactValue)
+            ? Path.GetFullPath(artifactValue) : null;
+        int? parentPid = null;
+        if (values.TryGetValue("--parent-pid", out var rawPid))
+        {
+            if (!int.TryParse(rawPid, out var pid) || pid <= 0) throw new ArgumentException("在线组件更新父进程参数无效。");
+            parentPid = pid;
+        }
+        if (component is not ("control-center" or "launcher" or "service-host" or "updater" or "node-runtime") ||
+            channel is not ("stable" or "beta") || component != "node-runtime" && artifact is null ||
+            (component is "control-center" or "launcher") && parentPid is null)
+            throw new ArgumentException("在线组件更新参数无效或缺少控制中心进程 PID。");
+        return new(false, false, false, false, null, null, attempt, "offline", null, null, null, null,
+            InstallReleaseComponent: true, ReleaseComponent: component, ComponentArtifactPath: artifact,
+            ComponentParentProcessId: parentPid, ComponentTargetVersion: targetVersion, ComponentChannel: channel);
     }
     private static UpdateInvocation ParseOfflineRepair(string[] args)
     {

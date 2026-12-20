@@ -24,7 +24,7 @@ static class UpdateContractTests
 
     public static async Task RunAsync(ReleaseManifest manifest, byte[] bytes, byte[] signature, RSA rsa, string root)
     {
-        var trust = new UpdateTrust("PikaNova/Novora", rsa.ExportSubjectPublicKeyInfoPem(), "https://update.pikachu2026.space");
+        var trust = new UpdateTrust("PikaNova/Novora", rsa.ExportSubjectPublicKeyInfoPem(), "https://update.novorahub.top");
         UpdatePackage.ValidateTrust(trust with { GithubMirrors = [new GitHubMirror("test-mirror", "https://mirror.example/{url}")] });
         Check(UpdatePackage.GetGitHubMirrors(trust).Count == UpdatePackage.DefaultGitHubMirrors.Count,
             "Default GitHub mirror list remains available when trust config omits overrides");
@@ -100,7 +100,7 @@ static class UpdateContractTests
         using (var handler = new RecordingHandler(_ => Json(empty)))
         using (var client = new UpdateClient(handler))
         {
-            var legacyTrust = trust with { AuthorBaseUrl = "https://telemetry.pikachu2026.space" };
+            var legacyTrust = trust with { AuthorBaseUrl = "https://telemetry.novorahub.top" };
             var legacy = await client.CheckAsync(legacyTrust, "2.8.1", default);
             Check(!legacy.Available && handler.Requests.Count == 1 &&
                 handler.Requests[0].Url == UpdatePackage.AuthorManifestUri(legacyTrust.AuthorBaseUrl).AbsoluteUri,
@@ -166,7 +166,7 @@ static class UpdateContractTests
         using (var client = new UpdateClient(handler))
             await Reject(async () => { await client.CheckAsync(trust, "2.8.1", default); }, "GitHub fallback rejects tag mismatch");
 
-        foreach (var address in new[] { "http://update.pikachu2026.space", "https://update.pikachu2026.space:444/", "https://update.pikachu2026.space/api/", "https://update.pikachu2026.space/?x=1", "https://update.pikachu2026.space/#fragment", "https://user@update.pikachu2026.space", "https://update.pikachu2026.space.evil.example", "https://attacker.example", "" })
+        foreach (var address in new[] { "http://update.novorahub.top", "https://update.novorahub.top:444/", "https://update.novorahub.top/api/", "https://update.novorahub.top/?x=1", "https://update.novorahub.top/#fragment", "https://user@update.novorahub.top", "https://update.novorahub.top.evil.example", "https://attacker.example", "" })
         {
             using var handler = new RecordingHandler(_ => Json(empty)); using var client = new UpdateClient(handler);
             await Reject(async () => { await client.CheckAsync(trust with { AuthorBaseUrl = address }, "2.8.1", default); }, "Untrusted author address denied");

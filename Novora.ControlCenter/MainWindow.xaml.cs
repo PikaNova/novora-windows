@@ -889,7 +889,7 @@ public partial class MainWindow : Window
             var process = Process.Start(new ProcessStartInfo
             {
                 FileName = updaterPath,
-                Arguments = "--component-ui",
+                Arguments = $"--component-ui --parent-pid {Environment.ProcessId}",
                 WorkingDirectory = Path.GetDirectoryName(updaterPath)!,
                 UseShellExecute = false
             });

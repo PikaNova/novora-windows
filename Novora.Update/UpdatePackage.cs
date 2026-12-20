@@ -22,8 +22,8 @@ public static class UpdatePackage
 {
     public const string UpdaterVersion = "1.1.0";
     public const long MaximumPackageBytes = 1024L * 1024 * 1024;
-    public const string AuthorHost = "update.pikachu2026.space";
-    public const string LegacyAuthorHost = "telemetry.pikachu2026.space";
+    public const string AuthorHost = "update.novorahub.top";
+    public const string LegacyAuthorHost = "telemetry.novorahub.top";
     public const string ServerPayload = "server";
     public const string WebPayload = "web";
     public const string ApiPayload = "api";

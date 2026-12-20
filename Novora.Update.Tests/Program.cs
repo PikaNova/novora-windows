@@ -44,6 +44,24 @@ foreach (var sql in new[] { "\\echo unsafe", "BEGIN; SELECT 1;", "COMMIT;", "ROL
     await Reject(() => Sync(() => UpdatePackage.ValidateMigrationSql(sql)), "Unsafe migration rejected: " + sql.Split(' ')[0]);
 UpdatePackage.ValidateMigrationSql("SELECT 'COMMIT; \\copy'; -- BEGIN\nSELECT 1;");
 Check(true, "Migration validator ignores transaction words in strings and comments");
+var runtimeInvocation = UpdateInvocation.Parse(["--install-release-component", "--component", "node-runtime", "--channel", "stable", "--version", "24.18.0"]);
+Check(runtimeInvocation.InstallReleaseComponent && runtimeInvocation.ReleaseComponent == "node-runtime" && runtimeInvocation.ComponentChannel == "stable" && runtimeInvocation.ComponentArtifactPath is null && runtimeInvocation.ComponentTargetVersion == "24.18.0",
+    "Node runtime online update accepts signed-channel dispatch without a client-supplied artifact");
+var componentAttemptId = Guid.NewGuid().ToString("D");
+var componentAttemptInvocation = UpdateInvocation.Parse(["--install-components", "--component-package-root", Path.GetTempPath(), "--attempt-id", componentAttemptId]);
+Check(componentAttemptInvocation.InstallComponents && componentAttemptInvocation.AttemptId == componentAttemptId,
+    "Offline component worker preserves its attempt ID");
+var controlCenterInvocation = UpdateInvocation.Parse(["--install-release-component", "--component", "control-center", "--channel", "beta", "--artifact", Path.Combine(Path.GetTempPath(), "control-center.zip"), "--version", "2.8.6", "--parent-pid", "123", "--attempt-id", componentAttemptId]);
+Check(controlCenterInvocation.AttemptId == componentAttemptId,
+    "Online component worker preserves its attempt ID");
+Check(controlCenterInvocation.InstallReleaseComponent && controlCenterInvocation.ReleaseComponent == "control-center" && controlCenterInvocation.ComponentParentProcessId == 123,
+    "Windows component update requires and preserves control-center process handoff");
+try
+{
+    _ = UpdateInvocation.Parse(["--install-release-component", "--component", "control-center", "--channel", "stable", "--artifact", "cc.zip", "--version", "2.8.6"]);
+    throw new Exception("FAIL: control-center update accepted missing process handoff");
+}
+catch (ArgumentException) { Check(true, "Control-center update rejects missing process handoff"); }
 var clientInvocation = UpdateInvocation.Parse(new[] { "--recover-client" });
 Check(clientInvocation.RecoverClient && !clientInvocation.Recover && !clientInvocation.Client && clientInvocation.Directory is null,
     "Client recovery uses an independent updater command");
@@ -124,7 +142,61 @@ if (args is ["--database", var runtimeRoot, var databaseData])
 var testRoot = Path.Combine(Path.GetTempPath(), "novora-updates-tests-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(testRoot);
 using var rsa = RSA.Create(2048); // Disposable test key; never a production signing key.
-var trust = new UpdateTrust("PikaNova/Novora", rsa.ExportSubjectPublicKeyInfoPem());
+var trust = new UpdateTrust("PikaNova/Novora", rsa.ExportSubjectPublicKeyInfoPem(), "https://update.novorahub.top");
+var signedComponentRoot = Path.Combine(testRoot, "signed-component-version-check");
+var signedComponentTarget = Path.Combine(signedComponentRoot, "service");
+Directory.CreateDirectory(signedComponentTarget);
+var componentArtifact = Path.Combine(testRoot, "service-host-package.zip");
+var componentBytes = System.Text.Encoding.UTF8.GetBytes("service-host-payload");
+var componentManifest = new WindowsComponentPayloadManifest(1, "service-host", "2.8.6", "win-x64",
+    [new WindowsComponentPayloadFile("NovoraServiceHost.exe", componentBytes.Length, Convert.ToHexString(SHA256.HashData(componentBytes)))], ["LegacyService.dll"]);
+var componentManifestBytes = JsonSerializer.SerializeToUtf8Bytes(componentManifest, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+using (var archive = ZipFile.Open(componentArtifact, ZipArchiveMode.Create))
+{
+    using (var output = archive.CreateEntry("manifest.json").Open()) output.Write(componentManifestBytes);
+    using (var output = archive.CreateEntry("manifest.sig").Open()) output.Write(rsa.SignData(componentManifestBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+    using (var output = archive.CreateEntry("files/NovoraServiceHost.exe").Open()) output.Write(componentBytes);
+}
+var managedFilePlatform = new FakeWindowsComponentPlatform();
+var componentEngine = new WindowsComponentUpdateEngine(signedComponentRoot, managedFilePlatform);
+await Reject(() => componentEngine.InstallAsync("service-host", signedComponentTarget, componentArtifact, trust,
+    "Novora", expectedVersion: "2.8.7"), "Windows component package version must match signed release envelope");
+Check(!File.Exists(Path.Combine(signedComponentTarget, "NovoraServiceHost.exe")) && managedFilePlatform.Calls.Count == 0,
+    "Mismatched Windows component package is rejected before service or file changes");
+var retiredComponentFile = Path.Combine(signedComponentTarget, "LegacyService.dll");
+await File.WriteAllTextAsync(retiredComponentFile, "previous component file");
+var signedComponentInstall = await componentEngine.InstallAsync("service-host", signedComponentTarget, componentArtifact, trust,
+    "Novora", expectedVersion: "2.8.6");
+Check(signedComponentInstall.Status == "Succeeded" && !File.Exists(retiredComponentFile) &&
+    await File.ReadAllTextAsync(Path.Combine(signedComponentTarget, "NovoraServiceHost.exe")) == "service-host-payload",
+    "Signed component deployment removes explicitly retired managed files");
+await File.WriteAllTextAsync(retiredComponentFile, "previous component file");
+var rollbackComponentPlatform = new FakeWindowsComponentPlatform { ServiceWasRunning = true, FailNextHealth = true };
+var rollbackComponentEngine = new WindowsComponentUpdateEngine(signedComponentRoot, rollbackComponentPlatform);
+await Reject(() => rollbackComponentEngine.InstallAsync("service-host", signedComponentTarget, componentArtifact, trust,
+    "Novora", expectedVersion: "2.8.6"), "Component health failure is reported after deployment");
+Check(await File.ReadAllTextAsync(retiredComponentFile) == "previous component file",
+    "Component rollback restores files removed by the failed deployment");
+var updaterRecoveryRoot = Path.Combine(testRoot, "updater-helper-recovery");
+var updaterTransactionId = Guid.NewGuid().ToString("N");
+var updaterTransactionRoot = Path.Combine(updaterRecoveryRoot, "updater", "windows-component-transactions", updaterTransactionId);
+var updaterTargetRoot = Path.Combine(updaterRecoveryRoot, "updater");
+var updaterSnapshotRoot = Path.Combine(updaterTransactionRoot, "snapshot");
+var updaterExecutable = Path.Combine(updaterTargetRoot, "NovoraUpdater.exe");
+var updaterBackup = Path.Combine(updaterSnapshotRoot, "NovoraUpdater.exe");
+Directory.CreateDirectory(updaterSnapshotRoot);
+await File.WriteAllTextAsync(updaterExecutable, "partially-deployed-updater");
+await File.WriteAllTextAsync(updaterBackup, "previous-updater");
+var updaterJournalPath = Path.Combine(updaterTransactionRoot, "transaction.json");
+var updaterRecoveryJournal = new WindowsComponentUpdateJournal(2, updaterTransactionId, "updater", "1.1.1", "helper-deploying",
+    updaterTargetRoot, updaterTransactionRoot, false, null, null,
+    [new WindowsComponentFileSnapshot("NovoraUpdater.exe", true, updaterBackup)], null, DateTimeOffset.UtcNow,
+    [new WindowsComponentPayloadFile("NovoraUpdater.exe", 1, new string('A', 64))]);
+await File.WriteAllTextAsync(updaterJournalPath, JsonSerializer.Serialize(updaterRecoveryJournal, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+await WindowsComponentUpdateEngine.RecoverUpdaterHelperJournalAsync(updaterJournalPath, updaterRecoveryRoot);
+var recoveredUpdaterJournal = JsonSerializer.Deserialize<WindowsComponentUpdateJournal>(await File.ReadAllTextAsync(updaterJournalPath), new JsonSerializerOptions(JsonSerializerDefaults.Web));
+Check(await File.ReadAllTextAsync(updaterExecutable) == "previous-updater" && recoveredUpdaterJournal?.Phase == "rolled-back",
+    "Interrupted Updater helper recovery restores the prior executable and writes a terminal journal");
 
 (string Source, ReleaseManifest Manifest, byte[] Bytes, byte[] Signature) Fixture(string name, Action<ZipArchive>? add = null)
 {
@@ -443,4 +515,16 @@ sealed class DownloadHandler(byte[] bytes) : HttpMessageHandler
         if (RangeStart is not null) response.Content.Headers.ContentRange = new System.Net.Http.Headers.ContentRangeHeaderValue(start, bytes.Length - 1, bytes.Length);
         return Task.FromResult(response);
     }
+}
+
+sealed class FakeWindowsComponentPlatform : IWindowsComponentUpdatePlatform
+{
+    public List<string> Calls { get; } = [];
+    public bool ServiceWasRunning { get; init; }
+    public bool FailNextHealth { get; set; }
+    public Task<bool> IsServiceRunningAsync(string serviceName, CancellationToken token) { Calls.Add("service-state"); return Task.FromResult(ServiceWasRunning); }
+    public Task StopServiceAsync(string serviceName, CancellationToken token) { Calls.Add("stop"); return Task.CompletedTask; }
+    public Task StartServiceAsync(string serviceName, CancellationToken token) { Calls.Add("start"); return Task.CompletedTask; }
+    public Task<bool> WaitForServiceHealthyAsync(string serviceName, TimeSpan timeout, CancellationToken token) { Calls.Add("health"); if (FailNextHealth) { FailNextHealth = false; return Task.FromResult(false); } return Task.FromResult(true); }
+    public Task WaitForParentClosedAsync(int processId, CancellationToken token) { Calls.Add("wait-parent"); return Task.CompletedTask; }
 }

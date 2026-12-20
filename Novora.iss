@@ -27,6 +27,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 Uninstallable=yes
+SetupLogging=yes
 SetupIconFile=Assets\favicon.ico
 UninstallDisplayIcon={app}\favicon.ico
 
@@ -296,13 +297,27 @@ procedure DeinitializeSetup;
 var
   ResultCode: Integer;
   Parameters: String;
+  SetupLogPath, PersistedLogPath: String;
 begin
+  SetupLogPath := ExpandConstant('{log}');
+  if (SetupLogPath <> '') and FileExists(SetupLogPath) then begin
+    if ForceDirectories(ExpandConstant('{commonappdata}\Novora\logs')) then begin
+      PersistedLogPath := ExpandConstant('{commonappdata}\Novora\logs\inno-setup-') + GetDateTimeString('yyyymmdd-hhnnss', '-', ':') + '.log';
+      if FileCopy(SetupLogPath, PersistedLogPath, False) then
+        Log('Novora diagnostic: persisted Inno setup log to ' + PersistedLogPath)
+      else
+        Log('Novora diagnostic: could not persist Inno setup log from ' + SetupLogPath);
+    end else
+      Log('Novora diagnostic: could not create ProgramData log directory.');
+  end;
   if not LaunchScheduled then exit;
   ExtractTemporaryFile('launch-setup.ps1');
   if not ForceDirectories(StagingRoot) or not FileCopy(ExpandConstant('{tmp}\launch-setup.ps1'), StagingRoot + '\launch-setup.ps1', False) then begin
+    Log('Novora handoff failed: could not copy launch-setup.ps1 into staging.');
     SuppressibleMsgBox('无法保存安装续跑文件，完整安装载荷已保留。请重新运行安装器。', mbError, MB_OK, IDOK);
     exit;
   end;
+  Log('Novora handoff: prepared staged launcher for version {#AppVersion}; kind=' + InstallKind + '; mode=' + GetLaunchSetupMode('') + '.');
   Parameters := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\launch-setup.ps1') +
     '" -InstallRoot "' + ExpandConstant('{app}') + '" -StagingRoot "' + StagingRoot +
     '" -DataRoot "' + ExpandConstant('{commonappdata}\Novora') + '" -Version "{#AppVersion}" -InstallKind "' + InstallKind +
@@ -315,8 +330,16 @@ begin
       StagingRoot + '\launch-setup.ps1" -InstallRoot "' + ExpandConstant('{app}') + '" -StagingRoot "' + StagingRoot +
       '" -DataRoot "' + ExpandConstant('{commonappdata}\Novora') + '" -Version "{#AppVersion}" -InstallKind "' + InstallKind +
       '" -Mode "' + GetLaunchSetupMode('') + '" -Continue');
-  end else
-    Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Parameters, '', SW_HIDE, ewNoWait, ResultCode);
+    Log('Novora handoff: scheduled RunOnce continuation after Windows restart.');
+  end else begin
+    Log('Novora handoff: starting PowerShell launcher; parameters=' + Parameters);
+    if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Parameters, '', SW_HIDE, ewNoWait, ResultCode) then
+      Log('Novora handoff: PowerShell launcher started; Exec result=' + IntToStr(ResultCode) + '.')
+    else begin
+      Log('Novora handoff failed: Exec could not start PowerShell; result=' + IntToStr(ResultCode) + '.');
+      SuppressibleMsgBox('安装文件已暂存，但未能启动安装后续处理。请保留安装目录和诊断日志，并重新运行安装器。', mbError, MB_OK, IDOK);
+    end;
+  end;
 end;
 
 function InitializeUninstall: Boolean;
