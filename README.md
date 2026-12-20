@@ -18,7 +18,7 @@ The complete packaging, signing, release and troubleshooting flow is in [docs/PA
 
 ### GitHub test builds
 
-Run the **Build Windows test installer** workflow manually to package the latest `PikaNova/Novora-future` `main` (or another ref) on a GitHub Windows runner. The installer and `build-info.json` are uploaded as a workflow artifact for 14 days; this workflow does not create releases or sign production updates. It needs a `NOVORA_SOURCE_TOKEN` repository secret: a fine-grained PAT with `Contents: Read` on `PikaNova/Novora-future`.
+Run the **Build Windows test installer** workflow manually to package the latest `PikaNova/Novora-future` `main` (or another ref) on a GitHub Windows runner. The installer and `build-info.json` are uploaded as a workflow artifact for 14 days. The `windows-release` environment must provide `NOVORA_SOURCE_TOKEN` (a fine-grained PAT with `Contents: Read` on `PikaNova/Novora-future`) and `NOVORA_UPDATE_SIGNING_KEY_PEM` (the private PEM used to sign update assets). The workflow derives only the public key, injects `updater/trust.json` into the installer, and never includes the private key in the artifact; it does not sign production updates.
 
 ## Windows Installer
 

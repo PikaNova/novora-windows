@@ -44,6 +44,8 @@ $env:NOVORA_SOURCE_ROOT = 'G:/Documents/Codex/Novora-Develop/Novora-development/
 | `-PostgresVersion` | 打包的 PostgreSQL 版本，默认 `16.10` |
 | `-UpdateTrustFile <trust.json>` | 注入更新公钥信任配置；不传则更新通道保持关闭 |
 
+GitHub Actions 的测试安装包使用 `windows-release` environment 中的 `NOVORA_UPDATE_SIGNING_KEY_PEM`。Action 在 runner 内从该私钥派生公钥，生成临时 `trust.json` 并传给 `-UpdateTrustFile`；安装包只包含公钥信任配置，私钥不会写入 payload 或 artifact。缺少密钥、密钥格式错误或信任配置校验失败时，打包直接失败。
+
 `build.ps1` 依次完成：
 
 1. 从 `-SourceRoot` 读取 `package.json` 版本，校验 `major.minor.patch`。

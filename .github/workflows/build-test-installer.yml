@@ -20,6 +20,7 @@ jobs:
   build:
     name: Build installer from ${{ inputs.source_ref }}
     runs-on: windows-latest
+    environment: windows-release
     timeout-minutes: 60
     steps:
       - name: Check out Windows repository
@@ -79,11 +80,33 @@ jobs:
           "commit=$commit" >> $env:GITHUB_OUTPUT
           Write-Host "Building Novora $version ($commit) from ${{ inputs.source_ref }}"
 
-      - name: Build test installer
+      - name: Build test installer with update trust
         shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.NOVORA_UPDATE_SIGNING_KEY_PEM }}
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:UPDATE_SIGNING_KEY)) {
+            throw 'Configure NOVORA_UPDATE_SIGNING_KEY_PEM in windows-release before building an installer'
+          }
           $source = (Resolve-Path novora-source).Path
-          ./build.ps1 -SourceRoot $source
+          $trustFile = Join-Path $env:RUNNER_TEMP 'novora-updater-trust.json'
+          $rsa = [System.Security.Cryptography.RSA]::Create()
+          try {
+            $rsa.ImportFromPem($env:UPDATE_SIGNING_KEY)
+            $publicKey = $rsa.ExportSubjectPublicKeyInfoPem()
+            $trust = [ordered]@{
+              repository = 'PikaNova/Novora'
+              authorBaseUrl = 'https://update.novorahub.top/'
+              publicKeyPem = $publicKey
+            }
+            $trust | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $trustFile -Encoding utf8
+            $env:UPDATE_SIGNING_KEY = ''
+            ./build.ps1 -SourceRoot $source -UpdateTrustFile $trustFile
+            if ($LASTEXITCODE -ne 0) { throw 'Windows installer build failed.' }
+          } finally {
+            $rsa.Dispose()
+            if (Test-Path -LiteralPath $trustFile) { Remove-Item -LiteralPath $trustFile -Force }
+          }
 
       - name: Show build info
         shell: pwsh
