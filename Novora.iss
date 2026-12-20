@@ -233,12 +233,9 @@ begin
       exit;
     end;
   end;
-  if not RunNovoraClientShutdown(False, ResultCode) or (ResultCode <> 0) then begin
-    Log('Novora preflight: could not close running client processes; result=' + IntToStr(ResultCode) + '.');
-    Result := False;
-    exit;
-  end;
-  Log('Novora preflight: running Novora client processes closed before staging.');
+  { The Novora installation window must be visible before the old clients are closed.
+    The full-install worker closes them after the window has started. }
+  Log('Novora preflight: running Novora client processes will be closed by the full-install worker after its window starts.');
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -388,11 +385,11 @@ begin
       '" -Mode "' + GetLaunchSetupMode('') + '" -Continue');
     Log('Novora handoff: scheduled RunOnce continuation after Windows restart.');
   end else begin
-    Log('Novora handoff: starting PowerShell launcher; parameters=' + Parameters);
-    if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Parameters, '', SW_HIDE, ewNoWait, ResultCode) then
+    Log('Novora handoff: starting original-user PowerShell launcher; parameters=' + Parameters);
+    if ExecAsOriginalUser(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Parameters, '', SW_HIDE, ewNoWait, ResultCode) then
       Log('Novora handoff: PowerShell launcher started; Exec result=' + IntToStr(ResultCode) + '.')
     else begin
-      Log('Novora handoff failed: Exec could not start PowerShell; result=' + IntToStr(ResultCode) + '.');
+      Log('Novora handoff failed: ExecAsOriginalUser could not start PowerShell; result=' + IntToStr(ResultCode) + '.');
       SuppressibleMsgBox('安装文件已暂存，但未能启动安装后续处理。请保留安装目录和诊断日志，并重新运行安装器。', mbError, MB_OK, IDOK);
     end;
   end;

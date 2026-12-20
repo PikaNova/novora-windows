@@ -82,33 +82,22 @@ try {
       $setup.Dispose()
     } catch [ArgumentException] { Write-InstallTrace ('event=setup-already-exited setupPid={0}' -f $SetupProcessId) }
   }
-
   $script:InstallPhase = 'validate-updater'
   $updater = Join-Path $stagePath 'updater\NovoraUpdater.exe'
   if (-not (Test-Path -LiteralPath $updater -PathType Leaf)) { throw "暂存安装包缺少更新程序：$updater" }
   Write-InstallTrace ('event=updater-found path={0} length={1}' -f $updater,(Get-Item -LiteralPath $updater).Length)
-  $arguments = @('--offline-full-install', '--install-root', $installPath, '--data-root', [IO.Path]::GetFullPath($DataRoot),
+
+  # The WPF window runs in the original interactive user session. It owns the
+  # elevated offline worker and remains visible until success, rollback, or failure.
+  $uiArguments = @('--full-install-ui', '--install-root', $installPath, '--data-root', [IO.Path]::GetFullPath($DataRoot),
     '--staging-root', $stagePath, '--version', $Version, '--install-kind', $InstallKind)
-  if ($Silent) { $arguments += @('--silent', 'true') }
-  $argumentLine = ($arguments | ForEach-Object { Quote-WindowsArgument ([string]$_) }) -join ' '
-  $identity = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-  $script:InstallPhase = 'start-updater'
-  Write-InstallTrace ('event=updater-starting elevated={0} version={1} kind={2}' -f $identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator),$Version,$InstallKind)
-  if ($identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $process = Start-Process -FilePath $updater -ArgumentList $argumentLine -WorkingDirectory $stagePath -PassThru -Wait
-  } else {
-    $process = Start-Process -FilePath $updater -ArgumentList $argumentLine -WorkingDirectory $stagePath -Verb RunAs -PassThru -Wait
-  }
-  Write-InstallTrace ('event=updater-exited updaterPid={0} exitCode={1}' -f $process.Id,$process.ExitCode)
-  if ($process.ExitCode -ne 0) { throw "完整安装事务失败（退出码 $($process.ExitCode)）。暂存与恢复材料已保留；请查看 ProgramData\Novora\logs 后重试。" }
-
-  $script:InstallPhase = 'verify-updater-result'
-  $resultPath = Join-Path $stagePath 'updater\result.json'
-  if (-not (Test-Path -LiteralPath $resultPath) -or -not (Get-Content -LiteralPath $resultPath -Raw | ConvertFrom-Json).ok) {
-    throw '更新程序未确认完整安装成功。暂存与恢复材料已保留。'
-  }
-
-  Write-InstallTrace ('event=updater-result-ok path={0}' -f $resultPath)
+  if ($Silent) { $uiArguments += '--silent' }
+  $uiArgumentLine = ($uiArguments | ForEach-Object { Quote-WindowsArgument ([string]$_) }) -join ' '
+  $script:InstallPhase = 'start-install-window'
+  Write-InstallTrace ('event=install-window-starting version={0} kind={1}' -f $Version,$InstallKind)
+  $windowProcess = Start-Process -FilePath $updater -ArgumentList $uiArgumentLine -WorkingDirectory $stagePath -PassThru -Wait
+  Write-InstallTrace ('event=install-window-exited windowPid={0} exitCode={1}' -f $windowProcess.Id,$windowProcess.ExitCode)
+  if ($windowProcess.ExitCode -ne 0) { throw "完整安装事务失败（退出码 $($windowProcess.ExitCode)）。暂存与恢复材料已保留；请查看 ProgramData\Novora\logs 后重试。" }
   $script:InstallPhase = 'cleanup-staging'
   Remove-Item -LiteralPath $stagePath -Recurse -Force
   if (Test-Path -LiteralPath $stagePath) { throw '安装成功，但暂存目录清理失败；请手动重试清理。' }

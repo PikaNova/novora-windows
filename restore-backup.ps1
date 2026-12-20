@@ -1,5 +1,5 @@
 ﻿[CmdletBinding()]
-param([Parameter(Mandatory=$true)][string]$BackupFile, [string]$InstallRoot = "$env:ProgramFiles\Novora", [string]$DataRoot = "$env:ProgramData\Novora")
+param([Parameter(Mandatory=$true)][string]$BackupFile, [string]$InstallRoot = "$env:ProgramFiles\Novora", [string]$DataRoot = "$env:ProgramData\Novora", [switch]$LockAlreadyHeld)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot "operation-progress.ps1")
 Write-NovoraProgress -Stage preflight -Item "检查备份文件、配置与权限"
@@ -24,7 +24,7 @@ $wasRunning = $false
 $stoppedByUs = $false
 $previousPassword = $env:PGPASSWORD
 # Restore rewrites the database, so hold the shared maintenance lock and pass the update gate before it.
-$maintenance = Enter-NovoraMaintenance $InstallRoot $DataRoot
+$maintenance = if ($LockAlreadyHeld) { $null } else { Enter-NovoraMaintenance $InstallRoot $DataRoot }
 $safetyPartial = $null
 try {
   $database = Assert-NovoraBackupDatabase $InstallRoot $DataRoot $backupRoot

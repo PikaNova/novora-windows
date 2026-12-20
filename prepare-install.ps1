@@ -22,11 +22,15 @@ try {
   Assert-NovoraFullInstall $InstallRoot -TargetVersion $resolvedTargetVersion
   $statePath = Join-Path $DataRoot 'config\windows-install-recovery.json'
   if (Test-Path -LiteralPath $statePath) { throw '上次完整安装尚未完成，请先运行 restore-install-services.ps1 -Rollback 恢复，再重试。' }
-  $journal = Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'preflight' -ProductVersion (Get-NovoraProductVersion $InstallRoot)
+  $journal = Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'preflight' -AttemptId $env:NOVORA_ATTEMPT_ID -ProductVersion (Get-NovoraProductVersion $InstallRoot)
   Assert-NovoraServicePath Novora (Join-Path $InstallRoot 'NovoraServiceHost.exe')
   Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $InstallRoot 'postgres\bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data')
   $service = Get-Service -Name Novora -ErrorAction SilentlyContinue
   $database = Get-Service -Name NovoraPostgreSQL -ErrorAction SilentlyContinue
+  $serviceRegistration = Get-CimInstance Win32_Service -Filter "Name='Novora'" -ErrorAction SilentlyContinue
+  $databaseRegistration = Get-CimInstance Win32_Service -Filter "Name='NovoraPostgreSQL'" -ErrorAction SilentlyContinue
+  $serviceStartupType = if ($serviceRegistration -and $serviceRegistration.StartMode -eq 'Auto') { 'Automatic' } else { 'Manual' }
+  $databaseStartupType = if ($databaseRegistration -and $databaseRegistration.StartMode -eq 'Auto') { 'Automatic' } else { 'Manual' }
   foreach ($entry in @(@{ Name = 'Novora'; Service = $service }, @{ Name = 'NovoraPostgreSQL'; Service = $database })) {
     if ($PreservePostgres -and $entry.Name -eq 'NovoraPostgreSQL') { continue }
     if ($entry.Service -and $entry.Service.Status.ToString() -notin @('Running', 'Stopped')) {
@@ -59,12 +63,15 @@ try {
   $recoveryEngine = Join-Path $DataRoot 'install-recovery\engine'
   if (Test-Path -LiteralPath $recoveryEngine) { Remove-Item -LiteralPath $recoveryEngine -Recurse -Force }
   New-Item -ItemType Directory -Force -Path $recoveryEngine | Out-Null
-  foreach ($engineFile in @('operation-progress.ps1', 'install-recovery.ps1', 'restore-install-services.ps1', 'payload-files.json')) {
+  foreach ($engineFile in @('operation-progress.ps1', 'install-recovery.ps1', 'restore-install-services.ps1', 'provision-services.ps1', 'restore-backup.ps1', 'payload-files.json')) {
     $source = Join-Path $PSScriptRoot $engineFile
     if (Test-Path -LiteralPath $source -PathType Leaf) { Copy-Item -LiteralPath $source -Destination (Join-Path $recoveryEngine $engineFile) -Force }
   }
   $bytes = 0L
-  foreach ($name in $oldFiles) { $bytes += (Get-Item -LiteralPath (Resolve-NovoraPayloadFile $InstallRoot $name)).Length }
+  $stagingPrefix = [IO.Path]::GetFullPath((Join-Path $InstallRoot '.novora-staging')).TrimEnd('\') + '\'
+  foreach ($entry in Get-ChildItem -LiteralPath $InstallRoot -File -Recurse -Force) {
+    if (-not ([IO.Path]::GetFullPath($entry.FullName)).StartsWith($stagingPrefix, [StringComparison]::OrdinalIgnoreCase)) { $bytes += [Int64]$entry.Length }
+  }
   $drive = New-Object IO.DriveInfo([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($DataRoot)))
   if ($drive.AvailableFreeSpace -lt ($bytes + 256MB)) { throw '数据盘空间不足以保存程序回退快照，未覆盖文件。' }
 
@@ -83,9 +90,14 @@ try {
     backupInProgress = $shouldBackupDatabase
     databaseManaged = [bool]($payloadIncludesPostgres -and -not $PreservePostgres)
     snapshotReady = $false
+    programRootSnapshotReady = $false
+    programRootCleaned = $false
+    databaseBackupPath = ''
     oldFiles = $oldFiles
     serviceWasRunning = [bool]($service -and $service.Status -eq 'Running')
     databaseWasRunning = [bool]($database -and $database.Status -eq 'Running')
+    serviceStartupType = $serviceStartupType
+    databaseStartupType = $databaseStartupType
     port = $port
     createdAt = (Get-Date).ToString('o')
   }
@@ -94,6 +106,9 @@ try {
   Move-Item -LiteralPath "$statePath.tmp" -Destination $statePath -Force
   if ($shouldBackupDatabase) {
     Invoke-NovoraPreInstallBackup -InstallRoot $InstallRoot -DataRoot $DataRoot
+    $protectionBackup = Get-ChildItem -LiteralPath (Join-Path $DataRoot 'backups') -Filter 'novora-before-install-*.dump' -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not $protectionBackup) { throw '安装前数据库保护备份未生成，未清理旧程序。' }
+    $state.databaseBackupPath = [IO.Path]::GetFullPath($protectionBackup.FullName)
   }
   $databaseProtected = $shouldBackupDatabase -and $hasExistingCluster
   Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'database-protected' -AttemptId $journal.attemptId -DatabaseProtected $databaseProtected | Out-Null
@@ -132,13 +147,25 @@ try {
   Get-Process -Name NovoraLauncher,NovoraTray -ErrorAction SilentlyContinue | Where-Object {
     $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
   } | Stop-Process -Force -ErrorAction Stop
+  Write-NovoraProgress -Stage uninstall -Item '移除旧版本服务注册'
+  foreach ($name in @('Novora', 'NovoraPostgreSQL')) {
+    $deleted = Invoke-NovoraNative "$env:SystemRoot\System32\sc.exe" @('delete', $name)
+    if ($deleted.ExitCode -notin @(0, 1060)) { throw "服务 $name 移除失败（代码 $($deleted.ExitCode)）。" }
+  }
   New-Item -ItemType Directory -Force -Path $snapshot | Out-Null
-  Copy-NovoraPayloadFiles $InstallRoot $snapshot $oldFiles
+  Copy-NovoraProgramRootSnapshot $InstallRoot $snapshot
   $state.snapshotReady = $true
+  $state.programRootSnapshotReady = $true
   Write-NovoraUtf8File -Path "$statePath.tmp" -Content ($state | ConvertTo-Json -Depth 4)
   Move-Item -LiteralPath "$statePath.tmp" -Destination $statePath -Force
   Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'snapshot-ready' -AttemptId $journal.attemptId -ServiceWasRunning $state.serviceWasRunning -DatabaseWasRunning $state.databaseWasRunning -DatabaseProtected $hasExistingCluster -SnapshotReady $true | Out-Null
-  Write-NovoraProgress -Stage snapshot -Item '当前版本已保存' -Status succeeded -Current 1 -Total 1
+  Write-NovoraProgress -Stage snapshot -Item '旧版本完整程序目录已保存' -Status succeeded -Current 1 -Total 1
+  Clear-NovoraProgramRoot $InstallRoot
+  $state.programRootCleaned = $true
+  Write-NovoraUtf8File -Path "$statePath.tmp" -Content ($state | ConvertTo-Json -Depth 4)
+  Move-Item -LiteralPath "$statePath.tmp" -Destination $statePath -Force
+  Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'program-root-cleaned' -AttemptId $journal.attemptId -LastError '' | Out-Null
+  Write-NovoraProgress -Stage upgrade -Item '旧程序目录已清空，准备部署新版本' -Status succeeded -Current 1 -Total 1
 } catch {
   try { Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'prepare-failed' -LastError $_.Exception.Message | Out-Null } catch { }
   throw

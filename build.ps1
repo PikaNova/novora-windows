@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
   [string]$SourceRoot = $env:NOVORA_SOURCE_ROOT,
   [string]$OutputRoot,
