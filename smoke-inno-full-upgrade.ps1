@@ -70,7 +70,7 @@ try {
   $stageAssignment = $inno.IndexOf('StagingRoot := GetStagingRoot', $consentCall, [StringComparison]::Ordinal)
   Assert ($consentCall -ge 0 -and $stageAssignment -gt $consentCall) 'user consent is checked before transaction staging begins'
   Assert ($curStep -match '(?s)\(CurStep = ssInstall\).*?WizardForm\.Hide.*?StartEarlyInstallWindow' -and $curStep -match 'IsExistingInstall' -and $inno -match 'InstallWindowStarted := True') 'overwrite starts the WPF window in ssInstall before the ordinary copy phase'
-  Assert ($earlyWindow -match '--full-install-ui' -and $earlyWindow -match '--setup-process-id' -and $earlyWindow -match '--ui-ready-path' -and $earlyWindow -match 'ExecAsOriginalUser' -and $earlyWindow -match 'FileExists\(ReadyPath\)' -and $earlyWindow -match 'InstallWindowStarted := True') 'Inno waits for the rendered UI ready marker before continuing payload installation'
+  Assert ($earlyWindow -match '--full-install-ui' -and $earlyWindow -match '--setup-process-id' -and $earlyWindow -match '--ui-ready-path' -and $earlyWindow -match 'ExecAsOriginalUser' -and $earlyWindow -match 'FileExists\(ReadyPath\)' -and $earlyWindow -match 'InstallWindowStarted := True' -and $earlyWindow -match '\{localappdata\}\\Novora\\install-ui-ready-') 'Inno waits for the rendered UI ready marker in the interactive user profile before continuing hidden payload staging'
   Assert ($deinitialize -match 'if \(not LaunchScheduled\) or InstallWindowStarted then') 'DeinitializeSetup skips launch-setup after the early overwrite window has started'
   $readyWrite = $readyMarker.IndexOf('ContentRendered +=', [StringComparison]::Ordinal)
   $readyFunction = $readyMarker.IndexOf('WriteUiReadyMarker', [StringComparison]::Ordinal)

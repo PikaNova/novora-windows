@@ -336,7 +336,7 @@ var
 begin
   UiPath := ExpandConstant('{tmp}\NovoraUpdater.exe');
   if not FileExists(UiPath) then RaiseException('无法启动 Novora 安装窗口，旧版未关闭、未卸载。');
-  ReadyPath := ExpandConstant('{commonappdata}\Novora\logs\install-ui-ready-') + StagingSuffix + '.json';
+  ReadyPath := ExpandConstant('{localappdata}\Novora\install-ui-ready-') + StagingSuffix + '.json';
   DeleteFile(ReadyPath);
   Parameters := '--full-install-ui --install-root "' + ExpandConstant('{app}') +
     '" --data-root "' + ExpandConstant('{commonappdata}\Novora') +
@@ -367,7 +367,7 @@ begin
     except
       WizardForm.Show;
       WizardForm.BringToFront;
-      raise;
+      RaiseException(GetExceptionMessage);
     end;
   end;
   if CurStep = ssPostInstall then begin
