@@ -231,22 +231,19 @@ try {
   }
 
   $serviceWasRunning = $state.serviceWasRunning -eq $true
-  # A rollback must start the old executable, while a normal commit starts the
-  # newly deployed one. In both cases the database state is restored explicitly,
-  # including the stopped state that was previously lost after backup interruption.
+  $shouldRunService = if ($Rollback) { $serviceWasRunning } else { $true }
+  $shouldRunDatabase = if ($Rollback -or -not $databaseManaged) { $databaseWasRunning } else { $true }
+  # Rollback restores the recorded service state; successful installs start the new services.
   if ($Rollback -and -not $preservePostgres) { $script:NovoraPostgresVersion = '' }
   if ($Rollback -or $state.snapshotReady -or $state.recoveryPhase -eq 'database-backup') {
     if ($databaseManaged) { Assert-NovoraPostgresMajor -InstallRoot $InstallRoot -DataRoot $DataRoot }
     Assert-NovoraServicePath Novora (Join-Path $InstallRoot 'NovoraServiceHost.exe')
     if ($databaseManaged) { Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $InstallRoot 'postgres\bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data') }
-    if ($databaseManaged -and $databaseWasRunning) {
-      Restore-NovoraOwnedServiceState -Name 'NovoraPostgreSQL' -ShouldRun $true -Item 'PostgreSQL'
-      Restore-NovoraOwnedServiceState -Name 'Novora' -ShouldRun $serviceWasRunning -Item 'Novora'
-    } elseif ($databaseManaged) {
-      Restore-NovoraOwnedServiceState -Name 'Novora' -ShouldRun $serviceWasRunning -Item 'Novora'
-      Restore-NovoraOwnedServiceState -Name 'NovoraPostgreSQL' -ShouldRun $false -Item 'PostgreSQL'
+    if ($databaseManaged) {
+      Restore-NovoraOwnedServiceState -Name 'NovoraPostgreSQL' -ShouldRun $shouldRunDatabase -Item 'PostgreSQL'
+      Restore-NovoraOwnedServiceState -Name 'Novora' -ShouldRun $shouldRunService -Item 'Novora'
     } else {
-      Restore-NovoraOwnedServiceState -Name 'Novora' -ShouldRun $serviceWasRunning -Item 'Novora'
+      Restore-NovoraOwnedServiceState -Name 'Novora' -ShouldRun $shouldRunService -Item 'Novora'
     }
     if ($state.snapshotReady -or -not $Rollback) {
       $expectedVersion = if ($Rollback) {
@@ -256,9 +253,8 @@ try {
       }
       if ($expectedVersion) { Assert-NovoraRecoveryVersion $expectedVersion }
     }
-    if ($serviceWasRunning) { Wait-NovoraHealth -Port ([int]$state.port) -TimeoutSeconds 90 }
-  }
-  $terminalPhase = if ($Rollback) { 'rolled-back' } else { 'completed' }
+    if ($shouldRunService) { Wait-NovoraHealth -Port ([int]$state.port) -TimeoutSeconds 90 }
+  }  $terminalPhase = if ($Rollback) { 'rolled-back' } else { 'completed' }
   Update-NovoraInstallJournal -DataRoot $DataRoot -Phase $terminalPhase -AttemptId $state.attemptId -LastError '' | Out-Null
   $terminalWritten = $true
   try { Remove-NovoraRecoveryArtifacts -StatePath $statePath -Snapshot $snapshot }

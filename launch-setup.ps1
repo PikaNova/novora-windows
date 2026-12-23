@@ -64,7 +64,7 @@ try {
   Write-InstallTrace 'event=phase phase=validate-paths'
   $installPath = [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\')
   $stagePath = [IO.Path]::GetFullPath($StagingRoot).TrimEnd('\')
-  $stageParent = [IO.Path]::GetFullPath((Join-Path $installPath '.novora-staging')).TrimEnd('\')
+  $stageParent = [IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetFullPath($DataRoot)) 'install-staging')).TrimEnd('\')
   if (-not $stagePath.StartsWith($stageParent + '\', [StringComparison]::OrdinalIgnoreCase) -or
       [IO.Path]::GetDirectoryName($stagePath) -ne $stageParent -or
       -not (Test-Path -LiteralPath $stagePath -PathType Container)) {

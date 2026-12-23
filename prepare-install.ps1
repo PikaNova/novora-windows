@@ -68,10 +68,7 @@ try {
     if (Test-Path -LiteralPath $source -PathType Leaf) { Copy-Item -LiteralPath $source -Destination (Join-Path $recoveryEngine $engineFile) -Force }
   }
   $bytes = 0L
-  $stagingPrefix = [IO.Path]::GetFullPath((Join-Path $InstallRoot '.novora-staging')).TrimEnd('\') + '\'
-  foreach ($entry in Get-ChildItem -LiteralPath $InstallRoot -File -Recurse -Force) {
-    if (-not ([IO.Path]::GetFullPath($entry.FullName)).StartsWith($stagingPrefix, [StringComparison]::OrdinalIgnoreCase)) { $bytes += [Int64]$entry.Length }
-  }
+  foreach ($entry in Get-ChildItem -LiteralPath $InstallRoot -File -Recurse -Force) { $bytes += [Int64]$entry.Length }
   $drive = New-Object IO.DriveInfo([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($DataRoot)))
   if ($drive.AvailableFreeSpace -lt ($bytes + 256MB)) { throw '数据盘空间不足以保存程序回退快照，未覆盖文件。' }
 
@@ -104,9 +101,23 @@ try {
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $statePath) | Out-Null
   Write-NovoraUtf8File -Path "$statePath.tmp" -Content ($state | ConvertTo-Json -Depth 4)
   Move-Item -LiteralPath "$statePath.tmp" -Destination $statePath -Force
+  # The visible UI has already started. Close old clients and stop the application service before protecting the database.
+  Write-NovoraProgress -Stage upgrade -Item '关闭旧版控制中心与托盘'
+  Stop-NovoraOwnedProcessTrees -InstallRoot $InstallRoot | Out-Null
+  $existing = Get-Service -Name 'Novora' -ErrorAction SilentlyContinue
+  if ($existing -and $existing.Status -ne 'Stopped') {
+    Write-NovoraProgress -Stage upgrade -Item '停止 Novora 服务'
+    Request-NovoraService 'Novora' stop
+    Wait-NovoraService 'Novora' 'Stopped' upgrade '等待 Novora 停止' 60 180
+  }
+  Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'services-stopped' -AttemptId $journal.attemptId -ServiceWasRunning $state.serviceWasRunning -DatabaseWasRunning $state.databaseWasRunning | Out-Null
+  $state.recoveryPhase = 'services-stopped'
+  Write-NovoraUtf8File -Path "$statePath.tmp" -Content ($state | ConvertTo-Json -Depth 4)
+  Move-Item -LiteralPath "$statePath.tmp" -Destination $statePath -Force
+
   if ($shouldBackupDatabase) {
-    Invoke-NovoraPreInstallBackup -InstallRoot $InstallRoot -DataRoot $DataRoot
-    $protectionBackup = Get-ChildItem -LiteralPath (Join-Path $DataRoot 'backups') -Filter 'novora-before-install-*.dump' -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    Invoke-NovoraPreInstallBackup -InstallRoot $InstallRoot -DataRoot $DataRoot -AttemptId $journal.attemptId
+    $protectionBackup = Get-Item -LiteralPath (Join-Path (Join-Path $DataRoot 'backups') ('novora-before-install-' + $journal.attemptId + '.dump')) -ErrorAction SilentlyContinue
     if (-not $protectionBackup) { throw '安装前数据库保护备份未生成，未清理旧程序。' }
     $state.databaseBackupPath = [IO.Path]::GetFullPath($protectionBackup.FullName)
   }
@@ -119,21 +130,6 @@ try {
   Move-Item -LiteralPath "$statePath.tmp" -Destination $statePath -Force
   if ($payloadIncludesPostgres -and -not $PreservePostgres) { Assert-NovoraPostgresMajor -InstallRoot $InstallRoot -DataRoot $DataRoot }
 
-  $state.recoveryPhase = 'program-snapshot'
-  Write-NovoraUtf8File -Path "$statePath.tmp" -Content ($state | ConvertTo-Json -Depth 4)
-  Move-Item -LiteralPath "$statePath.tmp" -Destination $statePath -Force
-
-  # SCM can report Novora stopped while its child Node process is still closing.
-  # PostgreSQL's normal service stop waits for those connections, so clear only
-  # processes owned by this installation before stopping the database service.
-  $existing = Get-Service -Name 'Novora' -ErrorAction SilentlyContinue
-  if ($existing -and $existing.Status -ne 'Stopped') {
-    Write-NovoraProgress -Stage upgrade -Item '停止 Novora'
-    Request-NovoraService 'Novora' stop
-    Wait-NovoraService 'Novora' 'Stopped' upgrade '等待 Novora 停止' 60 180
-  }
-  Write-NovoraProgress -Stage upgrade -Item '确认 Novora 受管进程已退出'
-  Stop-NovoraOwnedProcessTrees -InstallRoot $InstallRoot | Out-Null
   if ($payloadIncludesPostgres -and -not $PreservePostgres) {
     $existing = Get-Service -Name 'NovoraPostgreSQL' -ErrorAction SilentlyContinue
     if ($existing -and $existing.Status -ne 'Stopped') {
@@ -141,13 +137,7 @@ try {
       Request-NovoraService 'NovoraPostgreSQL' stop
       Wait-NovoraService 'NovoraPostgreSQL' 'Stopped' upgrade '等待 NovoraPostgreSQL 停止' 120 180
     }
-  }
-  Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'services-stopped' -AttemptId $journal.attemptId -ServiceWasRunning $state.serviceWasRunning -DatabaseWasRunning $state.databaseWasRunning | Out-Null
-  $prefix = [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\') + '\'
-  Get-Process -Name NovoraLauncher,NovoraTray -ErrorAction SilentlyContinue | Where-Object {
-    $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
-  } | Stop-Process -Force -ErrorAction Stop
-  Write-NovoraProgress -Stage uninstall -Item '移除旧版本服务注册'
+  }  Write-NovoraProgress -Stage uninstall -Item '移除旧版本服务注册'
   foreach ($name in @('Novora', 'NovoraPostgreSQL')) {
     $deleted = Invoke-NovoraNative "$env:SystemRoot\System32\sc.exe" @('delete', $name)
     if ($deleted.ExitCode -notin @(0, 1060)) { throw "服务 $name 移除失败（代码 $($deleted.ExitCode)）。" }

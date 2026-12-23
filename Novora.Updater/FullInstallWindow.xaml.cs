@@ -14,6 +14,8 @@ public partial class FullInstallWindow : Window
     private readonly DateTimeOffset startedAt;
     private Process? worker;
     private bool finished;
+    private bool finalizing;
+    private bool waitingForSetup;
     private string? requestedTheme;
 
     public int ExitCode { get; private set; } = 1;
@@ -28,6 +30,7 @@ public partial class FullInstallWindow : Window
         DataContext = model;
         requestedTheme = Environment.GetEnvironmentVariable("NOVORA_UI_THEME");
         ApplyTheme();
+        ContentRendered += (_, _) => WriteUiReadyMarker();
         Loaded += async (_, _) =>
         {
             ReadProgress();
@@ -54,10 +57,28 @@ public partial class FullInstallWindow : Window
         ArgumentNullException.ThrowIfNull(arguments);
         return Run(FullInstallWindowOptions.Parse(["--full-install-ui", .. arguments]));
     }
+    private void WriteUiReadyMarker()
+    {
+        if (string.IsNullOrWhiteSpace(options.UiReadyPath)) return;
+        Directory.CreateDirectory(Path.GetDirectoryName(options.UiReadyPath)!);
+        File.WriteAllText(options.UiReadyPath, JsonSerializer.Serialize(new { ready = true, time = DateTimeOffset.UtcNow, processId = Environment.ProcessId }));
+    }
+
     private async Task StartWorkerAsync()
     {
         try
         {
+            if (options.SetupProcessId is int setupPid)
+            {
+                waitingForSetup = true;
+                model.Apply(new FullInstallProgressSnapshot(FullInstallStage.PrepareAndClose, "准备与关闭旧版",
+                    "安装窗口已打开，正在由 Inno 准备新版安装载荷", options.TargetVersion, "running", TimeSpan.Zero,
+                    null, false, false, false, null, null, null, options.LogPath, null));
+                using var setup = Process.GetProcessById(setupPid);
+                await setup.WaitForExitAsync();
+                if (setup.ExitCode != 0) throw new InvalidOperationException($"Inno 安装载荷准备失败（退出码 {setup.ExitCode}），旧版未卸载。");
+                waitingForSetup = false;
+            }
             Directory.CreateDirectory(Path.GetDirectoryName(options.ProgressPath)!);
             TryDelete(options.ProgressPath);
             TryDelete(options.ResultPath!);
@@ -85,6 +106,7 @@ public partial class FullInstallWindow : Window
 
             worker = Process.Start(start) ?? throw new InvalidOperationException("无法启动管理员安装事务。");
             await worker.WaitForExitAsync();
+            finalizing = true;
             ReadProgress();
             var snapshot = FullInstallProgressReader.Read(options, startedAt);
             if (!snapshot.IsTerminal)
@@ -95,7 +117,29 @@ public partial class FullInstallWindow : Window
                 model.Apply(result);
                 snapshot = result;
             }
-            ExitCode = worker.ExitCode == 0 && snapshot.IsSuccess ? 0 : worker.ExitCode == 0 ? 1 : worker.ExitCode;
+            if (snapshot.IsSuccess)
+            {
+                model.Apply(snapshot with { Stage = FullInstallStage.VerifyAndStart, StageLabel = "验证并启动",
+                    Action = "正在启动新版控制中心与托盘", Status = "running", Elapsed = DateTimeOffset.UtcNow - startedAt,
+                    Percent = null, IsTerminal = false, IsSuccess = false, IsFailure = false, ResultText = null,
+                    FailureStage = null, FailureReason = null });
+                try
+                {
+                    await StartNovoraClientsAsync();
+                    snapshot = snapshot with { Stage = FullInstallStage.VerifyAndStart, StageLabel = "验证并启动",
+                        Action = "新版控制中心与托盘已启动", Elapsed = DateTimeOffset.UtcNow - startedAt };
+                }
+                catch (Exception error) when (error is Win32Exception or InvalidOperationException or IOException or UnauthorizedAccessException)
+                {
+                    snapshot = snapshot with { Stage = FullInstallStage.VerifyAndStart, StageLabel = "验证并启动",
+                        Action = "新版安装已完成，但启动未确认", Status = "failed", IsSuccess = false, IsFailure = true,
+                        FailureStage = "验证并启动", FailureReason = error.Message, Elapsed = DateTimeOffset.UtcNow - startedAt };
+                }
+                model.Apply(snapshot);
+                CleanupStaging();
+                ExitCode = snapshot.IsSuccess ? 0 : 1;
+            }
+            else ExitCode = worker.ExitCode == 0 ? 1 : worker.ExitCode;
             Finish();
         }
         catch (Win32Exception error) when (error.NativeErrorCode == 1223)
@@ -110,9 +154,31 @@ public partial class FullInstallWindow : Window
 
     private void ReadProgress()
     {
+        if (finalizing) return;
+        if (waitingForSetup) {
+            model.Apply(new FullInstallProgressSnapshot(FullInstallStage.PrepareAndClose, "准备与关闭旧版",
+                "安装窗口已打开，正在由 Inno 准备新版安装载荷", options.TargetVersion, "running", DateTimeOffset.UtcNow - startedAt,
+                null, false, false, false, null, null, null, options.LogPath, null));
+            return;
+        }
         var snapshot = FullInstallProgressReader.Read(options, startedAt);
         model.Apply(snapshot);
         if (snapshot.IsTerminal) Finish();
+    }
+
+    private void CleanupStaging()
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(options.UiReadyPath)) File.Delete(options.UiReadyPath);
+            if (Directory.Exists(options.StagingRoot)) Directory.Delete(options.StagingRoot, recursive: true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            model.Apply(new FullInstallProgressSnapshot(FullInstallStage.VerifyAndStart, "验证并启动",
+                "安装已完成，临时安装载荷清理未完成", options.TargetVersion, "succeeded", DateTimeOffset.UtcNow - startedAt,
+                null, true, true, false, "Novora 已安装；部分临时安装文件未能清理。", null, null, options.LogPath, null));
+        }
     }
 
     private void Finish()
@@ -120,7 +186,7 @@ public partial class FullInstallWindow : Window
         if (finished) return;
         finished = true;
         timer.Stop();
-        CloseButton.Content = model.IsSuccess ? "打开 Novora" : "关闭";
+        CloseButton.Content = model.IsSuccess || model.FailureStage == "验证并启动" ? "打开 Novora" : "关闭";
         CloseButton.IsEnabled = true;
         CloseButton.Focus();
     }
@@ -154,18 +220,65 @@ public partial class FullInstallWindow : Window
 
     private void Close_Click(object sender, RoutedEventArgs e)
     {
-        if (model.IsSuccess) TryOpenNovora();
+        if (model.IsSuccess || model.FailureStage == "验证并启动") TryOpenNovora();
         Close();
     }
 
     private void TryOpenNovora()
     {
         if (string.IsNullOrWhiteSpace(options.InstallRoot)) return;
-        var candidates = new[] { "Novora.Launcher.exe", "Novora.ControlCenter.exe" };
-        var executable = candidates.Select(name => Path.Combine(options.InstallRoot, name)).FirstOrDefault(File.Exists);
-        if (executable is null) return;
-        try { Process.Start(new ProcessStartInfo(executable) { UseShellExecute = true, WorkingDirectory = options.InstallRoot }); }
+        var launcher = Path.Combine(options.InstallRoot, "NovoraLauncher.exe");
+        if (!File.Exists(launcher)) return;
+        try
+        {
+            Process.Start(new ProcessStartInfo(launcher, "--tray-host") { UseShellExecute = true, WorkingDirectory = options.InstallRoot });
+            Process.Start(new ProcessStartInfo(launcher) { UseShellExecute = true, WorkingDirectory = options.InstallRoot });
+        }
         catch (Win32Exception) { }
+    }
+
+
+    private async Task StartNovoraClientsAsync()
+    {
+        var installRoot = options.InstallRoot ?? throw new InvalidOperationException("安装目录缺失。");
+        var launcher = Path.Combine(installRoot, "NovoraLauncher.exe");
+        var tray = Path.Combine(installRoot, "tray", "NovoraTray.exe");
+        if (!File.Exists(launcher) || !File.Exists(tray))
+            throw new FileNotFoundException("新版控制中心或托盘程序不存在，无法确认启动。");
+
+        using var controlCenter = Process.Start(new ProcessStartInfo(launcher)
+        {
+            UseShellExecute = true,
+            WorkingDirectory = installRoot
+        }) ?? throw new InvalidOperationException("无法启动新版控制中心。");
+        try { controlCenter.WaitForInputIdle(15000); }
+        catch (InvalidOperationException) when (controlCenter.HasExited) { throw new InvalidOperationException("新版控制中心启动后立即退出。"); }
+
+        Process.Start(new ProcessStartInfo(launcher, "--tray-host")
+        {
+            UseShellExecute = true,
+            WorkingDirectory = installRoot
+        })?.Dispose();
+
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            foreach (var process in Process.GetProcessesByName("NovoraTray"))
+            {
+                using (process)
+                {
+                    try
+                    {
+                        if (string.Equals(Path.GetFullPath(process.MainModule?.FileName ?? ""), Path.GetFullPath(tray), StringComparison.OrdinalIgnoreCase))
+                            return;
+                    }
+                    catch (Win32Exception) { }
+                    catch (InvalidOperationException) { }
+                }
+            }
+            await Task.Delay(250);
+        }
+        throw new InvalidOperationException("新版控制中心已启动，但未确认新版托盘进程。");
     }
 
     private static void TryDelete(string path)

@@ -5,7 +5,8 @@ param(
   [string]$DataRoot = "$env:ProgramData\Novora",
   [ValidateRange(1,365)][int]$Keep = 14,
   [switch]$LockAlreadyHeld,
-  [switch]$Protection
+  [switch]$Protection,
+  [string]$AttemptId
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot "operation-progress.ps1")
@@ -32,7 +33,8 @@ $uri = [Uri](($line -split '=', 2)[1].Trim())
 if ($uri.Host -notin @('127.0.0.1', 'localhost') -or $uri.AbsolutePath -ne '/novora' -or [Uri]::UnescapeDataString($uri.UserInfo.Split(':')[0]) -ne 'novora' -or $uri.Port -le 0) { throw '备份仅适用于安装器创建的本机 novora 数据库。' }
 New-Item -ItemType Directory -Force -Path $BackupRoot | Out-Null
 $prefix = if ($Protection) { 'novora-before-install' } else { 'novora' }
-$target = Join-Path $BackupRoot ("{0}-{1:yyyyMMdd-HHmmss}-{2}.dump" -f $prefix, (Get-Date), ([Guid]::NewGuid().ToString('N').Substring(0,6)))
+$suffix = if ($Protection -and $AttemptId) { $AttemptId } else { ('{0:yyyyMMdd-HHmmss}-{1}' -f (Get-Date), ([Guid]::NewGuid().ToString('N').Substring(0,6))) }
+$target = Join-Path $BackupRoot ("{0}-{1}.dump" -f $prefix, $suffix)
 $partial = "$target.partial"
 $previousPassword = $env:PGPASSWORD
 $mutex = if ($LockAlreadyHeld) { $null } else { New-Object Threading.Mutex($false, 'Global\Novora.DatabaseMaintenance') }

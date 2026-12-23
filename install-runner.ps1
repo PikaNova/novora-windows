@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param([string]$InstallRoot = "$env:ProgramFiles\Novora", [string]$DataRoot = "$env:ProgramData\Novora", [string]$DesktopPath, [string]$StagingRoot, [string]$TargetVersion, [string]$CleanupPath, [switch]$Silent, [switch]$Headless, [switch]$FullInstall, [switch]$RepairOnly, [switch]$PrepareOnly, [switch]$DeployStagedOnly, [switch]$ClearStagingOnly, [switch]$QuarantineStagingOnly, [switch]$CurrentStagingOnly, [switch]$CleanupOnly, [switch]$RecoveryOnly, [switch]$Rollback, [switch]$CurrentAttemptOnly, [switch]$LockAlreadyHeld, [switch]$UninstallOnly, [switch]$PreservePostgres)
 $ErrorActionPreference = 'Stop'
 $ownsProgressDirectory = -not $env:NOVORA_PROGRESS_FILE
@@ -74,7 +74,7 @@ $clearStagingCommand = @'
 $target = __TARGET_PATH__
 $installRoot = __INSTALL_ROOT__
 $targetVersion = __TARGET_VERSION__
-$stagingParent = [IO.Path]::GetFullPath((Join-Path $installRoot '.novora-staging')).TrimEnd('\')
+$stagingParent = [IO.Path]::GetFullPath((Join-Path $DataRoot 'install-staging')).TrimEnd('\')
 $cleanupMode = __CLEANUP_MODE__
 $lastCleanupProgress = 0L
 $removed = 0
@@ -141,7 +141,7 @@ $quarantineCommand = @'
 $installRoot = __INSTALL_ROOT__
 $dataRoot = __DATA_ROOT__
 $targetVersion = __TARGET_VERSION__
-$stagingParent = [IO.Path]::GetFullPath((Join-Path $installRoot '.novora-staging')).TrimEnd('\')
+$stagingParent = [IO.Path]::GetFullPath((Join-Path $DataRoot 'install-staging')).TrimEnd('\')
 $target = [IO.Path]::GetFullPath(__STAGING_ROOT__).TrimEnd('\')
 $runnerPath = __RUNNER_PATH__
 if ($targetVersion -notmatch '^\d+\.\d+\.\d+$') { throw '产品版本格式无效，拒绝重命名暂存目录。' }
@@ -292,10 +292,10 @@ function Start-Step {
   $script:watch.Restart()
   $guard = ''
   if (-not $RecoveryOnly -and -not $CleanupOnly) {
-    $guard = 'Assert-NovoraUpdateReady ' + (Quote $InstallRoot) + '; '
     $currentFullInstallRecovery = $FullInstall -and -not $script:recoveryMarkerAtStart -and ($script:fullInstallRollback -or (Test-Path -LiteralPath (Join-Path $DataRoot 'config\windows-install-recovery.json') -PathType Leaf))
-    if (-not $UninstallOnly -and -not $RepairOnly -and -not $ClearStagingOnly -and -not $QuarantineStagingOnly -and -not $currentFullInstallRecovery) { $guard += 'Assert-NovoraInstallRecoveryReady ' + (Quote $DataRoot) + '; ' }
-    if (-not $UninstallOnly -and -not $RepairOnly) {
+    $initialFullInstallStep = $FullInstall -and $script:step -eq 0 -and -not $currentFullInstallRecovery
+    if (-not $FullInstall -or $initialFullInstallStep) { $guard = 'Assert-NovoraUpdateReady ' + (Quote $InstallRoot) + '; ' }
+    if (-not $UninstallOnly -and -not $RepairOnly -and (-not $FullInstall -or $initialFullInstallStep)) {
       $guard += 'Assert-NovoraFullInstall ' + (Quote $InstallRoot)
       if ($TargetVersion) { $guard += ' -TargetVersion ' + (Quote $TargetVersion) }
       $guard += '; '

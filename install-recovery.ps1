@@ -3,7 +3,7 @@ function Get-NovoraPayloadFiles([string]$Root, [string]$Relative = '', [switch]$
   $directory = if ($Relative) { Join-Path $Root $Relative } else { $Root }
   if (-not (Test-Path -LiteralPath $directory)) { return }
   foreach ($entry in Get-ChildItem -LiteralPath $directory -Force) {
-    if (-not $Relative -and ($entry.Name -in @('versions', '.novora-staging') -or $entry.Name -match '^unins\d+\.(exe|dat|msg)$')) { continue }
+    if (-not $Relative -and ($entry.Name -in @('versions') -or $entry.Name -match '^unins\d+\.(exe|dat|msg)$')) { continue }
     if ($PreservePostgres -and -not $Relative -and $entry.Name -ieq 'postgres') { continue }
     if ($Relative -eq 'updater' -and ($entry.PSIsContainer -or $entry.Name -notmatch '\.(exe|dll|pdb|deps\.json|runtimeconfig\.json)$' -and $entry.Name -notin @('trust.json', 'components.json'))) { continue }
     if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '程序目录包含链接，无法安全执行覆盖安装。' }
@@ -33,7 +33,7 @@ function Copy-NovoraProgramRootSnapshot([string]$Source, [string]$Destination) {
   if ($sourceRoot.Equals($destinationRoot, [StringComparison]::OrdinalIgnoreCase)) { throw '程序快照目录不能与安装目录相同。' }
   New-Item -ItemType Directory -Force -Path $destinationRoot | Out-Null
   foreach ($entry in Get-ChildItem -LiteralPath $sourceRoot -Force) {
-    if ($entry.Name -ieq '.novora-staging') { continue }
+
     if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "程序目录包含链接，无法创建完整回退快照：$($entry.FullName)" }
     Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $destinationRoot $entry.Name) -Recurse -Force
   }
@@ -42,7 +42,7 @@ function Copy-NovoraProgramRootSnapshot([string]$Source, [string]$Destination) {
 function Clear-NovoraProgramRoot([string]$Root) {
   $rootPath = [IO.Path]::GetFullPath($Root).TrimEnd('\')
   foreach ($entry in @(Get-ChildItem -LiteralPath $rootPath -Force)) {
-    if ($entry.Name -ieq '.novora-staging') { continue }
+    if ($entry.Name -match '^unins\d+\.(exe|dat|msg)$') { continue }
     if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "程序目录包含链接，拒绝清理：$($entry.FullName)" }
     Remove-Item -LiteralPath $entry.FullName -Recurse -Force
   }

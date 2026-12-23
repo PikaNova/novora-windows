@@ -453,7 +453,7 @@ function Invoke-NovoraPowerShellScript {
 }
 
 function Invoke-NovoraPreInstallBackup {
-  param([Parameter(Mandatory=$true)][string]$InstallRoot, [Parameter(Mandatory=$true)][string]$DataRoot)
+  param([Parameter(Mandatory=$true)][string]$InstallRoot, [Parameter(Mandatory=$true)][string]$DataRoot, [Parameter(Mandatory=$true)][string]$AttemptId)
   $cluster = Join-Path $DataRoot 'postgres-data'
   if (-not (Test-Path -LiteralPath (Join-Path $cluster 'PG_VERSION') -PathType Leaf)) { return }
   $backupScript = Join-Path $PSScriptRoot 'backup.ps1'
@@ -476,7 +476,7 @@ function Invoke-NovoraPreInstallBackup {
     }
     Invoke-NovoraPowerShellScript -FilePath $backupScript -ScriptArguments @(
       '-InstallRoot', $InstallRoot, '-DataRoot', $DataRoot, '-BackupRoot', (Join-Path $DataRoot 'backups'),
-      '-Keep', '365', '-LockAlreadyHeld', '-Protection') -TimeoutSeconds 2200
+      '-Keep', '365', '-LockAlreadyHeld', '-Protection', '-AttemptId', $AttemptId) -TimeoutSeconds 2200
   } finally {
     if ($startedByUs) {
       Request-NovoraService NovoraPostgreSQL stop

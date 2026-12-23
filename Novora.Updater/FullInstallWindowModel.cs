@@ -187,15 +187,20 @@ public sealed record FullInstallWindowOptions(
     string? StagingRoot = null,
     string? InstallKind = null,
     string? AttemptId = null,
-    bool Silent = false)
+    bool Silent = false,
+    int? SetupProcessId = null,
+    string? UiReadyPath = null)
 {
     public static FullInstallWindowOptions Parse(string[] args)
     {
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        int? setupProcessId = null;
         var silent = false;
         for (var index = 0; index < args.Length; index++)
         {
             var name = args[index];
+            if (name.Equals("--setup-process-id", StringComparison.OrdinalIgnoreCase) && index + 1 < args.Length && int.TryParse(args[index + 1], out var parsedPid) && parsedPid > 0)
+            { setupProcessId = parsedPid; index++; continue; }
             if (name.Equals("--silent", StringComparison.OrdinalIgnoreCase) && index + 1 < args.Length &&
                 bool.TryParse(args[index + 1], out var parsedSilent))
             {
@@ -216,7 +221,7 @@ public sealed record FullInstallWindowOptions(
         var installKind = Required("--install-kind");
         var attemptId = values.TryGetValue("--attempt-id", out var suppliedAttempt) && Guid.TryParse(suppliedAttempt, out var parsedAttempt)
             ? parsedAttempt.ToString("D") : Guid.NewGuid().ToString("D");
-        if (values.Keys.Any(key => key is not ("--install-root" or "--data-root" or "--staging-root" or "--version" or "--install-kind" or "--attempt-id")) ||
+        if (values.Keys.Any(key => key is not ("--install-root" or "--data-root" or "--staging-root" or "--version" or "--install-kind" or "--attempt-id" or "--ui-ready-path")) ||
             installKind is not ("fresh" or "existing")) throw new ArgumentException("完整安装窗口参数无效。");
 
         var updaterDirectory = Path.Combine(stagingRoot, "updater");
@@ -225,7 +230,8 @@ public sealed record FullInstallWindowOptions(
             Path.Combine(dataRoot, "logs", "maintenance.log"),
             Path.Combine(updaterDirectory, "result.json"),
             Path.Combine(dataRoot, "config", "maintenance-transaction.json"),
-            DateTimeOffset.UtcNow, installRoot, dataRoot, stagingRoot, installKind, attemptId, silent);
+            DateTimeOffset.UtcNow, installRoot, dataRoot, stagingRoot, installKind, attemptId, silent, setupProcessId,
+            values.TryGetValue("--ui-ready-path", out var readyPath) ? Path.GetFullPath(readyPath) : null);
     }
 }
 

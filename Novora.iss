@@ -36,6 +36,7 @@ Name: "chinesesimp"; MessagesFile: "Languages\ChineseSimplified.isl"
 
 [Files]
 ; Staged copies, so the runner and its version-stamped helper match the deployed payload.
+Source: "{#PayloadDir}\updater\NovoraUpdater.exe"; Flags: dontcopy
 Source: "{#PayloadDir}\install-runner.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\operation-progress.ps1"; Flags: dontcopy
 Source: "install-preflight.ps1"; Flags: dontcopy
@@ -71,6 +72,7 @@ var
   RuntimeNeedsRestart: Boolean;
   LaunchScheduled: Boolean;
   InstallKind: String;
+  InstallWindowStarted: Boolean;
 
 function GetCurrentProcessId: LongWord;
   external 'GetCurrentProcessId@kernel32.dll stdcall';
@@ -91,7 +93,7 @@ end;
 
 function GetStagingRoot(Param: String): String;
 begin
-  Result := ExpandConstant('{app}\.novora-staging\{#AppVersion}-') + StagingSuffix;
+  Result := ExpandConstant('{commonappdata}\Novora\install-staging\{#AppVersion}-') + StagingSuffix;
 end;
 
 function IsExistingInstall: Boolean;
@@ -211,6 +213,7 @@ end;
 function EnsureNovoraClientsClosed: Boolean;
 var
   ResultCode: Integer;
+  RunningText: String;
 begin
   Result := True;
   if not IsExistingInstall then exit;
@@ -220,22 +223,24 @@ begin
     Result := False;
     exit;
   end;
-  if ResultCode = 0 then exit;
-  if ResultCode <> 10 then begin
+  if (ResultCode <> 0) and (ResultCode <> 10) then begin
     Log('Novora preflight: running client inspection failed; result=' + IntToStr(ResultCode) + '.');
     Result := False;
     exit;
   end;
-  Log('Novora preflight: running Novora client detected under the install root.');
-  if not WizardSilent then begin
-    if MsgBox('检测到 Novora 控制中心或托盘仍在运行。安装前需要关闭旧版本，点击“是”后安装程序会自动关闭它们。', mbConfirmation, MB_YESNO or MB_DEFBUTTON1) <> IDYES then begin
-      Result := False;
-      exit;
-    end;
+  if ResultCode = 10 then RunningText := '正在运行，安装窗口出现后将先关闭。'
+  else RunningText := '未运行，仍会执行完整覆盖安装。';
+  if WizardSilent then begin
+    Log('Novora preflight: silent full uninstall upgrade rejected because interactive confirmation is required.');
+    Result := False;
+    exit;
   end;
-  { The Novora installation window must be visible before the old clients are closed.
-    The full-install worker closes them after the window has started. }
-  Log('Novora preflight: running Novora client processes will be closed by the full-install worker after its window starts.');
+  if MsgBox('检测到已有 Novora 安装。继续将打开 Novora“安装与更新”窗口，再关闭旧版、备份数据并完整移除旧程序和服务，随后安装此版本。PostgreSQL 数据、配置和备份将保留。' + #13#10#13#10 +
+    '当前旧版控制中心或托盘' + RunningText, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then begin
+    Result := False;
+    exit;
+  end;
+  Log('Novora preflight: user confirmed full uninstall upgrade; clients will stop only after the visible install window is ready.');
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -302,6 +307,7 @@ begin
       exit;
     end;
     StagingRoot := GetStagingRoot('');
+    ExtractTemporaryFile('NovoraUpdater.exe');
     ExtractTemporaryFile('install-runner.ps1');
     ExtractTemporaryFile('operation-progress.ps1');
 
@@ -321,8 +327,49 @@ begin
   end;
 end;
 
+procedure StartEarlyInstallWindow;
+var
+  Parameters, UiPath, ReadyPath: String;
+  ResultCode: Integer;
+  Started, Ready: Boolean;
+  StartedAt: LongWord;
+begin
+  UiPath := ExpandConstant('{tmp}\NovoraUpdater.exe');
+  if not FileExists(UiPath) then RaiseException('无法启动 Novora 安装窗口，旧版未关闭、未卸载。');
+  ReadyPath := ExpandConstant('{commonappdata}\Novora\logs\install-ui-ready-') + StagingSuffix + '.json';
+  DeleteFile(ReadyPath);
+  Parameters := '--full-install-ui --install-root "' + ExpandConstant('{app}') +
+    '" --data-root "' + ExpandConstant('{commonappdata}\Novora') +
+    '" --staging-root "' + StagingRoot + '" --version "{#AppVersion}" --install-kind existing' +
+    ' --setup-process-id ' + IntToStr(GetCurrentProcessId()) + ' --ui-ready-path "' + ReadyPath + '"';
+  Started := ExecAsOriginalUser(UiPath, Parameters, ExpandConstant('{tmp}'), SW_SHOW, ewNoWait, ResultCode);
+  if not Started then RaiseException('无法启动 Novora 安装窗口，旧版未关闭、未卸载。');
+  StartedAt := GetTickCount();
+  Ready := False;
+  while (GetTickCount() - StartedAt) < 15000 do begin
+    if FileExists(ReadyPath) then begin Ready := True; break; end;
+    Sleep(100);
+  end;
+  if not Ready then RaiseException('Novora 安装窗口未能启动并确认就绪，旧版未关闭、未卸载。');
+  InstallWindowStarted := True;
+  WizardForm.Hide;
+  Log('Novora install window is visible before payload staging.');
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if (CurStep = ssInstall) and IsExistingInstall and not RepairMode then begin
+    LaunchScheduled := True;
+    { Hide the ordinary Inno copy page before handing the visible transaction to Novora. }
+    WizardForm.Hide;
+    try
+      StartEarlyInstallWindow;
+    except
+      WizardForm.Show;
+      WizardForm.BringToFront;
+      raise;
+    end;
+  end;
   if CurStep = ssPostInstall then begin
     if RepairMode then begin
       WizardForm.StatusLabel.Caption := '正在修复受管程序文件与服务注册（保留数据）...';
@@ -359,7 +406,7 @@ var
   ResultCode: Integer;
   Parameters: String;
 begin
-  if not LaunchScheduled then begin
+  if (not LaunchScheduled) or InstallWindowStarted then begin
     PersistSetupLog;
     exit;
   end;

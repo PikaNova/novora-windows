@@ -433,9 +433,15 @@ static void RunOfflineFullInstall(UpdateInvocation invocation)
     var installRoot = invocation.InstallRoot!;
     var dataRoot = invocation.DataRoot!;
     var stagingRoot = invocation.StagingRoot!;
-    var expectedStage = Path.GetFullPath(Path.Combine(installRoot, ".novora-staging")) + Path.DirectorySeparatorChar;
-    if (!Path.GetFullPath(stagingRoot).StartsWith(expectedStage, StringComparison.OrdinalIgnoreCase) ||
-        !Directory.Exists(stagingRoot)) throw new InvalidDataException("完整安装暂存目录不在目标安装目录内。");
+    var installStageRoot = Path.GetFullPath(Path.Combine(installRoot, ".novora-staging"));
+    var dataStageRoot = Path.GetFullPath(Path.Combine(dataRoot, "install-staging"));
+    var fullStagingPath = Path.GetFullPath(stagingRoot);
+    var stagingParent = Path.GetDirectoryName(fullStagingPath);
+    var inInstallStage = string.Equals(stagingParent, installStageRoot, StringComparison.OrdinalIgnoreCase);
+    var inDataStage = string.Equals(stagingParent, dataStageRoot, StringComparison.OrdinalIgnoreCase);
+    if ((!inInstallStage && !inDataStage) || !Directory.Exists(fullStagingPath) ||
+        (File.GetAttributes(fullStagingPath) & FileAttributes.ReparsePoint) != 0)
+        throw new InvalidDataException("完整安装暂存目录不在受控安装暂存根内，或暂存目录无效。");
 
     var manifestPath = Path.Combine(stagingRoot, "payload-files.json");
     using var manifest = JsonDocument.Parse(File.ReadAllText(manifestPath));
@@ -523,4 +529,3 @@ sealed class FileProgress(string path, string? attemptId) : IProgress<UpdateProg
         catch (IOException) { /* Progress display must not interrupt a transaction or rollback. */ }
     }
 }
-

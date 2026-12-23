@@ -47,9 +47,9 @@ For a fresh install, Inno runs a hidden preflight before copying files. It block
 
 Complete installer deployments, `/NOVORAREPAIR`, online application updates, and uninstall now enter through `NovoraUpdater.exe` and `Novora.MaintenanceCore` plans. The plans keep operation-specific steps while sharing a maintenance lock and transaction journal. The read-only environment preflight still checks recovery state, service ownership, known Novora install/staging roots, PostgreSQL data major, external PostgreSQL/Node registrations and PATH entries, and relevant port conflicts; it does not walk the whole disk or modify external runtimes. Findings are written to `%ProgramData%\Novora\logs\maintenance-preflight.jsonl`.
 
-覆盖安装由 Updater 调用既有部署 runner：先保护数据库，再停止 Novora，快照并部署受管应用文件；PostgreSQL 程序、服务和数据不停止、不替换、不重建。失败时按恢复记录回滚应用快照并恢复服务状态。同目标和安装类型的进程中断可由下次安装回滚/续跑；不同事务会停止并要求处理旧恢复记录。
+覆盖安装先显示 Novora「安装与更新」窗口并隐藏 Inno 安装页；Inno 只把载荷暂存到 `%ProgramData%\Novora\install-staging`，不向旧程序目录执行常规安装复制。窗口接手后关闭旧控制中心/托盘，由 Updater 完整停止、备份并校验 PostgreSQL、移除旧程序和服务、部署新版、恢复数据与服务，并在健康检查后启动新版控制中心和托盘。失败时按恢复记录回滚旧程序和服务状态；同目标和安装类型的中断事务可回滚/续跑。
 
-需要修复受管程序文件或 Novora 服务注册时，管理员可运行已安装版本对应的 `Novora-Setup-<version>.exe /NOVORAREPAIR`。Updater 在共享维护锁内调用修复脚本，修复仅覆盖 payload manifest 管理的非 PostgreSQL 程序文件并修复 Novora 服务注册；不会启动/停止服务，也不改动数据库、配置、日志或备份。普通失败自动回退；进程中断后再次修复先恢复同类未完成事务。当前 Inno 窗口保留静态阶段提示，尚未接回旧 Maintenance 的动态进度 UI。
+需要修复受管程序文件或 Novora 服务注册时，管理员可运行已安装版本对应的 `Novora-Setup-<version>.exe /NOVORAREPAIR`。Updater 在共享维护锁内调用修复脚本，修复仅覆盖 payload manifest 管理的非 PostgreSQL 程序文件并修复 Novora 服务注册；不会启动/停止服务，也不改动数据库、配置、日志或备份。普通失败自动回退；进程中断后再次修复先恢复同类未完成事务。
 
 Fresh-install file deployment and uninstall continue in Inno; uninstall runs the updater plan before Inno removes program files. Non-silent uninstall explicitly asks whether to delete the local database, configuration, backup and log directory; the default choice preserves data, and silent uninstall always preserves it. Updater build and script syntax checks do not replace Inno compilation or Windows VM install/uninstall acceptance.
 
