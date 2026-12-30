@@ -1,4 +1,4 @@
-﻿# Novora Windows 打包流程
+# Novora Windows 打包流程
 
 本文是 Windows 安装包、应用更新包和签名资产的完整操作手册。安装器、服务、托盘、控制中心、更新器与维护宿主都在本仓库；Web/API 业务源码不复制进来，构建时从独立的 Novora 源码 checkout 读取。
 
@@ -48,9 +48,9 @@ $env:NOVORA_SOURCE_ROOT = 'G:/Documents/Codex/Novora-Develop/Novora-development/
 
 ### GitHub 测试包
 
-在 [Windows 仓库 Actions](https://github.com/PikaNova/novora-windows/actions/workflows/build-test-installer.yml) 手动运行 **Build Windows test installer**。工作流分支选包含本轮 Windows 改动的远端分支；`source_ref` 填另一个仓库 `PikaNova/Novora-future` 的业务源码分支、标签或提交。下载生成的 `novora-windows-test-*` artifact，保留同包的 `build-info.json` 以对应源码提交。工作流依赖只读源码凭据 `NOVORA_SOURCE_TOKEN`，不需要发行密钥，不创建 Release；产物仅供隔离 VM 测试。
+在 [Windows 仓库 Actions](https://github.com/PikaNova/novora-windows/actions/workflows/build-test-installer.yml) 手动运行 **Build Windows test installer**。工作流分支选包含本轮 Windows 改动的远端分支；`source_ref` 填另一个仓库 `PikaNova/Novora-future` 的业务源码分支、标签或提交。下载生成的 `novora-windows-test-*` artifact，保留同包的 `build-info.json` 以对应源码提交。工作流依赖 `windows-release` environment 中的只读源码凭据 `NOVORA_SOURCE_TOKEN` 和在线更新签名密钥 `NOVORA_UPDATE_SIGNING_KEY_PEM`。runner 仅从该密钥派生公钥并注入 `updater/trust.json`，私钥不写入 payload 或 artifact；缺少密钥或格式错误时构建失败。该工作流不传完整安装载荷签名参数、不创建 Release；产物仅供隔离 VM 测试。
 
-正式签名构建只在可信发行环境进行。载荷签名覆盖产品、版本、应用 build ID 和完整文件清单；它不等于 Setup EXE 的 Authenticode 签名。正式发行须单独验证 Setup 的签名与发布者证书，不把测试 workflow 接入发行私钥。
+正式签名构建只在可信发行环境进行。载荷签名覆盖产品、版本、应用 build ID 和完整文件清单；它不等于 Setup EXE 的 Authenticode 签名。正式发行须单独验证 Setup 的签名与发布者证书，在线更新公钥信任配置与完整安装载荷签名分开配置；测试 workflow 当前不使用完整安装载荷签名私钥。
 
 `build.ps1` 依次完成：
 

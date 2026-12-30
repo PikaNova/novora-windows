@@ -253,6 +253,7 @@ public partial class MainWindow : Window
                 case "logOptions": ApplyWebLogOptions(root); break;
                 case "logRefresh": _ = RefreshLogsAsync(); break;
                 case "logExport": _ = ExportLogCommandAsync(); break;
+                case "logDiagnosticsBundle": _ = ExportDiagnosticsBundleCommandAsync(); break;
                 case "logOpenFolder": OpenLogsCommand(); break;
                 case "backupCreate": _ = CreateBackupCommandAsync(); break;
                 case "backupValidate": _ = SelectedBackupAsync("validate-backup.ps1", "归档结构校验通过；完整可恢复性需通过实际恢复验证。"); break;
@@ -820,6 +821,27 @@ public partial class MainWindow : Window
         await ExecuteAsync(() => File.WriteAllTextAsync(dialog.FileName, text, new System.Text.UTF8Encoding(true), lifetime.Token), "日志快照已导出。", "导出当前日志筛选结果");
     }
 
+    private async Task ExportDiagnosticsBundleCommandAsync()
+    {
+        var dialog = new SaveFileDialog
+        {
+            FileName = $"novora-diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.zip",
+            Filter = "Novora 诊断包|*.zip",
+            DefaultExt = ".zip",
+            AddExtension = true,
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        var consent = MessageBox.Show(this,
+            "诊断包会包含近期 Novora 日志、安装与更新状态、Windows 服务和 Novora 进程信息。不会收集 .env、数据库文件或备份；日志中的常见密码、令牌和连接串会先脱敏；日志也可能包含请求/业务错误内容，分享前请检查。包内仍可能包含 Windows 用户名和本机路径。继续生成？",
+            "收集 Novora 诊断包", MessageBoxButton.YesNo, MessageBoxImage.Information);
+        if (consent != MessageBoxResult.Yes) return;
+        try
+        {
+            await ExecuteAsync(() => DiagnosticsBundleBuilder.CreateAsync(dialog.FileName, lifetime.Token),
+                "诊断包已导出。", "收集 Windows 诊断信息");
+        }
+        catch (Exception exception) { SetMessage("诊断包导出失败：" + exception.Message); }
+    }
     private async Task RefreshBackupsAsync()
     {
         var (files, fingerprint) = await Task.Run(Runtime.ReadBackupsSnapshot, lifetime.Token);
