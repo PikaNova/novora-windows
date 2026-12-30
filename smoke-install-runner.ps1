@@ -28,7 +28,7 @@ $runner = $runner.Substring(0, $start) + $mock + $runner.Substring($end)
 # Keep nested deadlines separate: the prerequisite timeout must be allowed to fire
 # before the outer runner timeout, otherwise the test races two independent killers.
 $runner = $runner.Replace('$runtimeWatch.Elapsed.TotalSeconds -ge 300', '$runtimeWatch.Elapsed.TotalSeconds -ge 2')
-$runner = $runner.Replace('$script:stepTimeoutSeconds = if ($PrepareOnly -or $DeployStagedOnly -or $ClearStagingOnly -or $QuarantineStagingOnly -or $CleanupOnly -or $FullInstall) { 2700 } else { 1500 }', '$script:stepTimeoutSeconds = if (Test-Path (Join-Path $InstallRoot ''force-timeout.txt'')) { 8 } elseif ($PrepareOnly -or $DeployStagedOnly -or $ClearStagingOnly -or $QuarantineStagingOnly -or $CleanupOnly -or $FullInstall) { 2700 } else { 1500 }')
+$runner = $runner.Replace('$script:stepTimeoutSeconds = if ($fullInstallStageMode -or $ClearStagingOnly -or $QuarantineStagingOnly -or $CleanupOnly) { 2700 } else { 1500 }', '$script:stepTimeoutSeconds = if (Test-Path (Join-Path $InstallRoot ''force-timeout.txt'')) { 8 } elseif ($fullInstallStageMode -or $ClearStagingOnly -or $QuarantineStagingOnly -or $CleanupOnly) { 2700 } else { 1500 }')
 if ($runner -notmatch '\$runtimeWatch\.Elapsed\.TotalSeconds -ge 2' -or -not $runner.Contains("force-timeout.txt')) { 8 }")) {
   throw 'Timeout fixture did not separate the inner prerequisite and outer runner deadlines or recognize the full-install outer timeout.'
 }
@@ -118,7 +118,7 @@ try {
   Remove-Item -LiteralPath $recoveryMarker -Force
   $fullInstallData = Join-Path $root 'full-install-data'
   $fullInstallMarker = Join-Path $fullInstallData 'config\windows-install-recovery.json'
-  $fullInstallStage = Join-Path $root '.novora-staging\2.8.1'
+  $fullInstallStage = Join-Path $fullInstallData 'Updates\attempt-2.8.1-full-install'
   New-Item -ItemType Directory -Force -Path $fullInstallStage, $fullInstallData | Out-Null
   [IO.File]::WriteAllText((Join-Path $fullInstallData 'fail-deploy.txt'), '1')
   [IO.File]::WriteAllText((Join-Path $fullInstallData 'remove-recovery.txt'), '1')
@@ -133,33 +133,41 @@ try {
   New-Item -ItemType Directory -Force -Path $timeoutFullInstallData | Out-Null
   [IO.File]::WriteAllText((Join-Path $timeoutFullInstallData 'remove-recovery.txt'), '1')
   [IO.File]::WriteAllText((Join-Path $root 'force-timeout.txt'), '1')
-  & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'install-runner.ps1') -InstallRoot $root -DataRoot $timeoutFullInstallData -TargetVersion '2.8.1' -StagingRoot $fullInstallStage -FullInstall -LockAlreadyHeld -Silent
+  $timeoutFullInstallStage = Join-Path $timeoutFullInstallData 'Updates\attempt-2.8.1-timeout'
+  New-Item -ItemType Directory -Force -Path $timeoutFullInstallStage | Out-Null
+  & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'install-runner.ps1') -InstallRoot $root -DataRoot $timeoutFullInstallData -TargetVersion '2.8.1' -StagingRoot $timeoutFullInstallStage -FullInstall -LockAlreadyHeld -Silent
   $fullInstallTimeoutExit = $LASTEXITCODE
   [IO.File]::Delete((Join-Path $root 'force-timeout.txt'))
   if ($fullInstallTimeoutExit -eq 0 -or (Test-Path -LiteralPath $timeoutFullInstallMarker)) { throw "Full-install timeout did not fail and clear its recovery marker after rollback (exit=$fullInstallTimeoutExit)." }
   if (-not (Test-Path -LiteralPath (Join-Path $root 'recovery.marker')) -or [IO.File]::ReadAllText((Join-Path $root 'recovery.marker')) -ne ('rollback|' + $timeoutFullInstallData)) { throw 'Full-install prepare timeout did not run current-attempt rollback.' }
   Write-Output 'PASS: full-install prepare timeout rolls back through its current-attempt recovery marker'
-  $stagingParent = Join-Path $root '.novora-staging'
-  $stagingRoot = Join-Path $stagingParent '2.8.1'
+  $stagingParent = Join-Path $root 'Updates'
+  $stagingRoot = Join-Path $stagingParent 'attempt-2.8.1-fixture'
   $userSentinel = Join-Path $root 'user-data\keep.txt'
   New-Item -ItemType Directory -Force -Path (Join-Path $stagingRoot 'server-build\nested'), (Split-Path $userSentinel) | Out-Null
   [IO.File]::WriteAllText((Join-Path $stagingRoot 'package.json'), '{}')
   [IO.File]::WriteAllText((Join-Path $stagingRoot 'server-build\nested\payload.js'), 'synthetic')
   [IO.File]::WriteAllText($userSentinel, 'must survive')
-  $otherVersionCleanup = Join-Path $stagingParent ('.cleanup-2.8.2-' + ([Guid]::NewGuid().ToString('N')))
-  $currentVersionCleanup = Join-Path $stagingParent ('.cleanup-2.8.1-' + ([Guid]::NewGuid().ToString('N')))
+  $otherVersionCleanup = Join-Path $stagingParent ('.cleanup-attempt-2.8.2-old-' + ([Guid]::NewGuid().ToString('N')))
+  $currentVersionCleanup = Join-Path $stagingParent ('.cleanup-attempt-2.8.1-old-' + ([Guid]::NewGuid().ToString('N')))
   $invalidCleanup = Join-Path $stagingParent '.cleanup-invalid'
   New-Item -ItemType Directory -Force -Path $otherVersionCleanup, $currentVersionCleanup, $invalidCleanup | Out-Null
   [IO.File]::WriteAllText((Join-Path $currentVersionCleanup 'old.txt'), 'old')
-  & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'install-runner.ps1') -InstallRoot $root -DataRoot $root -TargetVersion '2.8.1' -StagingRoot $stagingRoot -QuarantineStagingOnly -LockAlreadyHeld -Silent
+  $cleanupChildCommand = $runner.Substring($runner.IndexOf("' -CleanupOnly -CleanupPath '"))
+  if ($cleanupChildCommand -notmatch '-LockAlreadyHeld -Silent' -or $runner -notmatch 'if \(-not \$LockAlreadyHeld\) \{ \$runnerMaintenance = Enter-NovoraMaintenance') { throw 'Cleanup child must inherit a parent-held maintenance lock while standalone CleanupOnly retains lock acquisition.' }
+  & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'install-runner.ps1') -InstallRoot $root -DataRoot $root -TargetVersion '2.8.1' -StagingRoot $stagingRoot -QuarantineStagingOnly -Silent
   if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $stagingRoot)) { throw 'Runner did not isolate the same-version staging tree.' }
-  for ($attempt = 0; $attempt -lt 40 -and (Test-Path -LiteralPath $currentVersionCleanup); $attempt++) { Start-Sleep -Milliseconds 250 }
-  $quarantined = @(Get-ChildItem -LiteralPath $stagingParent -Directory -Force | Where-Object { $_.Name -match '^\.cleanup-2\.8\.1-[0-9a-f]{32}$' })
-  if ($quarantined.Count -ne 0) { throw 'Runner left a current-version cleanup directory after scheduling background cleanup.' }
+  for ($attempt = 0; $attempt -lt 40; $attempt++) {
+    $quarantined = @(Get-ChildItem -LiteralPath $stagingParent -Directory -Force | Where-Object { $_.Name -match '^\.cleanup-attempt-2\.8\.1-[A-Za-z0-9._-]+-[0-9a-f]{32}$' })
+    if ($quarantined.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 250
+  }
+  $quarantined = @(Get-ChildItem -LiteralPath $stagingParent -Directory -Force | Where-Object { $_.Name -match '^\.cleanup-attempt-2\.8\.1-[A-Za-z0-9._-]+-[0-9a-f]{32}$' })
+  if ($quarantined.Count -ne 0) { throw ("Runner left a cleanup directory after scheduling background cleanup: " + ($quarantined.FullName -join ', ')) }
   if (-not (Test-Path -LiteralPath $userSentinel) -or -not (Test-Path -LiteralPath $otherVersionCleanup) -or -not (Test-Path -LiteralPath $invalidCleanup)) { throw 'Staging cleanup escaped its controlled version directory.' }
   Write-Output 'PASS: runner isolates same-version staging, protects user data, and filters cleanup residue by version'
 
-  $blockedTarget = Join-Path $stagingParent '2.8.1'
+  $blockedTarget = Join-Path $stagingParent 'attempt-2.8.1-blocked'
   $lockedFile = Join-Path $blockedTarget 'locked.txt'
   New-Item -ItemType Directory -Force -Path $blockedTarget | Out-Null
   [IO.File]::WriteAllText($lockedFile, 'locked')
@@ -195,7 +203,7 @@ try {
   if ($runtimeTimeoutJournal -and $runtimeTimeoutJournal.phase -eq 'step-timeout') { throw 'runtime prerequisite timeout was misreported as an outer runner timeout' }
   $owned = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq (Join-Path $root 'vc_redist.x64.exe') })
   if ($owned.Count -ne 0) { throw 'runtime timeout left the synthetic runtime process tree running' }
-  Remove-Item -LiteralPath $timeoutState -Force
+  Remove-Item -LiteralPath $timeoutState -Force -ErrorAction SilentlyContinue
   $lateWorker = Join-Path $root 'late-worker.ps1'
   [IO.File]::WriteAllText($lateWorker, "Start-Sleep -Seconds 12`r`n[IO.File]::WriteAllText((Join-Path `$PSScriptRoot 'late-worker.marker'), 'late')", (New-Object Text.UTF8Encoding($true)))
   Run-Fixture 'exit 0' $false -StepDelay

@@ -27,7 +27,7 @@ function Get-CimInstance { param($ClassName, $Filter, $ErrorAction) return $null
 try {
   New-Item -ItemType Directory -Force -Path "$data/config", "$data/backups" | Out-Null
   New-Item -ItemType Directory -Path $scripts | Out-Null
-  Copy-Item "$PSScriptRoot/operation-progress.ps1", "$PSScriptRoot/backup.ps1", "$PSScriptRoot/restore-backup.ps1", "$PSScriptRoot/validate-backup.ps1", "$PSScriptRoot/remove-backup.ps1" $scripts
+  Copy-Item "$PSScriptRoot/operation-progress.ps1", "$PSScriptRoot/install-database-common.ps1", "$PSScriptRoot/backup.ps1", "$PSScriptRoot/restore-backup.ps1", "$PSScriptRoot/validate-backup.ps1", "$PSScriptRoot/remove-backup.ps1" $scripts
   # Override SCM only in disposable script copies; never request a real service transition.
   [IO.File]::AppendAllText((Join-Path $scripts 'operation-progress.ps1'), @'
 

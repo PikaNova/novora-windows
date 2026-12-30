@@ -87,6 +87,18 @@ File.WriteAllText(fullJournalPath, "{\"attemptId\":\"probe\",\"phase\":\"rollbac
 Check(!UpdateStartGate.BlocksInstallRecovery(fullRecoveryPath, fullJournalPath), "restored rollback phase permits the recovery service start");
 File.WriteAllText(fullRecoveryPath, "{\"attemptId\":\"probe\",\"serviceWasRunning\":false}");
 Check(UpdateStartGate.BlocksInstallRecovery(fullRecoveryPath, fullJournalPath), "service that was stopped before setup stays blocked during recovery");
+if (OperatingSystem.IsWindows())
+{
+    var leaseId = Guid.NewGuid();
+    File.WriteAllText(fullJournalPath, $"{{\"attemptId\":\"probe\",\"phase\":\"health-starting\",\"healthStatus\":\"pending\",\"healthLeaseId\":\"{leaseId:D}\"}}");
+    using (FullInstallHealthLease.Create(leaseId))
+        Check(!UpdateStartGate.BlocksInstallRecovery(fullRecoveryPath, fullJournalPath), "matching split health stage permits a live worker's verification start");
+    Check(UpdateStartGate.BlocksInstallRecovery(fullRecoveryPath, fullJournalPath), "a stale health journal cannot authorize startup after the lease closes");
+}
+File.WriteAllText(fullJournalPath, "{\"attemptId\":\"probe\",\"phase\":\"services-started\",\"healthStatus\":\"deferred-stopped\"}");
+Check(UpdateStartGate.BlocksInstallRecovery(fullRecoveryPath, fullJournalPath), "a deferred check does not grant a service start");
+File.WriteAllText(fullJournalPath, "{\"attemptId\":\"different\",\"phase\":\"health-starting\",\"healthStatus\":\"pending\"}");
+Check(UpdateStartGate.BlocksInstallRecovery(fullRecoveryPath, fullJournalPath), "a different attempt cannot grant a service start");
 File.WriteAllText(fullRecoveryPath, "{\"attemptId\":\"probe\",\"serviceWasRunning\":true}");
 File.WriteAllText(fullJournalPath, "{\"attemptId\":\"probe\",\"phase\":\"committing\"}");
 Check(UpdateStartGate.BlocksInstallRecovery(fullRecoveryPath, fullJournalPath), "commit window blocks service start until cleanup is complete");
@@ -100,6 +112,70 @@ File.WriteAllText(fullJournalPath, "{\"attemptId\":\"different\",\"phase\":\"com
 Check(UpdateStartGate.BlocksInstallRecovery(fullRecoveryPath, fullJournalPath), "mismatched install attempts fail closed");
 File.WriteAllText(fullJournalPath, "not-json");
 Check(UpdateStartGate.BlocksInstallRecovery(fullRecoveryPath, fullJournalPath), "corrupt full-install journal fails closed");
+
+
+var initRoot = Path.Combine(root, "fresh-application");
+var initData = Path.Combine(root, "fresh-data");
+Directory.CreateDirectory(initRoot);
+Directory.CreateDirectory(Path.Combine(initData, "config"));
+var initRecovery = Path.Combine(initData, "config", "windows-install-recovery.json");
+var initJournal = Path.Combine(initData, "config", "windows-install-state.json");
+var initAttempt = Guid.NewGuid().ToString("D");
+const string initVersion = "2.8.5", initBuild = "123456789abc";
+var initExecutable = Path.Combine(initRoot, "versions", $"{initVersion}-{initBuild}", "NovoraServiceHost.exe");
+var initState = new Dictionary<string, object>
+{
+    ["attemptId"] = initAttempt, ["phase"] = "awaiting-initialization", ["healthStatus"] = "pending",
+    ["pendingInstallRoot"] = initRoot, ["pendingDataRoot"] = initData,
+    ["pendingVersion"] = initVersion, ["pendingBuildId"] = initBuild
+};
+File.WriteAllText(initRecovery, System.Text.Json.JsonSerializer.Serialize(new
+{
+    attemptId = initAttempt, installRoot = initRoot, targetVersion = initVersion, serviceWasRunning = false
+}));
+File.WriteAllText(Path.Combine(initRoot, "active-version.json"), System.Text.Json.JsonSerializer.Serialize(new
+{
+    version = initVersion, buildId = initBuild, directory = $"versions/{initVersion}-{initBuild}"
+}));
+void WriteInitJournal() => File.WriteAllText(initJournal, System.Text.Json.JsonSerializer.Serialize(initState));
+WriteInitJournal();
+Check(UpdateStartGate.BlocksInstallRecovery(initRecovery, initJournal, initExecutable), "fresh waiting for initialization does not permit ordinary startup");
+initState["phase"] = "initialization-health-starting";
+initState["healthLeaseId"] = Guid.NewGuid().ToString("D");
+WriteInitJournal();
+Check(UpdateStartGate.BlocksInstallRecovery(initRecovery, initJournal, initExecutable), "interrupted initialization has no live startup authorization");
+if (OperatingSystem.IsWindows())
+{
+    using var current = System.Security.Principal.WindowsIdentity.GetCurrent();
+    var claims = new System.Security.Principal.WindowsPrincipal(current);
+    var isAdmin = claims.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+    var eventSecurity = new System.Security.AccessControl.EventWaitHandleSecurity();
+    var owner = isAdmin
+        ? new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid, null)
+        : current.User!;
+    eventSecurity.SetOwner(owner);
+    eventSecurity.AddAccessRule(new System.Security.AccessControl.EventWaitHandleAccessRule(current.User!,
+        System.Security.AccessControl.EventWaitHandleRights.FullControl, System.Security.AccessControl.AccessControlType.Allow));
+    using var startup = System.Threading.EventWaitHandleAcl.Create(false, EventResetMode.ManualReset,
+        @"Global\Novora.InitializationHealth-" + initState["healthLeaseId"], out var created, eventSecurity);
+    Check(created && UpdateStartGate.BlocksInstallRecovery(initRecovery, initJournal, initExecutable) == !isAdmin,
+        isAdmin ? "administrator-owned live initialization lease permits the intended service" : "ordinary account cannot authorize initialization startup with its own event");
+    Check(UpdateStartGate.BlocksInstallRecovery(initRecovery, initJournal, Path.Combine(initRoot, "NovoraServiceHost.exe")),
+        "live event never permits a different executable");
+}
+initState["phase"] = "initialization-verified";
+initState["healthStatus"] = "verified";
+WriteInitJournal();
+Check(UpdateStartGate.BlocksInstallRecovery(initRecovery, initJournal, initExecutable), "prior verified evidence alone cannot authorize a restart before commit");
+initState["phase"] = "completed";
+initState["committedInstallRoot"] = initRoot;
+initState["committedVersion"] = initVersion;
+initState["committedBuildId"] = initBuild;
+WriteInitJournal();
+Check(!UpdateStartGate.BlocksInstallRecovery(initRecovery, initJournal, initExecutable), "matching committed fresh service can start while cleanup is pending");
+initState["committedBuildId"] = "0123456789ab";
+WriteInitJournal();
+Check(UpdateStartGate.BlocksInstallRecovery(initRecovery, initJournal, initExecutable), "different active build cannot use a fresh commit receipt");
 
 // ---------------------------------------------------------------------------
 // 2. Phase names are asserted against what the update engine really writes.

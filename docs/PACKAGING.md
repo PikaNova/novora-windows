@@ -1,4 +1,4 @@
-# Novora Windows 打包流程
+﻿# Novora Windows 打包流程
 
 本文是 Windows 安装包、应用更新包和签名资产的完整操作手册。安装器、服务、托盘、控制中心、更新器与维护宿主都在本仓库；Web/API 业务源码不复制进来，构建时从独立的 Novora 源码 checkout 读取。
 
@@ -7,7 +7,7 @@
 | 依赖 | 版本/说明 |
 | --- | --- |
 | Windows | x64，Windows 10 及以上 |
-| PowerShell | 5.1 或 PowerShell 7 |
+| PowerShell | 构建使用 PowerShell 7；目标机器的安装脚本兼容 Windows PowerShell 5.1 |
 | Node.js | 24（构建机需要；安装后的学校电脑不需要） |
 | .NET SDK | 10 |
 | Inno Setup | 6（提供 `ISCC.exe`） |
@@ -22,7 +22,7 @@
 
 ## 2. 一次完整打包
 
-在 Windows 仓库根目录执行：
+在 Windows 仓库根目录用 PowerShell 7 执行：
 
 ```powershell
 ./build.ps1 -SourceRoot <Novora 源码目录>
@@ -43,6 +43,14 @@ $env:NOVORA_SOURCE_ROOT = 'G:/Documents/Codex/Novora-Develop/Novora-development/
 | `-NodeVersion` | 打包的 Node.js 版本，默认 `24.18.0` |
 | `-PostgresVersion` | 打包的 PostgreSQL 版本，默认 `16.10` |
 | `-UpdateTrustFile <trust.json>` | 注入更新公钥信任配置；不传则更新通道保持关闭 |
+| `-FullInstallSigningKeyFile <PEM 文件>` | 签名完整安装载荷，编译强制验签的 Updater；公钥须匹配 `Assets/full-install-release-public.pem` |
+| `-DatabaseMigrationDirectory <目录>` | 可选；只接受经过评审的兼容 SQL，用于已有独立数据库的覆盖安装。常规新装包不传此项 |
+
+### GitHub 测试包
+
+在 [Windows 仓库 Actions](https://github.com/PikaNova/novora-windows/actions/workflows/build-test-installer.yml) 手动运行 **Build Windows test installer**。工作流分支选包含本轮 Windows 改动的远端分支；`source_ref` 填另一个仓库 `PikaNova/Novora-future` 的业务源码分支、标签或提交。下载生成的 `novora-windows-test-*` artifact，保留同包的 `build-info.json` 以对应源码提交。工作流依赖只读源码凭据 `NOVORA_SOURCE_TOKEN`，不需要发行密钥，不创建 Release；产物仅供隔离 VM 测试。
+
+正式签名构建只在可信发行环境进行。载荷签名覆盖产品、版本、应用 build ID 和完整文件清单；它不等于 Setup EXE 的 Authenticode 签名。正式发行须单独验证 Setup 的签名与发布者证书，不把测试 workflow 接入发行私钥。
 
 `build.ps1` 依次完成：
 
@@ -53,8 +61,8 @@ $env:NOVORA_SOURCE_ROOT = 'G:/Documents/Codex/Novora-Develop/Novora-development/
 5. 下载并解压固定版本的 Node.js、PostgreSQL 运行库与 VC++ Redistributable。
 6. 复制安装/初始化/备份/恢复/维修脚本与图标。
 7. 把版本号写入暂存 `operation-progress.ps1` 的两个标记（产品版本、PostgreSQL 版本），并保持 UTF-8 BOM；标记数量不为 1 会直接失败。
-8. 生成 `build-info.json` 与 `payload-files.json`。
-9. 调用 Inno Setup：`Novora.iss /DPayloadDir=<stage> /DInstallerOutputDir=<out>/installer /DAppVersion=<version>`。
+8. 生成 `build-info.json`、`payload-files.json` 和逐文件 `payload-hashes.json`；提供发行密钥时另写 `payload-hashes.sig`。
+9. 调用 Inno Setup，传入 stage、产物目录、应用版本及 manifest、Updater、交接脚本摘要。
 
 ## 3. 产物位置
 
@@ -78,11 +86,11 @@ artifacts/windows/
 
 ## 安装与部署流程
 
-完整安装包的新装和覆盖安装均由 Inno Setup 将载荷暂存到 {app}\.novora-staging\<版本>-<本次标识>，然后在 Setup 退出后启动暂存目录中的 NovoraUpdater。Updater 持有维护互斥锁并启动暂存包内的安装 runner；runner 根据安装类型执行各自的完整安装任务。运行库需要重启时，Inno 保存续跑脚本并通过 RunOnce 在重启后继续。
+Inno 先做新装只读预检和运行库检查，再把程序载荷释放到受保护的 `%ProgramData%\Novora\Updates\attempt-*`。运行库报告需重启时，Setup 在释放载荷前退出，管理员重启后手动重跑同一个包；不注册自动续跑。正常情况下 Setup 在 `ssPostInstall` 校验交接文件后等待 Updater，通过子进程退出码和同 attempt、同版本的成功回执确认结果。交互窗口与 worker 复用 Setup 的提权，使用与载荷分开的本次专用 .NET 解包目录；静默模式不打开 WPF，事务失败时保留恢复材料。
 
-新装先校验目标环境，再复制受管载荷并运行基础安装，随后打开初始化向导。覆盖安装先对运行中的现有 PostgreSQL 创建并验证保护备份，再停止 Novora、保存旧应用文件快照并部署新应用文件；PG 程序目录、服务和数据目录均从部署与恢复清单中排除，正常成功路径不恢复或导入备份。更新失败时，持久化恢复状态用于回滚旧应用文件并恢复 Novora 原运行状态；暂存与恢复材料在失败时保留；Updater 进程中断后，同目标、同安装类型的计划会按旧快照回滚并续跑覆盖安装，或从暂存载荷重做新装。
+覆盖安装冻结 Novora 业务写入，为现有 PostgreSQL 创建保护备份。版本部署不会改动 PostgreSQL 的运行时或服务路径。静态自检通过后先执行清单声明的[兼容迁移](PHASE2-DATABASE-PROTECTION.md)或 no-op，再切换指针、更新 Novora 服务路径并验证目标健康。服务禁用或数据库不可用会阻断，不改变启动策略。新装退出 10，必须从初始化向导验证服务和数据库后才提交并写 ARP。运行同一包可按原 attempt 的持久证据续跑，证据不足时先安全回滚。详细入口见[阶段 2 实现记录](PHASE2-IMPLEMENTATION-RECORD.md)。
 
-Updater 的完整安装、在线客户端/应用更新、应用恢复、`/NOVORAREPAIR` 和 Inno 卸载入口均由 Novora.MaintenanceCore 维护协调器持有共享锁并记录事务；各操作仍使用独立步骤。修复失败自动调用脚本回退，进程中断后先恢复同类事务。完整安装同目标、同安装类型中断后回滚覆盖快照或从载荷重做新装；不匹配事务会阻止继续。卸载分为默认保留 ProgramData 的计划和需非静默用户明确确认的完整删除计划；静默卸载默认保留。完整删除的 journal 存在数据目录外，成功后删除。完整安装成功后由 `launch-setup.ps1` 在 Updater 进程退出并验证成功回执后清理本次暂存目录；失败时保留恢复材料。旧 Maintenance WPF 宿主已从源码及打包链移除。Updater 构建通过；Inno 编译及真实 Windows VM 新装、修复和卸载验收尚未完成。
+提交后登记失败不会回滚已提交程序；同一构建与载荷且活动指针仍匹配时，重跑完整包只补登记。当前保留 Inno 生成的 `unins000.exe` 兼容入口。具体阶段、待验收差异及复现命令见 [阶段进度](WINDOWS-UPDATE-PHASE-PROGRESS.md) 和 [测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)。
 
 ## Windows 诊断包
 

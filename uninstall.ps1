@@ -35,8 +35,10 @@ $maintenance = $null
 if (-not $LockAlreadyHeld) { $maintenance = Enter-NovoraMaintenance $InstallRoot $DataRoot }
 Assert-NovoraUpdateReady $InstallRoot
 try {
-Assert-NovoraServicePath Novora (Join-Path $InstallRoot 'NovoraServiceHost.exe')
-Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $InstallRoot 'postgres\bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data')
+Get-NovoraServiceHostPath $InstallRoot -Registered | Out-Null
+$postgresRoot = Join-Path $InstallRoot 'runtime\postgres'
+if (-not (Test-Path -LiteralPath (Join-Path $postgresRoot 'bin\pg_ctl.exe') -PathType Leaf)) { $postgresRoot = Join-Path $InstallRoot 'postgres' }
+Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $postgresRoot 'bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data')
 Write-NovoraProgress -Stage uninstall -Item '停止 Novora 服务与独立数据库'
 $serviceName = "Novora"
 $postgresServiceName = "NovoraPostgreSQL"

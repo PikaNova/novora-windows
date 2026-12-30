@@ -15,6 +15,10 @@ $firewallRuleName = "Novora LAN Server"
 # Non-fatal items the operator should see; only a thrown error below is a failed run.
 $warnings = @()
 $applied = @()
+$maintenance = $null
+$pendingInstall = $null
+$initializationHealthLease = $null
+$freshInitializationStarted = $false
 if (-not $Version) { $Version = Get-NovoraProductVersion $InstallRoot }
 $logDirectory = Join-Path $DataRoot "logs"
 New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
@@ -23,6 +27,21 @@ try { Start-Transcript -Path $transcriptPath -Append | Out-Null } catch { }
 
 trap {
   $errorText = Protect-NovoraMessage $_.Exception.Message
+  if ($initializationHealthLease) { $initializationHealthLease.Dispose(); $initializationHealthLease = $null }
+  if ($freshInitializationStarted) {
+    # Retain config and the verified payload, but revoke start permission and
+    # stop only this installation's application service while maintenance is held.
+    try {
+      if ((Get-Service -Name $serviceName -ErrorAction SilentlyContinue).Status -in @('Running','StartPending','StopPending')) {
+        Assert-NovoraFullInstallServiceRegistration $InstallRoot $DataRoot
+        Request-NovoraService $serviceName stop
+        Wait-NovoraService $serviceName Stopped service '停止尚未通过健康验证的 Novora 服务' 45
+      }
+    } catch { $warnings += '未能停止尚未通过健康验证的 Novora 服务，请检查初始化日志。' }
+    try {
+      Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'awaiting-initialization' -AttemptId $pendingInstall.attemptId -HealthStatus 'pending' -HealthLeaseId '' -LastError $errorText | Out-Null
+    } catch { $warnings += '未能记录初始化失败；请重新打开向导继续。' }
+  }
   Write-Host (Protect-NovoraMessage $_.ScriptStackTrace)
   Write-NovoraProgress -Stage $script:NovoraStage -Item $script:NovoraItem -Status failed -Message $errorText
   try {
@@ -142,9 +161,22 @@ function Get-LanAddresses {
 
 Write-NovoraProgress -Stage preflight -Item '检查服务、参数与权限'
 Assert-Administrator
-$maintenance = Enter-NovoraMaintenance $InstallRoot $DataRoot
-Assert-NovoraServicePath Novora (Join-Path $InstallRoot 'NovoraServiceHost.exe')
-Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $InstallRoot 'postgres\bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data')
+$maintenance = Enter-NovoraMaintenance $InstallRoot $DataRoot -AllowInstallRecovery
+# Only this workflow accepts the matching fresh handoff; every other recovery
+# phase continues to block initialization just as it blocks other operations.
+$pendingInstall = Get-NovoraPendingInitialization $InstallRoot $DataRoot
+if ($pendingInstall) {
+  $InstallRoot = [string]$pendingInstall.pendingInstallRoot
+  $DataRoot = [string]$pendingInstall.pendingDataRoot
+  $Version = [string]$pendingInstall.pendingVersion
+  if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
+    Assert-NovoraFullInstallServiceRegistration $InstallRoot $DataRoot
+  }
+}
+Get-NovoraServiceHostPath $InstallRoot -Registered | Out-Null
+$postgresRoot = Join-Path $InstallRoot 'runtime\postgres'
+if (-not (Test-Path -LiteralPath (Join-Path $postgresRoot 'bin\pg_ctl.exe') -PathType Leaf)) { $postgresRoot = Join-Path $InstallRoot 'postgres' }
+Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $postgresRoot 'bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data')
 if (-not (Test-Path -LiteralPath $OptionsFile)) { throw "缺少设置参数文件：$OptionsFile" }
 $options = Get-Content -LiteralPath $OptionsFile -Raw | ConvertFrom-Json
 $port = if ($null -ne $options.port) { [int]$options.port } else { 3000 }
@@ -171,6 +203,12 @@ function Write-EnvAtomic([string]$Text) {
   } finally { if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force } }
 }
 
+if ($pendingInstall) {
+  # A previous verification can be replayed after a reboot or a failed finalizer.
+  # Invalidate it before changing any settings, not when rejecting invalid input.
+  Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'awaiting-initialization' -AttemptId $pendingInstall.attemptId -HealthStatus 'pending' -HealthLeaseId '' -LastError '' | Out-Null
+  $freshInitializationStarted = $true
+}
 # Only invalidate a previous completion after ownership/configuration checks and
 # while holding maintenance. A failed reinitialization must not retain success.
 $initializedPath = Join-Path $DataRoot 'config\windows-initialized.json'
@@ -202,7 +240,7 @@ if ($port -ne $oldPort) {
     $applied += "服务端口：$oldPort → $port"
   } catch {
     Write-EnvAtomic $envText
-    if ($running) { try { Start-NovoraInitializedServices -InstallRoot $InstallRoot -DataRoot $DataRoot -Port $oldPort } catch { $warnings += '恢复原端口后服务重启失败，请手动检查。' } }
+    if ($running -and -not $pendingInstall) { try { Start-NovoraInitializedServices -InstallRoot $InstallRoot -DataRoot $DataRoot -Port $oldPort } catch { $warnings += '恢复原端口后服务重启失败，请手动检查。' } }
     throw "端口修改失败，已恢复原配置：$($_.Exception.Message)"
   }
 }
@@ -270,7 +308,7 @@ if ($options.startMenuShortcut) {
 if ($options.trayStartup -and (Test-Path $launcherExe)) {
   New-NovoraShortcut $startupShortcut $launcherExe $InstallRoot $iconFile '--tray-host'
   $applied += "托盘登录启动：已启用"
-  if (-not (Get-Process -Name NovoraTray -ErrorAction SilentlyContinue)) {
+  if (-not $pendingInstall -and -not (Get-Process -Name NovoraTray -ErrorAction SilentlyContinue)) {
     if (-not (Start-NovoraShellShortcut $startupShortcut)) {
       $warnings += '未能交给 Windows 资源管理器启动托盘，本次已按当前权限直接启动；重新登录后会按登录启动托盘。'
       Start-Process -FilePath $launcherExe -ArgumentList '--tray-host' -WorkingDirectory $InstallRoot -WindowStyle Hidden
@@ -303,13 +341,23 @@ if ($null -ne $options.backupDaily) {
 
 Write-NovoraProgress -Stage verification -Item '检查数据库与业务服务状态'
 try {
-  Start-NovoraInitializedServices -InstallRoot $InstallRoot -DataRoot $DataRoot -Port $port
+  if ($pendingInstall) {
+    Assert-NovoraFullInstallServiceRegistration $InstallRoot $DataRoot
+    $leaseId = [Guid]::NewGuid()
+    $initializationHealthLease = New-NovoraInitializationHealthLease -LeaseId $leaseId
+    Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'initialization-health-starting' -AttemptId $pendingInstall.attemptId -HealthStatus 'pending' -HealthLeaseId $leaseId.ToString('D') | Out-Null
+    Start-NovoraInitializedServices -InstallRoot $InstallRoot -DataRoot $DataRoot -Port $port -ExpectedVersion $pendingInstall.pendingVersion -RequireOwnedListener
+  } else {
+    $deferredInstallHealth = Get-NovoraDeferredInstallHealth -InstallRoot $InstallRoot -DataRoot $DataRoot
+    Start-NovoraInitializedServices -InstallRoot $InstallRoot -DataRoot $DataRoot -Port $port -ExpectedVersion $deferredInstallHealth.committedVersion
+    if ($deferredInstallHealth) { Confirm-NovoraDeferredInstallHealth -DataRoot $DataRoot -State $deferredInstallHealth -Port $port }
+  }
 } catch {
   $verificationFailure = $_.Exception.Message
   if ($port -ne $oldPort -and $oldEnvText) {
     Write-EnvAtomic $oldEnvText
     Write-NovoraUtf8File -Path (Join-Path $DataRoot 'config\runtime.json') -Content ([ordered]@{ port = $oldPort; version = $Version } | ConvertTo-Json)
-    if ($previousServiceRunning) {
+    if ($previousServiceRunning -and -not $pendingInstall) {
       try {
         Request-NovoraService $serviceName stop
         Wait-NovoraService $serviceName Stopped service '等待恢复原端口前停止业务服务' 45
@@ -358,7 +406,7 @@ $result = [ordered]@{
 # application database has an initialized admin, that password may be stale and
 # Windows reinitialization does not reset the Novora account.
 Write-NovoraProgress -Stage account -Item '检查管理员账户初始化状态'
-$credentialState = Get-AdminCredentialState (Join-Path $InstallRoot "postgres") $DataRoot
+$credentialState = Get-AdminCredentialState $postgresRoot $DataRoot
 $result.adminCredentialState = $credentialState
 $credentialsPath = Join-Path $DataRoot "config\initial-credentials.txt"
 if ($credentialState -eq "uninitialized" -and (Test-Path -LiteralPath $credentialsPath)) {
@@ -367,6 +415,56 @@ if ($credentialState -eq "uninitialized" -and (Test-Path -LiteralPath $credentia
       Where-Object { $_ -match '^ADMIN_PASSWORD=' } | Select-Object -First 1
     if ($passwordLine) { $result.adminPassword = ($passwordLine -split '=', 2)[1].Trim() }
   } catch { $warnings += "无法读取初始化凭据：$($_.Exception.Message)" }
+}
+if ($pendingInstall) {
+  # Recheck handoff immediately before starting the elevated executable. The
+  # first-launch authorization ends before the finalizer takes maintenance.
+  $pendingInstall = Get-NovoraPendingInitialization $InstallRoot $DataRoot
+  $attempt = [string]$pendingInstall.pendingAttemptDirectory
+  $updater = Join-Path $attempt 'updater\NovoraUpdater.exe'
+  $arguments = @('--finalize-initialized-install', '--install-root', $InstallRoot, '--data-root', $DataRoot,
+    '--attempt-dir', $attempt, '--version', $Version, '--install-kind', 'fresh', '--attempt-id', $pendingInstall.attemptId)
+  if ($pendingInstall.pendingSilent) { $arguments += @('--silent', 'true') }
+  Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'initialization-verified' -AttemptId $pendingInstall.attemptId -HealthStatus 'verified' -InitializationVerifiedPort $port -HealthLeaseId '' -LastError '' | Out-Null
+  $freshInitializationStarted = $false
+  $initializationHealthLease.Dispose()
+  $initializationHealthLease = $null
+  $maintenance.ReleaseMutex()
+  $maintenance.Dispose()
+  $maintenance = $null
+
+  Write-NovoraProgress -Stage verification -Item '提交已通过健康验证的首次安装'
+  $previousBundleRoot = $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR
+  try {
+    $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR = $attempt + '-bundle'
+    $finalizer = Start-Process -FilePath $updater -ArgumentList (($arguments | ForEach-Object { ConvertTo-NovoraNativeArgument $_ }) -join ' ') -WorkingDirectory $attempt -WindowStyle Hidden -PassThru
+    try { $finalizer.WaitForExit(); $finalizationExitCode = $finalizer.ExitCode }
+    finally { $finalizer.Dispose() }
+  } finally { $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR = $previousBundleRoot }
+  if ($finalizationExitCode -ne 0) {
+    throw "首次安装登记未完成（退出码 $finalizationExitCode）。服务健康记录和暂存文件已保留，请从初始化向导重试。"
+  }
+  $maintenance = Enter-NovoraMaintenance $InstallRoot $DataRoot -AllowInstallRecovery
+  $journal = [IO.File]::ReadAllText((Join-Path $DataRoot 'config\windows-install-state.json')) | ConvertFrom-Json
+  if ($journal.phase -cne 'completed' -or $journal.healthStatus -cne 'verified' -or
+      $journal.attemptId -cne $pendingInstall.attemptId -or $journal.committedVersion -cne $Version -or
+      $journal.committedInstallRoot -ine $InstallRoot -or $journal.committedBuildId -cne $pendingInstall.pendingBuildId -or
+      $journal.committedManifestSha256 -cne $pendingInstall.pendingManifestSha256) {
+    throw '首次安装没有匹配的提交回执；请从初始化向导重试。'
+  }
+  if ($journal.metadataPending -eq $true) { $warnings += '应用已提交，Windows 已安装应用登记待补写。' }
+  elseif (-not (Test-Path -LiteralPath (Join-Path $DataRoot 'config\windows-install-recovery.json'))) {
+    try {
+      # The finalizer has exited, and the verified attempt is now fully committed.
+      foreach ($path in @($attempt, ($attempt + '-bundle'))) {
+        Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop
+      }
+    } catch { $warnings += '安装已提交；首次安装的暂存目录未完全清理。' }
+  }
+  if ($options.trayStartup -and -not (Get-Process -Name NovoraTray -ErrorAction SilentlyContinue) -and
+      -not (Start-NovoraShellShortcut $startupShortcut)) {
+    $warnings += '已启用托盘登录启动；未能立即启动托盘，可从 Windows 登录时启动。'
+  }
 }
 $result.warnings = $warnings
 Write-NovoraUtf8File -Path (Join-Path $configDirectory 'windows-initialized.json') -Content ($state | ConvertTo-Json -Depth 6)

@@ -1,7 +1,8 @@
 ﻿[CmdletBinding()]
 param(
   [Parameter(Mandatory = $true)][string]$InstallRoot,
-  [Parameter(Mandatory = $true)][string]$DataRoot
+  [Parameter(Mandatory = $true)][string]$DataRoot,
+  [Parameter(Mandatory = $true)][string]$LogPath
 )
 $ErrorActionPreference = 'Stop'
 $findings = [System.Collections.Generic.List[string]]::new()
@@ -15,17 +16,8 @@ function Test-SamePath([string]$First, [string]$Second) {
 }
 
 function Write-PreflightLog([string[]]$Lines) {
-  $logDirectory = Join-Path $DataRoot 'logs'
-  $log = Join-Path $logDirectory 'install-preflight.log'
-  try {
-    New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
-    [IO.File]::AppendAllLines($log, $Lines, (New-Object Text.UTF8Encoding($false)))
-    return $log
-  } catch {
-    $fallback = Join-Path $env:TEMP 'Novora-install-preflight.log'
-    [IO.File]::AppendAllLines($fallback, $Lines, (New-Object Text.UTF8Encoding($false)))
-    return $fallback
-  }
+  [IO.File]::WriteAllLines($LogPath, $Lines, [Text.UTF8Encoding]::new($true))
+  return $LogPath
 }
 
 try {
@@ -48,7 +40,7 @@ try {
 
   foreach ($relativePath in @(
     'package.json', 'active-version.json', 'NovoraServiceHost.exe', 'NovoraLauncher.exe',
-    'NovoraTray.exe', 'runtime\node.exe', 'postgres\bin\pg_ctl.exe', 'server-build\server\serve.js'
+    'NovoraTray.exe', 'runtime\node.exe', 'runtime\postgres\bin\pg_ctl.exe', 'postgres\bin\pg_ctl.exe', 'server-build\server\serve.js'
   )) {
     if (Test-Path -LiteralPath (Join-Path $InstallRoot $relativePath) -PathType Leaf -ErrorAction Stop) {
       $findings.Add("安装目标已包含 Novora 文件：$relativePath。")
@@ -62,12 +54,17 @@ try {
   }
   if (Test-Path -LiteralPath $DataRoot -ErrorAction Stop) {
     $dataEntries = @(Get-ChildItem -LiteralPath $DataRoot -Force -ErrorAction Stop)
-    $onlyPreflightLog = $dataEntries.Count -eq 1 -and $dataEntries[0].PSIsContainer -and $dataEntries[0].Name -eq 'logs'
-    if ($onlyPreflightLog) {
-      $logEntries = @(Get-ChildItem -LiteralPath $dataEntries[0].FullName -Force -ErrorAction Stop)
-      $onlyPreflightLog = $logEntries.Count -eq 1 -and -not $logEntries[0].PSIsContainer -and $logEntries[0].Name -eq 'install-preflight.log'
-    }
-    if ($dataEntries.Count -gt 0 -and -not $onlyPreflightLog) {
+    $unexpected = @($dataEntries | Where-Object {
+      if (-not $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $true }
+      $children = @(Get-ChildItem -LiteralPath $_.FullName -Force -ErrorAction Stop)
+      if ($_.Name -eq 'Updates') { return $children.Count -ne 0 }
+      if ($_.Name -ne 'logs') { return $true }
+      @($children | Where-Object {
+        $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+          $_.Name -notmatch '^(install-preflight\.log|installer-handoff\.log(\.1)?|inno-setup-\d{8}-\d{6}\.log)$'
+      }).Count -ne 0
+    })
+    if ($unexpected.Count -gt 0) {
       $findings.Add('ProgramData\Novora 已有内容；为避免覆盖恢复状态或疑似 Novora 数据，已阻止新装。')
     }
   }
@@ -78,9 +75,15 @@ try {
     $image = [regex]::Match([string]$service.PathName, '^\s*(?:"([^"]+)"|(\S+))')
     if (-not $image.Success) { throw "无法解析 Windows 服务 $serviceName 的启动路径。" }
     $registered = if ($image.Groups[1].Success) { $image.Groups[1].Value } else { $image.Groups[2].Value }
-    $expected = if ($serviceName -eq 'Novora') { Join-Path $InstallRoot 'NovoraServiceHost.exe' } else { Join-Path $InstallRoot 'postgres\bin\pg_ctl.exe' }
+    $expected = if ($serviceName -eq 'Novora') { Join-Path $InstallRoot 'NovoraServiceHost.exe' } else {
+      $postgresRuntime = Join-Path $InstallRoot 'runtime\postgres\bin\pg_ctl.exe'
+      if (-not (Test-Path -LiteralPath $postgresRuntime -PathType Leaf)) { $postgresRuntime = Join-Path $InstallRoot 'postgres\bin\pg_ctl.exe' }
+      $postgresRuntime
+    }
     if (-not (Test-SamePath $registered $expected)) {
       $findings.Add("Windows 服务 $serviceName 已注册到其它路径；未更改服务。")
+    } else {
+      $findings.Add("Windows 服务 $serviceName 已注册，但未找到可升级的 Novora 安装；未更改服务。")
     }
     if ($serviceName -eq 'NovoraPostgreSQL') {
       $dataArgument = [regex]::Match([string]$service.PathName, '(?i)(?:^|\s)-D\s+(?:"([^"]+)"|(\S+))')

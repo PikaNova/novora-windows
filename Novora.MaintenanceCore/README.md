@@ -18,7 +18,7 @@
 - `MaintenanceCoordinator(journalPath)` uses `Global\\Novora.DatabaseMaintenance`.
 - `RunAsync(MaintenancePlan, token)` runs stages in order and returns a durable terminal journal. Check `Status`; `RecoveryRequired` means the plan's automatic recovery did not finish. A busy lock throws `MaintenanceBusyException`.
 - `ReadJournal()` and `NeedsRecovery(...)` expose persisted state. `Running`, `RollingBack`, and `RecoveryRequired` block normal plans. A plan marked `IsRecovery` may process its matching operation-specific recovery. Recovery plans can provide `RecoverablePlanIds`; the coordinator checks this allowlist after acquiring the shared lock, preventing a recovery command from taking over a different operation that started after an entry precheck.
-- Each stage has an `ExecuteAsync` callback and may have a `RollbackAsync` compensation. On failure, the coordinator compensates the failing stage first, followed by completed stages in reverse order. Uninstall plans deliberately have no reverse compensation and resume forward on retry.
+- Each stage has an `ExecuteAsync` callback and may have a `RollbackAsync` compensation. When a normal plan fails, the coordinator compensates the failing stage first, followed by completed stages in reverse order. If a recovery plan itself fails, the coordinator keeps the journal at `RecoveryRequired`, records the recovery exception in `RecoveryFailure`, and does not compensate the recovery stage; the original transaction failure remains in `Failure`. Uninstall plans deliberately have no reverse compensation and resume forward on retry.
 
 Journal exception messages are persisted. Do not include secrets, SQL, command lines, or raw exception dumps in them.
 

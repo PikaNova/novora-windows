@@ -4,7 +4,7 @@ function Get-NovoraPayloadFiles([string]$Root, [string]$Relative = '', [switch]$
   if (-not (Test-Path -LiteralPath $directory)) { return }
   foreach ($entry in Get-ChildItem -LiteralPath $directory -Force) {
     if (-not $Relative -and ($entry.Name -in @('versions', '.novora-staging') -or $entry.Name -match '^unins\d+\.(exe|dat|msg)$')) { continue }
-    if ($PreservePostgres -and -not $Relative -and $entry.Name -ieq 'postgres') { continue }
+    if ($PreservePostgres -and ((-not $Relative -and $entry.Name -ieq 'postgres') -or ($Relative -ieq 'runtime' -and $entry.Name -ieq 'postgres'))) { continue }
     if ($Relative -eq 'updater' -and ($entry.PSIsContainer -or $entry.Name -notmatch '\.(exe|dll|pdb|deps\.json|runtimeconfig\.json)$' -and $entry.Name -notin @('trust.json', 'components.json'))) { continue }
     if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '程序目录包含链接，无法安全执行覆盖安装。' }
     $name = if ($Relative) { "$Relative\$($entry.Name)" } else { $entry.Name }
@@ -27,33 +27,65 @@ function Resolve-NovoraPayloadFile([string]$Root, [string]$Name) {
   return $path
 }
 
-function Copy-NovoraProgramRootSnapshot([string]$Source, [string]$Destination) {
+function Copy-NovoraProgramRootSnapshot([string]$Source, [string]$Destination, [switch]$PreservePostgres) {
   $sourceRoot = [IO.Path]::GetFullPath($Source).TrimEnd('\')
   $destinationRoot = [IO.Path]::GetFullPath($Destination).TrimEnd('\')
   if ($sourceRoot.Equals($destinationRoot, [StringComparison]::OrdinalIgnoreCase)) { throw '程序快照目录不能与安装目录相同。' }
   New-Item -ItemType Directory -Force -Path $destinationRoot | Out-Null
   foreach ($entry in Get-ChildItem -LiteralPath $sourceRoot -Force) {
-    if ($entry.Name -ieq '.novora-staging') { continue }
+    if ($entry.Name -in @('.novora-staging', 'versions')) { continue }
     if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "程序目录包含链接，无法创建完整回退快照：$($entry.FullName)" }
+    # Inno owns these files until the stable uninstaller replaces it.
+    if (-not $entry.PSIsContainer -and $entry.Name -match '^unins\d+\.(exe|dat|msg)$') { continue }
+    if ($PreservePostgres -and $entry.Name -ieq 'postgres') { continue }
+    if ($PreservePostgres -and $entry.Name -ieq 'runtime' -and $entry.PSIsContainer) {
+      $runtimeDestination = Join-Path $destinationRoot $entry.Name
+      New-Item -ItemType Directory -Force -Path $runtimeDestination | Out-Null
+      foreach ($runtimeEntry in Get-ChildItem -LiteralPath $entry.FullName -Force) {
+        if ($runtimeEntry.Name -ieq 'postgres') { continue }
+        if (($runtimeEntry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "程序目录包含链接，无法创建完整回退快照：$($runtimeEntry.FullName)" }
+        Copy-Item -LiteralPath $runtimeEntry.FullName -Destination (Join-Path $runtimeDestination $runtimeEntry.Name) -Recurse -Force
+      }
+      continue
+    }
     Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $destinationRoot $entry.Name) -Recurse -Force
   }
 }
 
-function Clear-NovoraProgramRoot([string]$Root) {
+function Clear-NovoraProgramRoot([string]$Root, [switch]$PreservePostgres) {
   $rootPath = [IO.Path]::GetFullPath($Root).TrimEnd('\')
   foreach ($entry in @(Get-ChildItem -LiteralPath $rootPath -Force)) {
-    if ($entry.Name -ieq '.novora-staging') { continue }
+    if ($entry.Name -in @('.novora-staging', 'versions', 'active-version.json')) { continue }
     if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "程序目录包含链接，拒绝清理：$($entry.FullName)" }
+    if (-not $entry.PSIsContainer -and $entry.Name -match '^unins\d+\.(exe|dat|msg)$') { continue }
+    if ($PreservePostgres -and $entry.Name -ieq 'postgres') { continue }
+    if ($PreservePostgres -and $entry.Name -ieq 'runtime' -and $entry.PSIsContainer) {
+      foreach ($runtimeEntry in @(Get-ChildItem -LiteralPath $entry.FullName -Force)) {
+        if ($runtimeEntry.Name -ieq 'postgres') { continue }
+        if (($runtimeEntry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "程序目录包含链接，拒绝清理：$($runtimeEntry.FullName)" }
+        Remove-Item -LiteralPath $runtimeEntry.FullName -Recurse -Force
+      }
+      continue
+    }
     Remove-Item -LiteralPath $entry.FullName -Recurse -Force
   }
 }
 
-function Restore-NovoraProgramRootSnapshot([string]$Snapshot, [string]$Destination) {
+function Restore-NovoraProgramRootSnapshot([string]$Snapshot, [string]$Destination, [switch]$PreservePostgres) {
   if (-not (Test-Path -LiteralPath $Snapshot -PathType Container)) { throw "缺少完整程序快照：$Snapshot" }
-  Clear-NovoraProgramRoot $Destination
+  Clear-NovoraProgramRoot $Destination -PreservePostgres:$PreservePostgres
   $destinationRoot = [IO.Path]::GetFullPath($Destination).TrimEnd('\')
   foreach ($entry in Get-ChildItem -LiteralPath $Snapshot -Force) {
     if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "程序快照包含链接，拒绝恢复：$($entry.FullName)" }
+    if ($PreservePostgres -and $entry.Name -ieq 'runtime' -and $entry.PSIsContainer) {
+      $runtimeDestination = Join-Path $destinationRoot $entry.Name
+      New-Item -ItemType Directory -Force -Path $runtimeDestination | Out-Null
+      foreach ($runtimeEntry in Get-ChildItem -LiteralPath $entry.FullName -Force) {
+        if (($runtimeEntry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "程序快照包含链接，拒绝恢复：$($runtimeEntry.FullName)" }
+        Copy-Item -LiteralPath $runtimeEntry.FullName -Destination (Join-Path $runtimeDestination $runtimeEntry.Name) -Recurse -Force
+      }
+      continue
+    }
     Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $destinationRoot $entry.Name) -Recurse -Force
   }
 }

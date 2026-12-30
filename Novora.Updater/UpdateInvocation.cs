@@ -16,7 +16,7 @@ public sealed record UpdateInvocation(
     bool OfflineFullInstall = false,
     string? InstallRoot = null,
     string? DataRoot = null,
-    string? StagingRoot = null,
+    string? AttemptRoot = null,
     string? Version = null,
     string? InstallKind = null,
     bool Silent = false,
@@ -32,7 +32,8 @@ public sealed record UpdateInvocation(
     string? ComponentArtifactPath = null,
     int? ComponentParentProcessId = null,
     string? ComponentTargetVersion = null,
-    string? ComponentChannel = null)
+    string? ComponentChannel = null,
+    bool FinalizeInitializedInstall = false)
 {
     public static string? TryGetAttemptId(string[] args)
     {
@@ -47,7 +48,7 @@ public sealed record UpdateInvocation(
             return ParseComponentInstall(args);
         if (args.Length > 0 && args[0] == "--install-release-component")
             return ParseReleaseComponentInstall(args);
-        if (args.Length > 0 && args[0] == "--offline-full-install")
+        if (args.Length > 0 && args[0] is "--offline-full-install" or "--finalize-initialized-install")
             return ParseOfflineFullInstall(args);
         if (args.Length > 0 && args[0] == "--offline-repair")
             return ParseOfflineRepair(args);
@@ -150,13 +151,15 @@ public sealed record UpdateInvocation(
             ? value : throw new ArgumentException("离线修复缺少参数：" + name);
         var installRoot = Path.GetFullPath(Required("--install-root"));
         var dataRoot = Path.GetFullPath(Required("--data-root"));
-        var stagingRoot = Path.GetFullPath(Required("--staging-root"));
+        var attemptRoot = AttemptDirectory.Validate(dataRoot, RequiredAttemptDirectory(values, "离线修复"));
         var version = Required("--version");
-        if (values.Keys.Any(x => x is not ("--install-root" or "--data-root" or "--staging-root" or "--version")) ||
+        var attemptId = values.GetValueOrDefault("--attempt-id");
+        if (values.Keys.Any(x => x is not ("--install-root" or "--data-root" or "--attempt-dir" or "--staging-root" or "--version" or "--attempt-id")) ||
+            (attemptId is not null && (!Guid.TryParseExact(attemptId, "D", out var parsedAttemptId) || parsedAttemptId == Guid.Empty)) ||
             !System.Text.RegularExpressions.Regex.IsMatch(version, @"^\d+\.\d+\.\d+$"))
             throw new ArgumentException("离线修复参数无效。");
-        return new(false, false, false, false, null, null, null, "offline", null, null, null, null,
-            false, installRoot, dataRoot, stagingRoot, version, null, silent, true);
+        return new(false, false, false, false, null, null, attemptId, "offline", null, null, null, null,
+            false, installRoot, dataRoot, attemptRoot, version, null, silent, true);
     }
     private static UpdateInvocation ParseOfflineUninstall(string[] args)
     {
@@ -204,13 +207,24 @@ public sealed record UpdateInvocation(
             ? value : throw new ArgumentException("离线完整安装缺少参数：" + name);
         var installRoot = Path.GetFullPath(Required("--install-root"));
         var dataRoot = Path.GetFullPath(Required("--data-root"));
-        var stagingRoot = Path.GetFullPath(Required("--staging-root"));
+        var attemptRoot = AttemptDirectory.Validate(dataRoot, RequiredAttemptDirectory(values, "离线完整安装"));
         var version = Required("--version");
         var kind = Required("--install-kind");
-        if (values.Keys.Any(x => x is not ("--install-root" or "--data-root" or "--staging-root" or "--version" or "--install-kind")) ||
-            !System.Text.RegularExpressions.Regex.IsMatch(version, @"^\d+\.\d+\.\d+$") || kind is not ("fresh" or "existing"))
+        var finalize = args[0] == "--finalize-initialized-install";
+        var attemptId = Required("--attempt-id");
+        if (values.Keys.Any(x => x is not ("--install-root" or "--data-root" or "--attempt-dir" or "--staging-root" or "--version" or "--install-kind" or "--attempt-id")) ||
+            !Guid.TryParseExact(attemptId, "D", out var parsedAttemptId) || parsedAttemptId == Guid.Empty ||
+            !System.Text.RegularExpressions.Regex.IsMatch(version, @"^\d+\.\d+\.\d+$") || kind is not ("fresh" or "existing") || finalize && kind != "fresh")
             throw new ArgumentException("离线完整安装参数无效。");
-        return new(false, false, false, false, null, null, null, "offline", null, null, null, null,
-            true, installRoot, dataRoot, stagingRoot, version, kind, silent);
+        return new(false, false, false, false, null, null, parsedAttemptId.ToString("D"), "offline", null, null, null, null,
+            true, installRoot, dataRoot, attemptRoot, version, kind, silent, FinalizeInitializedInstall: finalize);
+    }
+
+    private static string RequiredAttemptDirectory(IReadOnlyDictionary<string, string> values, string operation)
+    {
+        var hasAttempt = values.TryGetValue("--attempt-dir", out var attempt) && !string.IsNullOrWhiteSpace(attempt);
+        var hasLegacy = values.TryGetValue("--staging-root", out var legacy) && !string.IsNullOrWhiteSpace(legacy);
+        if (hasAttempt == hasLegacy) throw new ArgumentException(operation + "必须且只能指定一个 attempt 目录。");
+        return Path.GetFullPath(hasAttempt ? attempt! : legacy!);
     }
 }

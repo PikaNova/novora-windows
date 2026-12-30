@@ -14,12 +14,33 @@ function Assert($condition, $description) { if (-not $condition) { throw $descri
 $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'provision-services.ps1'), [ref]$null, [ref]$parseErrors)
 if ($parseErrors) { throw $parseErrors[0].Message }
-foreach ($name in @('Get-PostgresMemoryProfile','Set-PostgresMemoryProfile','Protect-NovoraCredentialFile','Initialize-BundledPostgres')) {
+foreach ($name in @('Get-NovoraServiceRegistration','Get-PostgresMemoryProfile','Set-PostgresMemoryProfile','Protect-NovoraCredentialFile','Initialize-BundledPostgres')) {
   $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false)
   . ([scriptblock]::Create($definition.Extent.Text))
 }
 try {
   New-Item -ItemType Directory -Force -Path $root, (Join-Path $root 'config') | Out-Null
+  $serviceRoot = Join-Path $root 'service-registration'
+  $serviceEnv = Join-Path $root 'config\.env'
+  New-Item -ItemType Directory -Force -Path (Join-Path $serviceRoot 'runtime'), (Join-Path $serviceRoot 'server-build\server') | Out-Null
+  [IO.File]::WriteAllText((Join-Path $serviceRoot 'NovoraServiceHost.exe'), 'host')
+  [IO.File]::WriteAllText((Join-Path $serviceRoot 'runtime\node.exe'), 'node')
+  [IO.File]::WriteAllText((Join-Path $serviceRoot 'server-build\server\serve.js'), 'flat-server')
+  $flatRegistration = Get-NovoraServiceRegistration $serviceRoot $serviceEnv
+  Assert ($flatRegistration.ApplicationRoot -eq [IO.Path]::GetFullPath($serviceRoot) -and $flatRegistration.BinaryPath -match [regex]::Escape('--app-root "' + [IO.Path]::GetFullPath($serviceRoot) + '"') -and $flatRegistration.BinaryPath -notmatch '--entrypoint') 'flat installation registers the stable service host without pinning an entrypoint'
+  $activeDirectory = 'versions/2.8.4-abcdef123456'
+  $activeRoot = Join-Path $serviceRoot $activeDirectory.Replace('/', '\')
+  New-Item -ItemType Directory -Force -Path (Join-Path $activeRoot 'server-build\server') | Out-Null
+  [IO.File]::WriteAllText((Join-Path $activeRoot 'NovoraServiceHost.exe'), 'host')
+  [IO.File]::WriteAllText((Join-Path $activeRoot 'server-build\server\serve.js'), 'active-server')
+  Remove-Item -LiteralPath (Join-Path $serviceRoot 'server-build\server\serve.js') -Force
+  [IO.File]::WriteAllText((Join-Path $serviceRoot 'active-version.json'), '{"version":"2.8.4","directory":"versions/2.8.4-abcdef123456","buildId":"abcdef123456"}')
+  $activeRegistration = Get-NovoraServiceRegistration $serviceRoot $serviceEnv
+  Assert ($activeRegistration.ApplicationRoot -eq [IO.Path]::GetFullPath($activeRoot) -and $activeRegistration.BinaryPath -match [regex]::Escape([IO.Path]::GetFullPath($activeRoot)) -and $activeRegistration.BinaryPath -match '--app-root' -and $activeRegistration.BinaryPath -match [regex]::Escape([IO.Path]::GetFullPath($serviceRoot)) -and $activeRegistration.BinaryPath -notmatch '--entrypoint') 'versioned installation registers the active version host while preserving the stable application root'
+  [IO.File]::WriteAllText((Join-Path $serviceRoot 'active-version.json'), '{"version":"2.8.4","directory":"versions/other","buildId":"abcdef123456"}')
+  $invalidRegistrationRejected = $false
+  try { Get-NovoraServiceRegistration $serviceRoot $serviceEnv | Out-Null } catch { $invalidRegistrationRejected = $true }
+  Assert $invalidRegistrationRejected 'service registration rejects an invalid active-version pointer'
   if ($ProgressOnly) {
     $env:NOVORA_PROGRESS_FILE = Join-Path $root 'progress.json'
     Write-NovoraProgress -Stage initial -Item 'initial write'
@@ -234,6 +255,10 @@ function Wait-NovoraHealth { throw 'Base installer attempted health check' }
   function Invoke-RestMethod { param($Uri, $TimeoutSec) return @{ok=$false} }
   try { Wait-NovoraHealth -Port $port -TimeoutSeconds 1 } catch { $healthFailed = $true }
   Assert $healthFailed 'failed HTTP health check cannot report initialization success'
+  function Invoke-RestMethod { param($Uri, $TimeoutSec) return @{ok=$true; version='2.8.3'} }
+  $versionMismatch = ''
+  try { Wait-NovoraHealth -Port $port -TimeoutSeconds 1 -ExpectedVersion '2.8.4' } catch { $versionMismatch = $_.Exception.Message }
+  Assert ($versionMismatch -match '服务版本不匹配：期望 2\.8\.4，实际 2\.8\.3') 'healthy HTTP response from the wrong application version is rejected'
   $watch = [Diagnostics.Stopwatch]::StartNew()
   $timeoutFailed = $false
   try { Wait-NovoraService Novora Running service 'fixture pending' 1 } catch { $timeoutFailed = $true }

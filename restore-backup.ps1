@@ -7,8 +7,9 @@ $backupRoot = [IO.Path]::GetFullPath((Join-Path $DataRoot 'backups'))
 $target = [IO.Path]::GetFullPath($BackupFile)
 if (-not $target.StartsWith($backupRoot.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($target) -notmatch '^novora-[\w-]+\.dump$') { throw '只能恢复 Novora 备份目录内的备份文件。' }
 if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw '备份文件不存在。' }
-$pgRestore = Join-Path $InstallRoot 'postgres\bin\pg_restore.exe'
-$pgDump = Join-Path $InstallRoot 'postgres\bin\pg_dump.exe'
+$postgresRoot = Get-NovoraPostgresRoot $InstallRoot
+$pgRestore = Join-Path $postgresRoot 'bin\pg_restore.exe'
+$pgDump = Join-Path $postgresRoot 'bin\pg_dump.exe'
 if (-not (Test-Path -LiteralPath $pgRestore) -or -not (Test-Path -LiteralPath $pgDump)) { throw '找不到内置 PostgreSQL 备份工具。' }
 $configPath = Join-Path $DataRoot 'config\.env'
 $databaseUrl = Get-Content -LiteralPath $configPath | Where-Object { $_ -match '^DATABASE_URL=' } | Select-Object -First 1

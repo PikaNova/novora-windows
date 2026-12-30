@@ -14,6 +14,7 @@ $script:events = New-Object 'Collections.Generic.List[string]'
 $native = (Get-Command Invoke-NovoraNative).ScriptBlock
 function Assert($condition, $description) { if (-not $condition) { throw $description }; Write-Output "PASS: $description" }
 function Assert-NovoraServicePath { param($Name, $Executable, $DataDirectory) }
+function Get-NovoraServiceHostPath { param($InstallRoot, [switch]$Registered) Join-Path $InstallRoot 'NovoraServiceHost.exe' }
 function Get-Service { param($Name, $ErrorAction) return [pscustomobject]@{Status='Stopped'} }
 function Request-NovoraService { param($Name, $Action)
   $script:events.Add("$Name $Action")

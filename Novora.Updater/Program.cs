@@ -1,6 +1,7 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Security.Principal;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Novora.Update;
 using Novora.Updater;
 using Novora.MaintenanceCore;
@@ -19,10 +20,14 @@ if (args.Length > 0 && args[0].Equals("--full-install-ui", StringComparison.Ordi
 
 UpdateTelemetry? telemetry = null;
 UpdateInvocation? invocation = null;
+UpdateInvocation? receiptInvocation = null;
+var offlineFailureStatus = "failed";
+var trustedOfflineResultPath = false;
 try
 {
     if (!new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)) throw new UnauthorizedAccessException("更新需要管理员权限。");
     invocation = UpdateInvocation.Parse(args);
+    receiptInvocation = invocation;
 
     var progress = new FileProgress(Path.Combine(root, "updater", "progress.json"), invocation.AttemptId);
     if (invocation.OfflineFullInstall || invocation.OfflineRepair || invocation.OfflineUninstall)
@@ -45,8 +50,21 @@ try
             ? purgeJournalPath
             : sharedJournalPath;
         var installCoordinator = new MaintenanceCoordinator(journalPath);
+        PayloadManifestIdentity? fullInstallPayload = null;
+        var metadataPending = false;
+        var healthLeaseId = Guid.NewGuid();
+        using var healthLease = invocation is { OfflineFullInstall: true, InstallKind: "existing" }
+            ? FullInstallHealthLease.Create(healthLeaseId) : null;
+        MaintenancePlan? fullInstallPlan = null;
+        LocalInstallHandoff? handoff = null;
+        if (invocation.OfflineRepair || invocation.OfflineFullInstall)
+        {
+            handoff = LocalInstallHandoff.Read(invocation);
+            trustedOfflineResultPath = true;
+        }
         if (invocation.OfflineRepair)
         {
+            ValidateOfflineFullInstallAttempt(invocation, handoff!);
             var repairMarker = Path.Combine(maintenanceDataRoot, "config", "windows-install-repair.json");
             var previous = installCoordinator.ReadJournal();
             if (MaintenanceCoordinator.NeedsRecovery(previous) && previous?.PlanId != "program-repair")
@@ -65,23 +83,61 @@ try
         }
         if (invocation.OfflineFullInstall)
         {
+            fullInstallPayload = ValidateOfflineFullInstallAttempt(invocation, handoff!);
             var previous = installCoordinator.ReadJournal();
-            if (MaintenanceCoordinator.NeedsRecovery(previous))
+            invocation = BindRetainedAttempt(invocation, previous, fullInstallPayload);
+            fullInstallPlan = CreateOfflineFullInstallPlan(invocation, healthLeaseId, fullInstallPayload, pending => metadataPending = pending);
+            if (!IsThisApplicationCommitted(invocation) && IsPendingInitialization(invocation, previous) &&
+                !invocation.FinalizeInitializedInstall)
             {
-                var expectedPlanId = "full-install-" + invocation.InstallKind;
-                if (previous?.PlanId != expectedPlanId || previous.TargetVersion != invocation.Version)
-                    throw new MaintenanceRecoveryRequiredException(previous!);
-                var recovery = new MaintenancePlan(expectedPlanId, invocation.Version,
-                    [ new MaintenanceStage("recover-and-resume-full-install", async _ =>
-                    {
-                        if (invocation.InstallKind == "existing") await RollbackOfflineFullInstallAsync(invocation);
-                        RunOfflineFullInstall(invocation);
-                    }) ], IsRecovery: true);
+                if (previous?.Checkpoint != fullInstallPlan.Checkpoint)
+                    throw new InvalidOperationException("上次全新安装等待初始化；请从开始菜单完成该安装的初始化后再运行安装器。");
+                WriteOfflineResult(receiptInvocation, "full-install", status: "awaiting-initialization");
+                return 10;
+            }
+            if (MaintenanceCoordinator.NeedsRecovery(previous) && previous?.PlanId == InstallRegistration.RetryPlanId)
+            {
+                // This plan never mutates the application. Retire the interrupted journal;
+                // the durable pending flag and build check below decide whether to retry ARP.
+                var recovery = new MaintenancePlan(InstallRegistration.RetryPlanId, previous.TargetVersion,
+                    [ new MaintenanceStage("retire-interrupted-registration", _ => Task.CompletedTask) ],
+                    IsRecovery: true, RecoverablePlanIds: [InstallRegistration.RetryPlanId]);
                 var recovered = installCoordinator.RunAsync(recovery).GetAwaiter().GetResult();
                 if (recovered.Status != MaintenanceStatus.Succeeded)
+                    throw new InvalidOperationException(recovered.RecoveryFailure ?? recovered.Failure ?? "上次应用登记的中断恢复未完成。");
+                previous = recovered;
+            }
+            var terminalCleanupPending = HasTerminalFullInstallCleanupPending(invocation);
+            var canContinue = MaintenanceCoordinator.IsContinuation(fullInstallPlan, previous);
+            if (!canContinue && invocation.FinalizeInitializedInstall && !IsThisApplicationCommitted(invocation))
+                throw new InvalidOperationException("没有与本次安装匹配的已验证初始化记录，未提交安装。");
+            if (!canContinue && (MaintenanceCoordinator.NeedsRecovery(previous) || terminalCleanupPending))
+            {
+                var expectedPlanId = "full-install-" + invocation.InstallKind;
+                var previousFullInstallPlan = previous?.PlanId is "full-install-fresh" or "full-install-existing";
+                if (MaintenanceCoordinator.NeedsRecovery(previous) && !previousFullInstallPlan)
+                    throw new MaintenanceRecoveryRequiredException(previous!);
+                var committed = ReadCommittedInstall(invocation) is not null;
+                if (!terminalCleanupPending && !committed && (previous?.PlanId != expectedPlanId || previous.TargetVersion != invocation.Version))
+                    throw new MaintenanceRecoveryRequiredException(previous!);
+                var recoveringPriorPlan = (terminalCleanupPending || committed) && previousFullInstallPlan;
+                var recoveryPlanId = recoveringPriorPlan ? previous!.PlanId : expectedPlanId;
+                var recoveryTargetVersion = recoveringPriorPlan ? previous!.TargetVersion : invocation.Version;
+                var recovery = new MaintenancePlan(recoveryPlanId, recoveryTargetVersion,
+                    [ new MaintenanceStage("rollback-interrupted-full-install", _ => RollbackOfflineFullInstallAsync(invocation)) ],
+                    IsRecovery: true, RecoverablePlanIds: [recoveryPlanId], Checkpoint: previous?.Checkpoint, BeforeStart: current =>
+                    {
+                        // Never compensate an install which advanced while waiting for the mutex.
+                        if (current?.TransactionId != previous?.TransactionId || current?.UpdatedAt != previous?.UpdatedAt ||
+                            IsPendingInitialization(invocation, current))
+                            throw new InvalidOperationException("安装事务已变化，未执行中断回滚。");
+                    });
+                var recovered = installCoordinator.RunAsync(recovery).GetAwaiter().GetResult();
+                if (recovered.Status != MaintenanceStatus.Succeeded)
+                {
+                    offlineFailureStatus = "rollback-failed";
                     throw new InvalidOperationException(recovered.RecoveryFailure ?? recovered.Failure ?? "完整安装中断恢复未完成。");
-                WriteOfflineResult(invocation, "full-install");
-                return 0;
+                }
             }
         }
         if (invocation.OfflineUninstall)
@@ -108,15 +164,66 @@ try
             WriteOfflineResult(invocation, uninstallPlanId);
             return 0;
         }
+        if (invocation.OfflineFullInstall &&
+            ReadCommittedInstall(invocation) is { } pendingInstall)
+        {
+            if (InstallRegistration.MatchesCommittedBuild(pendingInstall, invocation.InstallRoot!, invocation.Version!, fullInstallPayload!) &&
+                (pendingInstall["metadataPending"]?.GetValue<bool>() == true ||
+                    SameAttempt(pendingInstall["attemptId"]?.GetValue<string>(), invocation.AttemptId)))
+            {
+                var retryPending = true;
+                var retry = new MaintenancePlan(InstallRegistration.RetryPlanId, invocation.Version,
+                    [ new MaintenanceStage("finalize-metadata", _ =>
+                    {
+                        // Re-read the commit record and active pointer while holding the maintenance lock.
+                        var state = ReadCommittedInstall(invocation);
+                        if (state is null || !InstallRegistration.MatchesCommittedBuild(state, invocation.InstallRoot!, invocation.Version!, fullInstallPayload!))
+                            throw new InvalidOperationException("待登记的完整安装状态已变化，请重新运行安装器。");
+                        retryPending = state["metadataPending"]?.GetValue<bool>() == true &&
+                            FinalizeFullInstallMetadata(invocation, fullInstallPayload!);
+                        return Task.CompletedTask;
+                    }, _ => Task.CompletedTask) ]);
+                var retryJournal = installCoordinator.RunAsync(retry).GetAwaiter().GetResult();
+                if (retryJournal.Status != MaintenanceStatus.Succeeded)
+                    throw new InvalidOperationException(retryJournal.Failure ?? "已安装版本的应用登记未完成。");
+                WriteOfflineResult(receiptInvocation, "full-install", retryPending);
+                return 0;
+            }
+        }
         var plan = invocation.OfflineRepair
             ? new MaintenancePlan("program-repair", invocation.Version,
                 [ new MaintenanceStage("repair-managed-files", _ => RunOfflineRepairAsync(invocation), _ => RollbackOfflineRepairAsync(invocation)) ])
-            : new MaintenancePlan("full-install-" + invocation.InstallKind, invocation.Version,
-                [ new MaintenanceStage("deploy-full-install", _ => { RunOfflineFullInstall(invocation); return Task.CompletedTask; }, _ => RollbackOfflineFullInstallAsync(invocation)) ]);
+            : fullInstallPlan!;
         var installJournal = installCoordinator.RunAsync(plan).GetAwaiter().GetResult();
+        if (installJournal.Status == MaintenanceStatus.AwaitingInitialization && !invocation.FinalizeInitializedInstall)
+        {
+            WriteOfflineResult(receiptInvocation, "full-install", status: "awaiting-initialization");
+            return 10;
+        }
         if (installJournal.Status != MaintenanceStatus.Succeeded)
+        {
+            if (invocation.OfflineFullInstall && IsThisApplicationCommitted(invocation))
+            {
+                WriteOfflineResult(receiptInvocation, "full-install", true);
+                return 0;
+            }
+            offlineFailureStatus = installJournal.Status switch
+            {
+                MaintenanceStatus.RolledBack when !invocation.OfflineFullInstall ||
+                    ReadInstallObject(InstallStatePath(invocation)) is { } rolledBack &&
+                    SameAttempt(rolledBack["attemptId"]?.GetValue<string>(), invocation.AttemptId) &&
+                    rolledBack["phase"]?.GetValue<string>() == "rolled-back" => "rolled-back",
+                MaintenanceStatus.RecoveryRequired when installJournal.RecoveryFailure is not null => "rollback-failed",
+                _ => "failed"
+            };
             throw new InvalidOperationException(installJournal.RecoveryFailure is null ? installJournal.Failure ?? "完整安装事务失败。" : $"{installJournal.Failure} 自动恢复未完成：{installJournal.RecoveryFailure}");
-        WriteOfflineResult(invocation, invocation.OfflineRepair ? "repair" : "full-install");
+        }
+        if (invocation.OfflineFullInstall && IsCommittedFullInstallCleanupPending(invocation))
+        {
+            WriteOfflineResult(receiptInvocation, "full-install", true);
+            return 0;
+        }
+        WriteOfflineResult(receiptInvocation, invocation.OfflineRepair ? "repair" : "full-install", metadataPending);
         return 0;
     }
 
@@ -186,12 +293,25 @@ try
 }
 catch (Exception error)
 {
-    var resultRoot = invocation is { OfflineFullInstall: true } or { OfflineRepair: true } ? invocation.StagingRoot! : invocation is { OfflineUninstall: true } ? invocation.InstallRoot! : root;
-    Directory.CreateDirectory(Path.Combine(resultRoot, "updater"));
-    // Do not persist SQL output, connection strings, or native command lines.
-    UpdatePackage.WriteAtomic(Path.Combine(resultRoot, "updater", "result.json"), new { ok = false, exitCode = ExitCode(error), error = error.Message, time = DateTimeOffset.Now, attemptId = UpdateInvocation.TryGetAttemptId(args) });
+    var exitCode = offlineFailureStatus == "rollback-failed" ? 2 : ExitCode(error);
+    var resultRoot = receiptInvocation is { OfflineFullInstall: true } or { OfflineRepair: true } ? receiptInvocation.AttemptRoot!
+        : receiptInvocation is { OfflineUninstall: true } ? receiptInvocation.InstallRoot! : root;
+    if (error is not MaintenanceBusyException &&
+        (invocation is not ({ OfflineFullInstall: true } or { OfflineRepair: true }) || trustedOfflineResultPath))
+    {
+        try
+        {
+            // Do not persist SQL output, connection strings, or native command lines.
+            UpdatePackage.WriteAtomic(Path.Combine(resultRoot, "updater", "result.json"), new { ok = false, exitCode,
+                status = offlineFailureStatus, error = error.Message, time = DateTimeOffset.Now, attemptId = UpdateInvocation.TryGetAttemptId(args) });
+        }
+        catch (Exception receiptError) when (receiptError is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine("无法写入安装结果：" + receiptError.Message);
+        }
+    }
     Console.Error.WriteLine(error.Message);
-    return ExitCode(error);
+    return exitCode;
 }
 finally
 {
@@ -214,11 +334,20 @@ static async Task<string?> InstallReleaseComponentAsync(string root, string data
     }
     var platform = new WindowsComponentUpdatePlatform(root, progress, data);
     var engine = new WindowsComponentUpdateEngine(root, platform, platform);
-    var target = component == "updater" ? Path.Combine(root, "updater") : root;
     string? transactionId = null;
     var plan = new MaintenancePlan("windows-component-update-" + component, null,
     [ new MaintenanceStage("deploy-" + component, async token =>
     {
+        var target = component switch
+        {
+            "updater" => Path.Combine(root, "updater"),
+            "service-host" => EnvironmentPreflight.GetRegisteredNovoraServiceExecutable(root) is { } registeredHost
+                ? Path.GetDirectoryName(registeredHost)!
+                : File.Exists(Path.Combine(root, "active-version.json")) && UpdateEngine.ReadActive(root).Directory != "."
+                    ? throw new InvalidDataException("版本目录安装缺少 Novora 服务注册。请使用完整安装包修复。")
+                    : root,
+            _ => root
+        };
         var result = await engine.InstallAsync(component, target, invocation.ComponentArtifactPath!, trust,
             component == "service-host" ? "Novora" : null, invocation.ComponentParentProcessId, token, invocation.ComponentTargetVersion);
         if (result.Status is not ("Succeeded" or "PendingHelper"))
@@ -371,9 +500,99 @@ static Task RecoverApplicationUpdateAsync(string root, string data, IProgress<Up
 
 static bool SameAttempt(string? first, string? second) =>
     Guid.TryParse(first, out var firstId) && Guid.TryParse(second, out var secondId) && firstId == secondId;
-static void WriteOfflineResult(UpdateInvocation invocation, string operation) =>
-    UpdatePackage.WriteAtomic(Path.Combine(invocation.OfflineUninstall ? invocation.InstallRoot! : invocation.StagingRoot!, "updater", "result.json"),
-        new { ok = true, exitCode = 0, version = invocation.Version, operation, time = DateTimeOffset.Now, attemptId = invocation.AttemptId });
+static string RegistrationPendingPath(string dataRoot) => Path.Combine(dataRoot, "config", "arp-metadata-pending.json");
+
+static string InstallStatePath(UpdateInvocation invocation) =>
+    Path.Combine(invocation.DataRoot!, "config", "windows-install-state.json");
+
+static JsonObject? ReadInstallObject(string path) =>
+    File.Exists(path) ? JsonNode.Parse(File.ReadAllText(path))?.AsObject() : null;
+
+static UpdateInvocation BindRetainedAttempt(UpdateInvocation invocation, MaintenanceJournal? journal, PayloadManifestIdentity current)
+{
+    if (invocation.FinalizeInitializedInstall || journal?.Checkpoint is not { } checkpoint ||
+        journal.PlanId != "full-install-" + invocation.InstallKind ||
+        !(MaintenanceCoordinator.NeedsRecovery(journal) || journal.Status == MaintenanceStatus.RolledBack ||
+            journal.Status == MaintenanceStatus.Succeeded && journal.CompletedStages.Contains("rollback-interrupted-full-install")) ||
+        !string.Equals(checkpoint.InstallRoot, invocation.InstallRoot, StringComparison.OrdinalIgnoreCase) ||
+        !string.Equals(checkpoint.DataRoot, invocation.DataRoot, StringComparison.OrdinalIgnoreCase) ||
+        SameAttempt(checkpoint.AttemptId, invocation.AttemptId))
+        return invocation;
+    if (journal.TargetVersion != invocation.Version || checkpoint.BuildId != current.BuildId || checkpoint.ManifestSha256 != current.ManifestSha256)
+    {
+        if (invocation.InstallKind == "fresh")
+            throw new InvalidDataException("未完成的首次安装需要原构建对应的安装包；未接管其它构建的恢复状态。");
+        return invocation;
+    }
+    if (journal.Status == MaintenanceStatus.RolledBack ||
+        journal.Status == MaintenanceStatus.Succeeded && !IsPendingInitialization(invocation, journal))
+        return invocation; // The prior rollback finished; use the new, verified staging.
+    var retained = invocation with { AttemptRoot = checkpoint.AttemptRoot, AttemptId = checkpoint.AttemptId };
+    var retainedHandoff = LocalInstallHandoff.Read(retained);
+    ValidateOfflineFullInstallAttempt(retained, retainedHandoff);
+    return retained;
+}
+
+static JsonObject? ReadCommittedInstall(UpdateInvocation invocation)
+{
+    var path = InstallStatePath(invocation);
+    if (!File.Exists(path)) return null;
+    var state = JsonNode.Parse(File.ReadAllText(path))?.AsObject();
+    return state?["phase"]?.GetValue<string>() == "completed" &&
+        state["committedVersion"]?.GetValue<string>() == invocation.Version &&
+        string.Equals(state["committedInstallRoot"]?.GetValue<string>(), Path.GetFullPath(invocation.InstallRoot!), StringComparison.OrdinalIgnoreCase)
+        ? state : null;
+}
+
+// Compensation stops at the durable, attempt-bound commit. The live pointer is
+// required to replay ARP, not to decide whether committed files may be rolled back.
+static bool IsThisApplicationCommitted(UpdateInvocation invocation) =>
+    ReadCommittedInstall(invocation) is { } state &&
+    SameAttempt(state["attemptId"]?.GetValue<string>(), invocation.AttemptId);
+
+static bool FinalizeFullInstallMetadata(UpdateInvocation invocation, PayloadManifestIdentity payload)
+{
+    var marker = RegistrationPendingPath(invocation.DataRoot!);
+    try
+    {
+        var state = ReadCommittedInstall(invocation) ?? throw new InvalidOperationException("缺少已提交的完整安装记录。");
+        if (!InstallRegistration.MatchesCommittedBuild(state, invocation.InstallRoot!, invocation.Version!, payload))
+            throw new InvalidOperationException("已提交构建与当前安装载荷或活动指针不匹配，未写入应用登记。");
+        InstallRegistration.Register(invocation.InstallRoot!, invocation.Version!);
+        File.Delete(marker);
+        state["metadataPending"] = false;
+        UpdatePackage.WriteAtomic(InstallStatePath(invocation), state);
+        return false;
+    }
+    catch (Exception error) when (IsMetadataFailure(error))
+    {
+        try
+        {
+            UpdatePackage.WriteAtomic(marker, new { version = invocation.Version, buildId = payload.BuildId,
+                manifestSha256 = payload.ManifestSha256, error = error.Message, time = DateTimeOffset.Now });
+        }
+        catch (Exception markerError) when (IsMetadataFailure(markerError))
+        {
+            // COMMIT_APPLICATION already recorded metadataPending in the durable install state.
+            Console.Error.WriteLine($"应用登记待重试；无法写入附加诊断文件：{markerError.Message}");
+        }
+        return true;
+    }
+}
+
+static bool IsMetadataFailure(Exception error) =>
+    error is IOException or UnauthorizedAccessException or System.Security.SecurityException or ArgumentException or NotSupportedException or JsonException or InvalidOperationException;
+
+static void WriteOfflineResult(UpdateInvocation invocation, string operation, bool registrationPending = false, string? status = null)
+{
+    status ??= registrationPending ? "metadata-pending" : "succeeded";
+    var pendingInitialization = status == "awaiting-initialization";
+    UpdatePackage.WriteAtomic(Path.Combine(invocation.OfflineUninstall ? invocation.InstallRoot! : invocation.AttemptRoot!, "updater", "result.json"),
+        new { ok = !pendingInitialization, exitCode = pendingInitialization ? 10 : 0, status,
+            version = invocation.Version, operation, metadataPending = registrationPending,
+            healthStatus = pendingInitialization ? status : invocation.OfflineFullInstall ? ReadCommittedInstall(invocation)?["healthStatus"]?.GetValue<string>() : null,
+            time = DateTimeOffset.Now, attemptId = invocation.AttemptId });
+}
 
 static async Task RunOfflineUninstallAsync(UpdateInvocation invocation)
 {
@@ -390,54 +609,232 @@ static async Task RunOfflineUninstallAsync(UpdateInvocation invocation)
 }
 static async Task RunOfflineRepairAsync(UpdateInvocation invocation)
 {
-    var stageParent = Path.GetFullPath(Path.Combine(invocation.InstallRoot!, ".novora-staging")) + Path.DirectorySeparatorChar;
-    if (!Path.GetFullPath(invocation.StagingRoot!).StartsWith(stageParent, StringComparison.OrdinalIgnoreCase) || !Directory.Exists(invocation.StagingRoot!))
-        throw new InvalidDataException("修复暂存目录不在受控安装目录内。");
-    var script = Path.Combine(invocation.StagingRoot!, "repair-install.ps1");
+    var attemptRoot = AttemptDirectory.Validate(invocation.DataRoot!, invocation.AttemptRoot!);
+    var script = Path.Combine(attemptRoot, "repair-install.ps1");
     if (!File.Exists(script)) throw new FileNotFoundException("完整安装包缺少修复脚本。", script);
     await RunPowerShellAsync(invocation, script, rollback: false);
 }
 
 static Task RollbackOfflineRepairAsync(UpdateInvocation invocation) => RunPowerShellAsync(invocation,
-    Path.Combine(invocation.StagingRoot!, "repair-install.ps1"), rollback: true);
+    Path.Combine(invocation.AttemptRoot!, "repair-install.ps1"), rollback: true);
 
 static async Task RunPowerShellAsync(UpdateInvocation invocation, string script, bool rollback)
 {
     if (!File.Exists(script)) throw new FileNotFoundException("修复脚本缺失，无法执行恢复。", script);
     var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    var start = new ProcessStartInfo(powershell) { UseShellExecute = false, WorkingDirectory = invocation.StagingRoot! };
-    foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-InstallRoot", invocation.InstallRoot!, "-DataRoot", invocation.DataRoot!, "-StagingRoot", invocation.StagingRoot!, "-TargetVersion", invocation.Version!, "-LockAlreadyHeld" }) start.ArgumentList.Add(arg);
+    var start = new ProcessStartInfo(powershell) { UseShellExecute = false, WorkingDirectory = invocation.AttemptRoot! };
+    foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-InstallRoot", invocation.InstallRoot!, "-DataRoot", invocation.DataRoot!, "-StagingRoot", invocation.AttemptRoot!, "-TargetVersion", invocation.Version!, "-LockAlreadyHeld" }) start.ArgumentList.Add(arg);
     if (rollback) start.ArgumentList.Add("-Rollback");
-    if (invocation.Silent) start.ArgumentList.Add("-Silent");
     using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动安装修复脚本。");
     await process.WaitForExitAsync();
     if (process.ExitCode != 0) throw new InvalidOperationException($"安装修复脚本失败（退出码 {process.ExitCode}）。");
 }
-static async Task RollbackOfflineFullInstallAsync(UpdateInvocation invocation)
+static async Task RollbackOfflineFullInstallAsync(UpdateInvocation invocation, bool currentAttemptOnly = false)
 {
     var state = Path.Combine(invocation.DataRoot!, "config", "windows-install-recovery.json");
     if (!File.Exists(state)) return;
-    var script = Path.Combine(invocation.StagingRoot!, "restore-install-services.ps1");
-    if (!File.Exists(script)) script = Path.Combine(invocation.DataRoot!, "install-recovery", "engine", "restore-install-services.ps1");
+    bool preservePostgres;
+    using (var document = JsonDocument.Parse(File.ReadAllText(state)))
+    {
+        var root = document.RootElement;
+        preservePostgres = root.TryGetProperty("preservePostgres", out var preserve) && preserve.ValueKind == JsonValueKind.True;
+    }
+    var script = Path.Combine(invocation.DataRoot!, "install-recovery", "engine", "restore-install-services.ps1");
+    if (!File.Exists(script)) script = Path.Combine(invocation.AttemptRoot!, "restore-install-services.ps1");
     if (!File.Exists(script)) throw new FileNotFoundException("完整安装恢复脚本缺失。", script);
     var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    var start = new ProcessStartInfo(powershell) { UseShellExecute = false, WorkingDirectory = invocation.StagingRoot! };
+    var start = new ProcessStartInfo(powershell) { UseShellExecute = false, WorkingDirectory = invocation.AttemptRoot! };
     foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-InstallRoot", invocation.InstallRoot!, "-DataRoot", invocation.DataRoot!, "-Rollback", "-LockAlreadyHeld" }) start.ArgumentList.Add(arg);
-    if (invocation.InstallKind == "existing") start.ArgumentList.Add("-PreservePostgres");
+    if (preservePostgres) start.ArgumentList.Add("-PreservePostgres");
+    if (currentAttemptOnly)
+    {
+        start.ArgumentList.Add("-ExpectedAttemptId");
+        start.ArgumentList.Add(invocation.AttemptId!);
+    }
     using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动完整安装恢复流程。");
     await process.WaitForExitAsync();
     if (process.ExitCode != 0) throw new InvalidOperationException($"完整安装回滚失败（退出码 {process.ExitCode}）。");
 }
-static void RunOfflineFullInstall(UpdateInvocation invocation)
-{
-    var installRoot = invocation.InstallRoot!;
-    var dataRoot = invocation.DataRoot!;
-    var stagingRoot = invocation.StagingRoot!;
-    var expectedStage = Path.GetFullPath(Path.Combine(installRoot, ".novora-staging")) + Path.DirectorySeparatorChar;
-    if (!Path.GetFullPath(stagingRoot).StartsWith(expectedStage, StringComparison.OrdinalIgnoreCase) ||
-        !Directory.Exists(stagingRoot)) throw new InvalidDataException("完整安装暂存目录不在目标安装目录内。");
 
-    var manifestPath = Path.Combine(stagingRoot, "payload-files.json");
+static bool HasTerminalFullInstallCleanupPending(UpdateInvocation invocation)
+{
+    var marker = Path.Combine(invocation.DataRoot!, "config", "windows-install-recovery.json");
+    var journal = Path.Combine(invocation.DataRoot!, "config", "windows-install-state.json");
+    if (!File.Exists(marker) || !File.Exists(journal)) return false;
+    try
+    {
+        using var document = JsonDocument.Parse(File.ReadAllText(journal));
+        var root = document.RootElement;
+        return root.TryGetProperty("phase", out var phase) && phase.ValueKind == JsonValueKind.String &&
+            phase.GetString() is "completed" or "rolled-back";
+    }
+    catch (JsonException)
+    {
+        return false;
+    }
+}
+
+static bool IsCommittedFullInstallCleanupPending(UpdateInvocation invocation)
+{
+    if (!HasTerminalFullInstallCleanupPending(invocation)) return false;
+    try
+    {
+        using var document = JsonDocument.Parse(File.ReadAllText(Path.Combine(invocation.DataRoot!, "config", "windows-install-state.json")));
+        var root = document.RootElement;
+        return root.GetProperty("phase").GetString() == "completed" &&
+            root.TryGetProperty("attemptId", out var attempt) && attempt.ValueKind == JsonValueKind.String &&
+            string.Equals(attempt.GetString(), invocation.AttemptId, StringComparison.OrdinalIgnoreCase);
+    }
+    catch (Exception error) when (error is IOException or JsonException or InvalidOperationException or KeyNotFoundException)
+    {
+        return false;
+    }
+}
+
+static bool IsPendingInitialization(UpdateInvocation invocation, MaintenanceJournal? journal)
+{
+    if (journal?.Status == MaintenanceStatus.AwaitingInitialization) return true;
+    return ReadInstallObject(InstallStatePath(invocation))?["phase"]?.GetValue<string>() is
+        "awaiting-initialization" or "initialization-health-starting" or "initialization-verified";
+}
+
+static bool HasFullInstallCheckpoint(UpdateInvocation invocation, MaintenanceJournal journal)
+{
+    var last = journal.CompletedStages.LastOrDefault();
+    if (last == "await-initialization" && !invocation.FinalizeInitializedInstall) return false;
+    if (invocation.FinalizeInitializedInstall && last != "await-initialization") return false;
+    // Revalidation of staged bytes happens before this callback. Do not infer that an
+    // in-progress activation or service start completed from its subprocess log.
+    if (last is null or "validate-attempt" or "preflight")
+        return !File.Exists(Path.Combine(invocation.DataRoot!, "config", "windows-install-recovery.json"));
+    var state = ReadInstallObject(InstallStatePath(invocation));
+    var recovery = ReadInstallObject(Path.Combine(invocation.DataRoot!, "config", "windows-install-recovery.json"));
+    if (state is null || recovery is null ||
+        !SameAttempt(state["attemptId"]?.GetValue<string>(), invocation.AttemptId) ||
+        !SameAttempt(recovery["attemptId"]?.GetValue<string>(), invocation.AttemptId) ||
+        recovery["targetVersion"]?.GetValue<string>() != invocation.Version ||
+        !string.Equals(recovery["installRoot"]?.GetValue<string>(), invocation.InstallRoot, StringComparison.OrdinalIgnoreCase))
+        return false;
+    var phase = state["phase"]?.GetValue<string>();
+    var checkpoint = journal.Checkpoint!;
+    if (last is "deploy-version" or "staged-self-test" or "migrate" or "update-service-path")
+    {
+        var target = ReadInstallObject(Path.Combine(invocation.DataRoot!, "config", "windows-install-target.json"));
+        if (target is null || !SameAttempt(target["attemptId"]?.GetValue<string>(), checkpoint.AttemptId) ||
+            target["targetVersion"]?.GetValue<string>() != invocation.Version ||
+            target["targetBuildId"]?.GetValue<string>() != checkpoint.BuildId ||
+            target["targetDirectory"]?.GetValue<string>() != $"versions/{invocation.Version}-{checkpoint.BuildId}" ||
+            !Directory.Exists(Path.Combine(invocation.InstallRoot!, "versions", $"{invocation.Version}-{checkpoint.BuildId}")) ||
+            (last != "deploy-version" && target["selfTestPassed"]?.GetValue<bool>() != true))
+            return false;
+    }
+    return last switch
+    {
+        "write-freeze" => phase == "write-frozen",
+        "db-backup" => phase == "database-protected" && recovery["backupInProgress"]?.GetValue<bool>() == false &&
+            (recovery["databaseProtected"]?.GetValue<bool>() != true || File.Exists(recovery["databaseBackupPath"]?.GetValue<string>())),
+        "snapshot-program" => phase == "program-root-cleaned" && recovery["snapshotReady"]?.GetValue<bool>() == true &&
+            Directory.Exists(Path.Combine(invocation.DataRoot!, "install-recovery", "files")),
+        "deploy-version" => phase == "version-deployed",
+        "staged-self-test" => phase == "version-self-tested",
+        "migrate" => phase == "database-migrated" && IsMigrationCheckpoint(invocation, checkpoint),
+        "update-service-path" => phase == "service-path-updated" &&
+            File.Exists(Path.Combine(invocation.InstallRoot!, "active-version.json")) &&
+            UpdateEngine.ReadActive(invocation.InstallRoot!) is var active &&
+            active.Version == invocation.Version && active.BuildId == checkpoint.BuildId,
+        "await-initialization" => phase == "initialization-verified" && state["healthStatus"]?.GetValue<string>() == "verified" &&
+            state["pendingVersion"]?.GetValue<string>() == invocation.Version &&
+            state["pendingBuildId"]?.GetValue<string>() == checkpoint.BuildId &&
+            state["pendingManifestSha256"]?.GetValue<string>() == checkpoint.ManifestSha256 &&
+            string.Equals(state["pendingAttemptDirectory"]?.GetValue<string>(), checkpoint.AttemptRoot, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(state["pendingDataRoot"]?.GetValue<string>(), checkpoint.DataRoot, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(state["pendingInstallRoot"]?.GetValue<string>(), checkpoint.InstallRoot, StringComparison.OrdinalIgnoreCase) &&
+            state["pendingSilent"]?.GetValue<bool>() == invocation.Silent,
+        _ => false
+    };
+}
+
+static bool IsMigrationCheckpoint(UpdateInvocation invocation, MaintenanceCheckpoint checkpoint)
+{
+    var report = ReadInstallObject(Path.Combine(invocation.DataRoot!, "config", "windows-install-database-migration.json"));
+    return report is not null && SameAttempt(report["attemptId"]?.GetValue<string>(), checkpoint.AttemptId) &&
+        report["targetVersion"]?.GetValue<string>() == invocation.Version &&
+        report["buildId"]?.GetValue<string>() == checkpoint.BuildId &&
+        report["manifestSha256"]?.GetValue<string>() == checkpoint.ManifestSha256 &&
+        report["status"]?.GetValue<string>() is "applied" or "already-applied" or "no-op";
+}
+
+static MaintenancePlan CreateOfflineFullInstallPlan(UpdateInvocation invocation, Guid healthLeaseId, PayloadManifestIdentity payload, Action<bool> reportMetadataPending)
+{
+    static Task NoRollback(CancellationToken _) => Task.CompletedTask;
+    var checkpoint = new MaintenanceCheckpoint(invocation.AttemptId!, invocation.AttemptRoot!, invocation.InstallRoot!,
+        invocation.DataRoot!, payload.BuildId, payload.ManifestSha256);
+    var stages = new List<MaintenanceStage>
+    {
+        new("validate-attempt", _ => Task.CompletedTask, NoRollback),
+        new("preflight", _ => RunOfflineFullInstallStageAsync(invocation, "-PreflightOnly"), NoRollback),
+        new("write-freeze",
+            _ => RunOfflineFullInstallStageAsync(invocation, "-PreparationStage", "FreezeWrites"),
+            _ => RollbackOfflineFullInstallAsync(invocation, currentAttemptOnly: true)),
+        new("db-backup",
+            _ => RunOfflineFullInstallStageAsync(invocation, "-PreparationStage", "ProtectDatabase"), NoRollback),
+        new("snapshot-program",
+            _ => RunOfflineFullInstallStageAsync(invocation, "-PreparationStage", "SnapshotProgram"), NoRollback),
+        new("deploy-version",
+            _ => RunOfflineFullInstallStageAsync(invocation, "-DeployVersionOnly"), NoRollback),
+        new("staged-self-test",
+            _ => RunOfflineFullInstallStageAsync(invocation, "-StagedSelfTestOnly"), NoRollback),
+        new("migrate",
+            _ => RunOfflineFullInstallStageAsync(invocation, "-MigrateOnly", payload: payload), NoRollback),
+        new("activate-version", _ =>
+        {
+            if (!IsMigrationCheckpoint(invocation, checkpoint))
+                throw new InvalidDataException("缺少与当前安装匹配的数据库迁移结果，未激活程序。");
+            return RunOfflineFullInstallStageAsync(invocation, "-ActivateVersionOnly");
+        }, NoRollback)
+    };
+    if (invocation.InstallKind == "fresh")
+        stages.Add(new MaintenanceStage("base-install",
+            _ => RunOfflineFullInstallStageAsync(invocation, "-BaseInstallOnly"), NoRollback));
+    stages.Add(new MaintenanceStage("create-shortcuts",
+        _ => RunOfflineFullInstallStageAsync(invocation, "-ShortcutsOnly"), NoRollback));
+    if (invocation.InstallKind == "fresh")
+        stages.Add(new MaintenanceStage("await-initialization",
+            _ => RunOfflineFullInstallStageAsync(invocation, "-FullInstallStage", "AwaitInitialization", payload: payload), NoRollback));
+    else
+    {
+        stages.Add(new MaintenanceStage("update-service-path",
+            _ => RunOfflineFullInstallStageAsync(invocation, "-FullInstallStage", "UpdateServicePath"), NoRollback));
+        stages.Add(new MaintenanceStage("start-services",
+            _ => RunOfflineFullInstallStageAsync(invocation, "-FullInstallStage", "StartServices", healthLeaseId), NoRollback));
+        stages.Add(new MaintenanceStage("health-check",
+            _ => RunOfflineFullInstallStageAsync(invocation, "-FullInstallStage", "HealthCheck"), NoRollback));
+    }
+    stages.Add(new MaintenanceStage("commit-application",
+        _ => RunOfflineFullInstallStageAsync(invocation, "-FullInstallStage", "CommitApplication", payload: payload!), NoRollback));
+    stages.Add(new MaintenanceStage("finalize-metadata", _ =>
+    {
+        reportMetadataPending(!IsCommittedFullInstallCleanupPending(invocation)
+            ? FinalizeFullInstallMetadata(invocation, payload) : true);
+        return Task.CompletedTask;
+    }, NoRollback));
+    return new MaintenancePlan("full-install-" + invocation.InstallKind, invocation.Version, stages,
+        IsApplicationCommitted: () => IsThisApplicationCommitted(invocation),
+        Checkpoint: checkpoint,
+        CanContinue: journal => HasFullInstallCheckpoint(invocation, journal),
+        PauseAfterStage: invocation.InstallKind == "fresh" ? "await-initialization" : null,
+        RequireContinuation: invocation.FinalizeInitializedInstall,
+        PreservePausedCheckpointOnFailure: invocation.FinalizeInitializedInstall,
+        CanResumeInterruptedPause: journal => invocation.FinalizeInitializedInstall &&
+            journal.CurrentStage is "await-initialization" or "commit-application" &&
+            ReadInstallObject(InstallStatePath(invocation))?["phase"]?.GetValue<string>() == "initialization-verified");
+}
+
+static PayloadManifestIdentity ValidateOfflineFullInstallAttempt(UpdateInvocation invocation, LocalInstallHandoff handoff)
+{
+    var attemptRoot = AttemptDirectory.Validate(invocation.DataRoot!, invocation.AttemptRoot!);
+
+    var manifestPath = Path.Combine(attemptRoot, "payload-files.json");
     using var manifest = JsonDocument.Parse(File.ReadAllText(manifestPath));
     if (manifest.RootElement.ValueKind != JsonValueKind.Array) throw new InvalidDataException("完整安装文件清单格式无效。");
     var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -448,55 +845,53 @@ static void RunOfflineFullInstall(UpdateInvocation invocation)
         if (Path.IsPathRooted(relative) || relative.Split(Path.DirectorySeparatorChar).Any(x => x is "" or "." or ".."))
             throw new InvalidDataException("完整安装文件清单包含越界路径。");
         if (!files.Add(relative)) throw new InvalidDataException("完整安装文件清单包含重复路径。");
-        var source = Path.GetFullPath(Path.Combine(stagingRoot, relative));
-        var stagePrefix = Path.GetFullPath(stagingRoot) + Path.DirectorySeparatorChar;
+        var source = Path.GetFullPath(Path.Combine(attemptRoot, relative));
+        var stagePrefix = Path.GetFullPath(attemptRoot) + Path.DirectorySeparatorChar;
         if (!source.StartsWith(stagePrefix, StringComparison.OrdinalIgnoreCase) || !File.Exists(source) ||
             (File.GetAttributes(source) & FileAttributes.ReparsePoint) != 0)
             throw new InvalidDataException("完整安装暂存文件缺失或无效：" + relative);
     }
     if (files.Count == 0) throw new InvalidDataException("完整安装文件清单为空。");
+    var payload = PayloadManifest.Validate(attemptRoot, files, invocation.Version!,
+        allowDatabaseMigration: invocation.OfflineRepair || invocation.InstallKind == "existing" &&
+            File.Exists(Path.Combine(invocation.DataRoot!, "postgres-data", "PG_VERSION")))
+        ?? throw new InvalidDataException("完整安装清单缺少构建身份。");
+    handoff.VerifyPayload(payload);
+    return payload;
+}
 
-    if (invocation.InstallKind == "fresh")
-    {
-        Directory.CreateDirectory(installRoot);
-        foreach (var entry in Directory.EnumerateFileSystemEntries(installRoot))
-        {
-            var name = Path.GetFileName(entry);
-            if (name.Equals(".novora-staging", StringComparison.OrdinalIgnoreCase) ||
-                System.Text.RegularExpressions.Regex.IsMatch(name, @"^unins\d+\.(exe|dat|msg)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase)) continue;
-            var relative = Path.GetRelativePath(installRoot, entry);
-            if (Directory.Exists(entry))
-            {
-                if (Directory.EnumerateFiles(entry, "*", SearchOption.AllDirectories).Any(file => !files.Contains(Path.GetRelativePath(installRoot, file))))
-                    throw new InvalidDataException("新安装目标目录包含非安装文件，拒绝覆盖：" + relative);
-            }
-            else if (!files.Contains(relative)) throw new InvalidDataException("新安装目标目录包含非安装文件，拒绝覆盖：" + relative);
-        }
-
-        foreach (var relative in files)
-        {
-            var source = Path.Combine(stagingRoot, relative);
-            var destination = Path.Combine(installRoot, relative);
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            File.Copy(source, destination, overwrite: true);
-        }
-    }
-
-    var runner = Path.Combine(stagingRoot, "install-runner.ps1");
+static async Task RunOfflineFullInstallStageAsync(UpdateInvocation invocation, string mode, string? stage = null, Guid? healthLeaseId = null, PayloadManifestIdentity? payload = null)
+{
+    var installRoot = invocation.InstallRoot!;
+    var dataRoot = invocation.DataRoot!;
+    var attemptRoot = AttemptDirectory.Validate(dataRoot, invocation.AttemptRoot!);
+    var runner = Path.Combine(attemptRoot, "install-runner.ps1");
     if (!File.Exists(runner)) throw new InvalidDataException("完整安装包缺少 install-runner.ps1。");
     var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    var start = new ProcessStartInfo(powershell) { UseShellExecute = false, WorkingDirectory = stagingRoot };
-    start.Environment["NOVORA_PROGRESS_FILE"] = Path.Combine(stagingRoot, "updater", "progress.json");
-    start.Environment["NOVORA_ATTEMPT_ID"] = invocation.AttemptId ?? Guid.NewGuid().ToString("D");
-    foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", runner, "-InstallRoot", installRoot, "-DataRoot", dataRoot, "-TargetVersion", invocation.Version!, "-LockAlreadyHeld" }) start.ArgumentList.Add(arg);
-    if (invocation.InstallKind == "existing")
+    var start = new ProcessStartInfo(powershell) { UseShellExecute = false, WorkingDirectory = attemptRoot };
+    start.Environment["NOVORA_PROGRESS_FILE"] = Path.Combine(attemptRoot, "updater", "progress.json");
+    start.Environment["NOVORA_ATTEMPT_ID"] = invocation.AttemptId!;
+    start.Environment["NOVORA_ATTEMPT_DIR"] = attemptRoot;
+    start.Environment["NOVORA_FULL_INSTALL_SILENT"] = invocation.Silent ? "true" : "false";
+    if (healthLeaseId is { } lease) start.Environment["NOVORA_HEALTH_LEASE_ID"] = lease.ToString("D");
+    if (payload is not null)
     {
-        foreach (var arg in new[] { "-FullInstall", "-StagingRoot", stagingRoot }) start.ArgumentList.Add(arg);
+        start.Environment["NOVORA_FULL_INSTALL_BUILD_ID"] = payload.BuildId;
+        start.Environment["NOVORA_FULL_INSTALL_MANIFEST_SHA256"] = payload.ManifestSha256;
     }
+    foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", runner, "-InstallRoot", installRoot, "-DataRoot", dataRoot, "-TargetVersion", invocation.Version!, "-LockAlreadyHeld", "-Headless" }) start.ArgumentList.Add(arg);
+    start.ArgumentList.Add(mode);
+    if (stage is not null) start.ArgumentList.Add(stage);
+    foreach (var arg in new[] { "-StagingRoot", attemptRoot }) start.ArgumentList.Add(arg);
+    if (invocation.InstallKind == "existing") start.ArgumentList.Add("-PreservePostgres");
     if (invocation.Silent) start.ArgumentList.Add("-Silent");
     using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动安装事务运行器。");
-    process.WaitForExit();
-    if (process.ExitCode != 0) throw new InvalidOperationException($"完整安装事务未完成（退出码 {process.ExitCode}）；暂存与恢复材料已保留。");
+    await process.WaitForExitAsync();
+    if (process.ExitCode != 0)
+    {
+        if (stage == "CommitApplication" && IsCommittedFullInstallCleanupPending(invocation)) return;
+        throw new InvalidOperationException($"完整安装阶段 {stage ?? mode} 未完成（退出码 {process.ExitCode}）；暂存与恢复材料已保留。");
+    }
 }
 
 static int ExitCode(Exception error) => error switch
@@ -504,12 +899,13 @@ static int ExitCode(Exception error) => error switch
     BusyUpdateException or MaintenanceBusyException => 3,
     UnauthorizedAccessException => 1,
     InvalidDataException or ArgumentException => 64,
-    RepairRequiredException or ClientUpdateRecoveryException => 2,
+    RepairRequiredException or ClientUpdateRecoveryException or MaintenanceRecoveryPendingException => 2,
     _ => 1
 };
 
 sealed class BusyUpdateException(string message) : InvalidOperationException(message);
 sealed class RepairRequiredException(string message) : InvalidOperationException(message);
+sealed class MaintenanceRecoveryPendingException(string message) : InvalidOperationException(message);
 
 sealed class FileProgress(string path, string? attemptId) : IProgress<UpdateProgress>
 {

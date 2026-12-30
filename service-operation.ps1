@@ -8,8 +8,8 @@ $maintenance = Enter-NovoraMaintenance $InstallRoot $DataRoot
 try {
 Write-NovoraProgress -Stage preflight -Item '检查 Novora 服务注册状态'
 $service = Get-Service -Name Novora -ErrorAction Stop
-Assert-NovoraServicePath Novora (Join-Path $InstallRoot 'NovoraServiceHost.exe')
-Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $InstallRoot 'postgres\bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data')
+Get-NovoraServiceHostPath $InstallRoot -Registered | Out-Null
+Assert-NovoraServicePath NovoraPostgreSQL (Join-Path (Get-NovoraPostgresRoot $InstallRoot) 'bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data')
 if ($Action -in @('start','restart')) {
   $database = Get-Service -Name NovoraPostgreSQL -ErrorAction Stop
   if ($database.Status -ne 'Running') {
@@ -27,7 +27,9 @@ if ($Action -in @('start','restart')) {
     if ($service.Status -ne 'Running') { Request-NovoraService Novora start }
   }
   Wait-NovoraService Novora Running service '等待 Novora 服务运行' 45
-  Wait-NovoraHealth -Port $Port -TimeoutSeconds 90
+  $deferredInstallHealth = Get-NovoraDeferredInstallHealth -InstallRoot $InstallRoot -DataRoot $DataRoot
+  Wait-NovoraHealth -Port $Port -TimeoutSeconds 90 -ExpectedVersion $deferredInstallHealth.committedVersion
+  if ($deferredInstallHealth) { Confirm-NovoraDeferredInstallHealth -DataRoot $DataRoot -State $deferredInstallHealth -Port $Port }
 } else {
   Write-NovoraProgress -Stage service -Item '停止 Novora 服务'
   Request-NovoraService Novora stop

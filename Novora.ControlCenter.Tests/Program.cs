@@ -11,6 +11,28 @@ static void Check(bool condition, string name)
     Console.WriteLine("PASS: " + name);
 }
 
+var versionRoot = Path.Combine(Path.GetTempPath(), "novora-version-entry-" + Guid.NewGuid().ToString("N"));
+try
+{
+    var activeRoot = Path.Combine(versionRoot, "install");
+    var activeDirectory = Path.Combine(activeRoot, "versions", "2.8.4-build");
+    Directory.CreateDirectory(Path.Combine(activeDirectory, "tray"));
+    File.WriteAllText(Path.Combine(activeDirectory, "tray", "NovoraTray.exe"), "fixture");
+    File.WriteAllText(Path.Combine(activeRoot, "active-version.json"), "{\"version\":\"2.8.4\",\"directory\":\"versions/2.8.4-build\"}");
+    Check(Runtime.ResolveActiveExecutable(activeRoot, Path.Combine("tray", "NovoraTray.exe")) == Path.Combine(activeDirectory, "tray", "NovoraTray.exe"), "Stable install root resolves tray in active version");
+    var flatRoot = Path.Combine(versionRoot, "flat");
+    Directory.CreateDirectory(Path.Combine(flatRoot, "tray"));
+    File.WriteAllText(Path.Combine(flatRoot, "tray", "NovoraTray.exe"), "fixture");
+    File.WriteAllText(Path.Combine(flatRoot, "active-version.json"), "{\"version\":\"2.8.3\",\"directory\":\".\"}");
+    Check(Runtime.ResolveActiveExecutable(flatRoot, Path.Combine("tray", "NovoraTray.exe")) == Path.Combine(flatRoot, "tray", "NovoraTray.exe"), "Legacy flat pointer resolves root tray");
+    File.WriteAllText(Path.Combine(activeRoot, "active-version.json"), "{\"directory\":\"../outside\"}");
+    try { Runtime.ResolveActiveExecutable(activeRoot, Path.Combine("tray", "NovoraTray.exe")); throw new Exception("Traversal pointer accepted"); }
+    catch (InvalidDataException) { Check(true, "Traversal active directory rejected"); }
+    File.WriteAllText(Path.Combine(activeRoot, "active-version.json"), "{\"directory\":\"versions/2.8.4-build\"}");
+    try { Runtime.ResolveActiveExecutable(activeRoot, "tray/missing.exe"); throw new Exception("Missing executable accepted"); }
+    catch (FileNotFoundException) { Check(true, "Missing active executable rejected"); }
+}
+finally { if (Directory.Exists(versionRoot)) Directory.Delete(versionRoot, true); }
 Check(Runtime.ParsePort(new[] { "DATABASE_URL=private", "PORT='3111'" }) == 3111, "Configured port");
 Check(Runtime.ParsePort(new[] { "PORT=99999" }) == 3000, "Invalid port fallback");
 Check(RefreshIntervalPolicy.Get("overview", healthy: true, consecutiveUnhealthyRefreshes: 0) == TimeSpan.FromSeconds(10), "Healthy overview refreshes at the normal interval");
