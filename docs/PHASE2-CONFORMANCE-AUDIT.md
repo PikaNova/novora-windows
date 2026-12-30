@@ -1,7 +1,7 @@
 ﻿# Windows 更新阶段 2：架构一致性审计
 
-审计日期：2026-12-30  
-对照基线：[Windows 更新架构](G:/Documents/Codex/Novora-windows-update-architecture.md) §3、§11、§13  
+审计日期：2026-12-30
+对照基线：[Windows 更新架构](G:/Documents/Codex/Novora-windows-update-architecture.md) §3、§11、§13
 工作树：`codex/windows-version-directory-foundation` / `novora-windows-phase1`
 
 ## 结论
