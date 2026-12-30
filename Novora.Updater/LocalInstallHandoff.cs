@@ -26,12 +26,18 @@ internal sealed class LocalInstallHandoff
     private readonly string manifestSha256;
 
     public string BundleRoot { get; }
+    internal DateTimeOffset ConfirmedAt { get; }
+    internal string ConfirmationMode { get; }
+    internal string ConfirmationSource { get; }
 
-    private LocalInstallHandoff(string bundleRoot, string buildId, string manifestSha256)
+    private LocalInstallHandoff(string bundleRoot, string buildId, string manifestSha256, DateTimeOffset confirmedAt, string confirmationMode, string confirmationSource)
     {
         BundleRoot = bundleRoot;
         this.buildId = buildId;
         this.manifestSha256 = manifestSha256;
+        ConfirmedAt = confirmedAt;
+        ConfirmationMode = confirmationMode;
+        ConfirmationSource = confirmationSource;
     }
 
     public static LocalInstallHandoff Read(UpdateInvocation invocation)
@@ -85,10 +91,13 @@ internal sealed class LocalInstallHandoff
             record.Operation != (repair ? "repair" : "full-install") ||
             record.InstallKind != installKind || record.Silent != silent ||
             record.BuildId is null || !Regex.IsMatch(record.BuildId, @"\A[a-f0-9]{12}\z") ||
-            record.ManifestSha256 is null || !Regex.IsMatch(record.ManifestSha256, @"\A[a-f0-9]{64}\z"))
+            record.ManifestSha256 is null || !Regex.IsMatch(record.ManifestSha256, @"\A[a-f0-9]{64}\z") ||
+            record.ConfirmationMode != (silent ? "silent" : "interactive") ||
+            record.ConfirmationSource != (silent ? "silent-policy" : "setup-install-action") ||
+            record.ConfirmedAt is null || !DateTimeOffset.TryParse(record.ConfirmedAt, out var confirmedAt))
             throw new InvalidDataException("本机安装交接记录与实际安装参数不匹配；请从完整安装器重新启动。");
 
-        return new(bundleRoot, record.BuildId, record.ManifestSha256);
+        return new(bundleRoot, record.BuildId, record.ManifestSha256, confirmedAt, record.ConfirmationMode, record.ConfirmationSource!);
     }
 
     public void VerifyPayload(PayloadManifestIdentity payload)
@@ -126,5 +135,6 @@ internal sealed class LocalInstallHandoff
 
     private sealed record HandoffRecord(
         int Format, Guid AttemptId, string? InstallRoot, string? DataRoot, string? AttemptRoot, string? Version,
-        string? Operation, string? InstallKind, bool? Silent, string? BuildId, string? ManifestSha256);
+        string? Operation, string? InstallKind, bool? Silent, string? BuildId, string? ManifestSha256,
+        string? ConfirmedAt, string? ConfirmationMode, string? ConfirmationSource);
 }

@@ -33,7 +33,8 @@ public sealed record UpdateInvocation(
     int? ComponentParentProcessId = null,
     string? ComponentTargetVersion = null,
     string? ComponentChannel = null,
-    bool FinalizeInitializedInstall = false)
+    bool FinalizeInitializedInstall = false,
+    bool FinalizeClientLaunch = false)
 {
     public static string? TryGetAttemptId(string[] args)
     {
@@ -48,7 +49,7 @@ public sealed record UpdateInvocation(
             return ParseComponentInstall(args);
         if (args.Length > 0 && args[0] == "--install-release-component")
             return ParseReleaseComponentInstall(args);
-        if (args.Length > 0 && args[0] is "--offline-full-install" or "--finalize-initialized-install")
+        if (args.Length > 0 && args[0] is "--offline-full-install" or "--finalize-initialized-install" or "--finalize-client-launch")
             return ParseOfflineFullInstall(args);
         if (args.Length > 0 && args[0] == "--offline-repair")
             return ParseOfflineRepair(args);
@@ -211,13 +212,14 @@ public sealed record UpdateInvocation(
         var version = Required("--version");
         var kind = Required("--install-kind");
         var finalize = args[0] == "--finalize-initialized-install";
+        var finalizeClientLaunch = args[0] == "--finalize-client-launch";
         var attemptId = Required("--attempt-id");
         if (values.Keys.Any(x => x is not ("--install-root" or "--data-root" or "--attempt-dir" or "--staging-root" or "--version" or "--install-kind" or "--attempt-id")) ||
             !Guid.TryParseExact(attemptId, "D", out var parsedAttemptId) || parsedAttemptId == Guid.Empty ||
-            !System.Text.RegularExpressions.Regex.IsMatch(version, @"^\d+\.\d+\.\d+$") || kind is not ("fresh" or "existing") || finalize && kind != "fresh")
+            !System.Text.RegularExpressions.Regex.IsMatch(version, @"^\d+\.\d+\.\d+$") || kind is not ("fresh" or "existing") || finalize && kind != "fresh" || finalizeClientLaunch && kind != "existing" || finalize && finalizeClientLaunch)
             throw new ArgumentException("离线完整安装参数无效。");
         return new(false, false, false, false, null, null, parsedAttemptId.ToString("D"), "offline", null, null, null, null,
-            true, installRoot, dataRoot, attemptRoot, version, kind, silent, FinalizeInitializedInstall: finalize);
+            true, installRoot, dataRoot, attemptRoot, version, kind, silent, FinalizeInitializedInstall: finalize, FinalizeClientLaunch: finalizeClientLaunch);
     }
 
     private static string RequiredAttemptDirectory(IReadOnlyDictionary<string, string> values, string operation)

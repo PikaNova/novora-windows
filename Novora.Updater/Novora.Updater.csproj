@@ -6,6 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>NovoraUpdater</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
     <Page Include="..\Novora.ControlCenter\Themes\Tokens.Light.xaml" Link="Themes\Tokens.Light.xaml" />

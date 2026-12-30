@@ -108,6 +108,8 @@ function Write-LocalInstallHandoff {
     silent = $Silent.IsPresent
     buildId = $manifest.buildId
     manifestSha256 = $hash
+    confirmedAt = [DateTimeOffset]::UtcNow.ToString('o')
+    confirmationMode = if ($Silent) { 'silent' } else { 'interactive' }
   }
   # Publish a complete record with its final ACL, without replacing a prior handoff.
   Write-ProtectedHandoffFile (Join-Path $BundlePath 'install-handoff.json') ($record | ConvertTo-Json -Compress)
@@ -251,11 +253,19 @@ try {
   if ($result.attemptId -ne $attemptId -or $result.version -ne $Version) {
     throw '安装程序退出后未找到匹配的本次安装回执，暂存与恢复材料已保留。'
   }
+  $clientLaunchPending = $false
   if ($code -eq 10) {
-    if ($result.ok -isnot [bool] -or $result.ok -or $result.status -cne 'awaiting-initialization' -or $result.exitCode -ne 10) {
-      throw '安装程序的待初始化回执与实际退出状态不一致。'
+    if ($result.ok -isnot [bool] -or $result.exitCode -ne 10) {
+      throw '安装程序的暂停回执与实际退出状态不一致。'
     }
-    Write-InstallTrace 'event=awaiting-initialization; application commit not yet confirmed'
+    if ($result.status -ceq 'awaiting-initialization') {
+      Write-InstallTrace 'event=awaiting-initialization; application commit not yet confirmed'
+    } elseif ($result.status -ceq 'awaiting-client-launch') {
+      $clientLaunchPending = $true
+      Write-InstallTrace 'event=awaiting-client-launch; setup owns the desktop-session launch handoff'
+    } else {
+      throw '安装程序的暂停回执状态无效。'
+    }
   } elseif ($result.ok -isnot [bool] -or -not $result.ok -or
       ($Mode -ne 'Repair' -and ($result.status -cnotin @('succeeded', 'metadata-pending') -or $result.exitCode -ne 0))) {
     throw '安装程序退出后未找到有效的提交回执，暂存与恢复材料已保留。'
@@ -264,7 +274,7 @@ try {
   if ($Silent -or $Mode -eq 'Repair') { exit $handoffCompletedCode }
   $script:InstallPhase = 'start-ui'
   try {
-    $client = Start-PostInstallClients $installPath $attemptPath $handoff.buildId ($handoffCompletedCode -eq 10)
+    $client = Start-PostInstallClients $installPath $attemptPath $handoff.buildId ($code -eq 10 -and $result.status -ceq 'awaiting-initialization')
   } catch {
     Write-InstallTrace ('event=client-launch-error error={0}' -f $_.Exception.Message)
     $client = [ordered]@{ clientLaunchStatus = 'failed'; clientLaunchTarget = if ($code -eq 10) { 'initialization-wizard' } else { 'control-center-and-tray' } }
@@ -278,6 +288,25 @@ try {
   # Keep launch verification separate from result.json, which initialization can
   # update as soon as the wizard opens. Preserve it when Setup removes staging.
   Write-ProtectedHandoffFile (Join-Path $attemptParent 'last-client-launch.json') ($client | ConvertTo-Json -Compress) -Replace
+  if ($clientLaunchPending) {
+    $requestPath = Join-Path $attemptPath 'updater\client-launch-request.json'
+    if (-not (Test-Path -LiteralPath $requestPath -PathType Leaf)) { throw '缺少客户端启动交接请求，未完成安装终态。' }
+    $request = [IO.File]::ReadAllText($requestPath) | ConvertFrom-Json
+    if ($request.attemptId -ne $attemptId -or $request.version -ne $Version -or $request.buildId -ne $handoff.buildId -or
+        $request.installRoot -ine $installPath -or $request.dataRoot -ine $dataPath -or $request.attemptRoot -ine $attemptPath) {
+      throw '客户端启动交接请求与当前安装不匹配。'
+    }
+    $finalizerArguments = @('--finalize-client-launch', '--install-root', $installPath, '--data-root', $dataPath,
+      '--attempt-dir', $attemptPath, '--version', $Version, '--install-kind', $InstallKind, '--attempt-id', $attemptId)
+    $finalizerLine = ($finalizerArguments | ForEach-Object { Quote-WindowsArgument ([string]$_) }) -join ' '
+    $finalizer = Start-Process -FilePath $updater -ArgumentList $finalizerLine -WorkingDirectory $attemptPath -PassThru -WindowStyle Hidden
+    try { $finalizer.WaitForExit(); $finalizerCode = $finalizer.ExitCode }
+    finally { $finalizer.Dispose() }
+    if ($finalizerCode -ne 0) { throw "客户端启动回执未能提交安装终态（退出码 $finalizerCode）。" }
+    $result = [IO.File]::ReadAllText((Join-Path $attemptPath 'updater\result.json')) | ConvertFrom-Json
+    $handoffCompletedCode = $finalizerCode
+    Write-InstallTrace ('event=client-launch-finalized status={0}' -f $client.clientLaunchStatus)
+  }
   if ($client.clientLaunchStatus -eq 'failed') {
     $message = if ($code -eq 10) { '程序已部署，请从开始菜单打开 Novora 完成初始化。' }
       else { '安装已提交，但未能确认控制中心和托盘均已启动。请从开始菜单打开 Novora。' }

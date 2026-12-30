@@ -164,7 +164,7 @@ try
             WriteOfflineResult(invocation, uninstallPlanId);
             return 0;
         }
-        if (invocation.OfflineFullInstall &&
+        if (invocation.OfflineFullInstall && !invocation.FinalizeClientLaunch &&
             ReadCommittedInstall(invocation) is { } pendingInstall)
         {
             if (InstallRegistration.MatchesCommittedBuild(pendingInstall, invocation.InstallRoot!, invocation.Version!, fullInstallPayload!) &&
@@ -195,9 +195,12 @@ try
                 [ new MaintenanceStage("repair-managed-files", _ => RunOfflineRepairAsync(invocation), _ => RollbackOfflineRepairAsync(invocation)) ])
             : fullInstallPlan!;
         var installJournal = installCoordinator.RunAsync(plan).GetAwaiter().GetResult();
-        if (installJournal.Status == MaintenanceStatus.AwaitingInitialization && !invocation.FinalizeInitializedInstall)
+        if (installJournal.Status == MaintenanceStatus.AwaitingInitialization && !invocation.FinalizeInitializedInstall && !invocation.FinalizeClientLaunch)
         {
-            WriteOfflineResult(receiptInvocation, "full-install", status: "awaiting-initialization");
+            var pendingStatus = installJournal.CompletedStages.LastOrDefault() == "launch-clients"
+                ? "awaiting-client-launch"
+                : "awaiting-initialization";
+            WriteOfflineResult(receiptInvocation, "full-install", status: pendingStatus);
             return 10;
         }
         if (installJournal.Status != MaintenanceStatus.Succeeded)
@@ -510,7 +513,7 @@ static JsonObject? ReadInstallObject(string path) =>
 
 static UpdateInvocation BindRetainedAttempt(UpdateInvocation invocation, MaintenanceJournal? journal, PayloadManifestIdentity current)
 {
-    if (invocation.FinalizeInitializedInstall || journal?.Checkpoint is not { } checkpoint ||
+    if (invocation.FinalizeInitializedInstall || invocation.FinalizeClientLaunch || journal?.Checkpoint is not { } checkpoint ||
         journal.PlanId != "full-install-" + invocation.InstallKind ||
         !(MaintenanceCoordinator.NeedsRecovery(journal) || journal.Status == MaintenanceStatus.RolledBack ||
             journal.Status == MaintenanceStatus.Succeeded && journal.CompletedStages.Contains("rollback-interrupted-full-install")) ||
@@ -558,7 +561,7 @@ static bool FinalizeFullInstallMetadata(UpdateInvocation invocation, PayloadMani
         var state = ReadCommittedInstall(invocation) ?? throw new InvalidOperationException("缺少已提交的完整安装记录。");
         if (!InstallRegistration.MatchesCommittedBuild(state, invocation.InstallRoot!, invocation.Version!, payload))
             throw new InvalidOperationException("已提交构建与当前安装载荷或活动指针不匹配，未写入应用登记。");
-        InstallRegistration.Register(invocation.InstallRoot!, invocation.Version!);
+        InstallRegistration.Register(invocation.InstallRoot!, invocation.Version!, invocation.DataRoot!);
         File.Delete(marker);
         state["metadataPending"] = false;
         UpdatePackage.WriteAtomic(InstallStatePath(invocation), state);
@@ -585,7 +588,9 @@ static bool IsMetadataFailure(Exception error) =>
 
 static void WriteOfflineResult(UpdateInvocation invocation, string operation, bool registrationPending = false, string? status = null)
 {
-    status ??= registrationPending ? "metadata-pending" : "succeeded";
+    status ??= File.Exists(Path.Combine(invocation.AttemptRoot!, "updater", "client-launch-failed.json"))
+        ? "client-launch-failed"
+        : registrationPending ? "metadata-pending" : "succeeded";
     var pendingInitialization = status == "awaiting-initialization";
     UpdatePackage.WriteAtomic(Path.Combine(invocation.OfflineUninstall ? invocation.InstallRoot! : invocation.AttemptRoot!, "updater", "result.json"),
         new { ok = !pendingInitialization, exitCode = pendingInitialization ? 10 : 0, status,
@@ -705,8 +710,16 @@ static bool HasFullInstallCheckpoint(UpdateInvocation invocation, MaintenanceJou
     if (invocation.FinalizeInitializedInstall && last != "await-initialization") return false;
     // Revalidation of staged bytes happens before this callback. Do not infer that an
     // in-progress activation or service start completed from its subprocess log.
-    if (last is null or "validate-attempt" or "preflight")
-        return !File.Exists(Path.Combine(invocation.DataRoot!, "config", "windows-install-recovery.json"));
+    if (last == "launch-clients")
+        return !File.Exists(Path.Combine(invocation.DataRoot!, "config", "windows-install-recovery.json")) &&
+            (invocation.FinalizeClientLaunch
+                ? HasClientLaunchReceipt(invocation, journal.Checkpoint!)
+                : File.Exists(ClientLaunchRequestPath(invocation)));
+    var recoveryMarker = Path.Combine(invocation.DataRoot!, "config", "windows-install-recovery.json");
+    if (last is null or "init" or "precheck" or "confirm")
+        return !File.Exists(recoveryMarker);
+    if (last == "verify-package")
+        return !File.Exists(recoveryMarker) && HasPackageVerificationEvidence(invocation, journal.Checkpoint!);
     var state = ReadInstallObject(InstallStatePath(invocation));
     var recovery = ReadInstallObject(Path.Combine(invocation.DataRoot!, "config", "windows-install-recovery.json"));
     if (state is null || recovery is null ||
@@ -764,6 +777,128 @@ static bool IsMigrationCheckpoint(UpdateInvocation invocation, MaintenanceCheckp
         report["status"]?.GetValue<string>() is "applied" or "already-applied" or "no-op";
 }
 
+static Task ConfirmOfflineFullInstallAsync(UpdateInvocation invocation, PayloadManifestIdentity payload)
+{
+    var handoff = LocalInstallHandoff.Read(invocation);
+    handoff.VerifyPayload(payload);
+    UpdatePackage.WriteAtomic(Path.Combine(invocation.AttemptRoot!, "updater", "confirmation.json"), new
+    {
+        format = 1,
+        attemptId = invocation.AttemptId,
+        version = invocation.Version,
+        buildId = payload.BuildId,
+        manifestSha256 = payload.ManifestSha256,
+        confirmationMode = handoff.ConfirmationMode,
+        confirmationSource = handoff.ConfirmationSource,
+        confirmedAt = handoff.ConfirmedAt
+    });
+    return Task.CompletedTask;
+}
+
+static Task VerifyOfflineFullInstallPackageAsync(UpdateInvocation invocation, PayloadManifestIdentity expected)
+{
+    var actual = ValidateOfflineFullInstallAttempt(invocation, LocalInstallHandoff.Read(invocation));
+    if (actual != expected)
+        throw new InvalidDataException("阶段化包校验结果与安装交接身份不一致。");
+    UpdatePackage.WriteAtomic(Path.Combine(invocation.AttemptRoot!, "updater", "package-verification.json"), new
+    {
+        format = 1,
+        attemptId = invocation.AttemptId,
+        version = invocation.Version,
+        buildId = actual.BuildId,
+        manifestSha256 = actual.ManifestSha256,
+        verifiedAt = DateTimeOffset.UtcNow
+    });
+    return Task.CompletedTask;
+}
+
+static bool HasPackageVerificationEvidence(UpdateInvocation invocation, MaintenanceCheckpoint checkpoint)
+{
+    var evidence = ReadInstallObject(Path.Combine(invocation.AttemptRoot!, "updater", "package-verification.json"));
+    return evidence is not null &&
+        SameAttempt(evidence["attemptId"]?.GetValue<string>(), checkpoint.AttemptId) &&
+        evidence["version"]?.GetValue<string>() == invocation.Version &&
+        evidence["buildId"]?.GetValue<string>() == checkpoint.BuildId &&
+        evidence["manifestSha256"]?.GetValue<string>() == checkpoint.ManifestSha256;
+}
+static string ClientLaunchRequestPath(UpdateInvocation invocation) =>
+    Path.Combine(invocation.AttemptRoot!, "updater", "client-launch-request.json");
+
+static string ClientLaunchReceiptPath(UpdateInvocation invocation) =>
+    Path.Combine(Path.GetDirectoryName(invocation.AttemptRoot!)!, "last-client-launch.json");
+
+static Task WriteClientLaunchRequestAsync(UpdateInvocation invocation, PayloadManifestIdentity payload)
+{
+    try
+    {
+        UpdatePackage.WriteAtomic(ClientLaunchRequestPath(invocation), new
+        {
+            format = 1, attemptId = invocation.AttemptId, version = invocation.Version,
+            buildId = payload.BuildId, manifestSha256 = payload.ManifestSha256,
+            installRoot = invocation.InstallRoot, dataRoot = invocation.DataRoot,
+            attemptRoot = invocation.AttemptRoot, target = "control-center-and-tray",
+            requestedAt = DateTimeOffset.UtcNow
+        });
+    }
+    catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+    {
+        UpdatePackage.WriteAtomic(ClientLaunchFailurePath(invocation), new
+        {
+            format = 1, attemptId = invocation.AttemptId, version = invocation.Version,
+            buildId = payload.BuildId, status = "failed", error = error.Message,
+            failedAt = DateTimeOffset.UtcNow
+        });
+    }
+    return Task.CompletedTask;
+}
+static Task WriteSkippedClientLaunchAsync(UpdateInvocation invocation, PayloadManifestIdentity payload)
+{
+    UpdatePackage.WriteAtomic(ClientLaunchRequestPath(invocation), new
+    {
+        format = 1,
+        attemptId = invocation.AttemptId,
+        version = invocation.Version,
+        buildId = payload.BuildId,
+        manifestSha256 = payload.ManifestSha256,
+        status = "skipped",
+        reason = "silent-install",
+        completedAt = DateTimeOffset.UtcNow
+    });
+    return Task.CompletedTask;
+}
+
+static string ClientLaunchFailurePath(UpdateInvocation invocation) =>
+    Path.Combine(invocation.AttemptRoot!, "updater", "client-launch-failed.json");
+
+static bool HasClientLaunchReceipt(UpdateInvocation invocation, MaintenanceCheckpoint checkpoint)
+{
+    var receipt = ReadInstallObject(ClientLaunchReceiptPath(invocation));
+    return receipt is not null &&
+        SameAttempt(receipt["attemptId"]?.GetValue<string>(), checkpoint.AttemptId) &&
+        receipt["version"]?.GetValue<string>() == invocation.Version &&
+        receipt["buildId"]?.GetValue<string>() == checkpoint.BuildId &&
+        receipt["clientLaunchStatus"]?.GetValue<string>() == "succeeded";
+}
+
+static Task VerifyClientLaunchReceiptAsync(UpdateInvocation invocation, MaintenanceCheckpoint checkpoint)
+{
+    if (!HasClientLaunchReceipt(invocation, checkpoint))
+    {
+        UpdatePackage.WriteAtomic(ClientLaunchFailurePath(invocation), new
+        {
+            format = 1, attemptId = checkpoint.AttemptId, version = invocation.Version,
+            buildId = checkpoint.BuildId, status = "failed",
+            error = "未找到与本次安装匹配的客户端启动回执。", failedAt = DateTimeOffset.UtcNow
+        });
+        return Task.CompletedTask;
+    }
+    UpdatePackage.WriteAtomic(Path.Combine(invocation.AttemptRoot!, "updater", "client-launch-verified.json"), new
+    {
+        format = 1, attemptId = checkpoint.AttemptId, version = invocation.Version,
+        buildId = checkpoint.BuildId, verifiedAt = DateTimeOffset.UtcNow
+    });
+    return Task.CompletedTask;
+}
 static MaintenancePlan CreateOfflineFullInstallPlan(UpdateInvocation invocation, Guid healthLeaseId, PayloadManifestIdentity payload, Action<bool> reportMetadataPending)
 {
     static Task NoRollback(CancellationToken _) => Task.CompletedTask;
@@ -771,8 +906,14 @@ static MaintenancePlan CreateOfflineFullInstallPlan(UpdateInvocation invocation,
         invocation.DataRoot!, payload.BuildId, payload.ManifestSha256);
     var stages = new List<MaintenanceStage>
     {
-        new("validate-attempt", _ => Task.CompletedTask, NoRollback),
-        new("preflight", _ => RunOfflineFullInstallStageAsync(invocation, "-PreflightOnly"), NoRollback),
+        new("init", _ =>
+        {
+            AttemptDirectory.Validate(invocation.DataRoot!, invocation.AttemptRoot!);
+            return Task.CompletedTask;
+        }, NoRollback),
+        new("precheck", _ => RunOfflineFullInstallStageAsync(invocation, "-PreflightOnly"), NoRollback),
+        new("confirm", _ => ConfirmOfflineFullInstallAsync(invocation, payload), NoRollback),
+        new("verify-package", _ => VerifyOfflineFullInstallPackageAsync(invocation, payload), NoRollback),
         new("write-freeze",
             _ => RunOfflineFullInstallStageAsync(invocation, "-PreparationStage", "FreezeWrites"),
             _ => RollbackOfflineFullInstallAsync(invocation, currentAttemptOnly: true)),
@@ -818,16 +959,26 @@ static MaintenancePlan CreateOfflineFullInstallPlan(UpdateInvocation invocation,
             ? FinalizeFullInstallMetadata(invocation, payload) : true);
         return Task.CompletedTask;
     }, NoRollback));
+    stages.Add(new MaintenanceStage("launch-clients",
+        _ => invocation.Silent ? WriteSkippedClientLaunchAsync(invocation, payload) : WriteClientLaunchRequestAsync(invocation, payload),
+        NoRollback));
+    stages.Add(new MaintenanceStage("done",
+        _ => invocation.FinalizeClientLaunch ? VerifyClientLaunchReceiptAsync(invocation, checkpoint) : Task.CompletedTask,
+        NoRollback));
     return new MaintenancePlan("full-install-" + invocation.InstallKind, invocation.Version, stages,
         IsApplicationCommitted: () => IsThisApplicationCommitted(invocation),
         Checkpoint: checkpoint,
         CanContinue: journal => HasFullInstallCheckpoint(invocation, journal),
-        PauseAfterStage: invocation.InstallKind == "fresh" ? "await-initialization" : null,
-        RequireContinuation: invocation.FinalizeInitializedInstall,
-        PreservePausedCheckpointOnFailure: invocation.FinalizeInitializedInstall,
-        CanResumeInterruptedPause: journal => invocation.FinalizeInitializedInstall &&
-            journal.CurrentStage is "await-initialization" or "commit-application" &&
-            ReadInstallObject(InstallStatePath(invocation))?["phase"]?.GetValue<string>() == "initialization-verified");
+        PauseAfterStage: invocation.InstallKind == "fresh" ? "await-initialization" :
+            invocation.Silent || invocation.FinalizeClientLaunch ? null : "launch-clients",
+        RequireContinuation: invocation.FinalizeInitializedInstall || invocation.FinalizeClientLaunch,
+        PreservePausedCheckpointOnFailure: invocation.FinalizeInitializedInstall || invocation.FinalizeClientLaunch,
+        CanResumeInterruptedPause: journal =>
+            (invocation.FinalizeInitializedInstall &&
+                journal.CurrentStage is "await-initialization" or "commit-application" &&
+                ReadInstallObject(InstallStatePath(invocation))?["phase"]?.GetValue<string>() == "initialization-verified") ||
+            (invocation.FinalizeClientLaunch &&
+                journal.CurrentStage is "launch-clients" or "done" && HasClientLaunchReceipt(invocation, checkpoint)));
 }
 
 static PayloadManifestIdentity ValidateOfflineFullInstallAttempt(UpdateInvocation invocation, LocalInstallHandoff handoff)
@@ -919,4 +1070,3 @@ sealed class FileProgress(string path, string? attemptId) : IProgress<UpdateProg
         catch (IOException) { /* Progress display must not interrupt a transaction or rollback. */ }
     }
 }
-

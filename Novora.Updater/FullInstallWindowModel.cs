@@ -271,15 +271,17 @@ public static class FullInstallProgressReader
         var resultOk = GetBool(result, "ok");
         var isSuccess = resultOk == true;
         var awaitingInitialization = status == "awaiting-initialization";
-        var isFailure = resultOk == false && !awaitingInitialization;
-        var terminal = isSuccess || isFailure || awaitingInitialization;
+        var awaitingClientLaunch = status == "awaiting-client-launch";
+        var isFailure = resultOk == false && !awaitingInitialization && !awaitingClientLaunch;
+        var terminal = isSuccess || isFailure || awaitingInitialization || awaitingClientLaunch;
         var targetVersion = GetString(result, "version") ?? options.TargetVersion;
         var failureReason = GetString(result, "error") ?? (status == "failed" ? GetString(progress, "message") : null);
         var rollback = GetRollbackStatus(result);
         var metadataPending = GetBool(result, "metadataPending") == true;
-        var resultText = isSuccess ? DescribeSuccess(result, targetVersion) : awaitingInitialization ? DescribeInitialization() : null;
-        if (isSuccess || awaitingInitialization) stage = FullInstallStage.VerifyAndStart;
+        var resultText = isSuccess ? DescribeSuccess(result, targetVersion) : awaitingInitialization ? DescribeInitialization() : awaitingClientLaunch ? "程序已提交，正在启动控制中心和托盘。" : null;
+        if (isSuccess || awaitingInitialization || awaitingClientLaunch) stage = FullInstallStage.VerifyAndStart;
         if (awaitingInitialization) action = "完成初始化后验证服务与数据库";
+        if (awaitingClientLaunch) action = "安装器正在启动控制中心和托盘";
 
         return new FullInstallProgressSnapshot(
             stage, StageLabel(stage), action, targetVersion, status,
@@ -296,14 +298,15 @@ public static class FullInstallProgressReader
         if (ok is null) return null;
         var status = GetString(result, "status") ?? (ok == true ? "succeeded" : "failed");
         var awaitingInitialization = status == "awaiting-initialization";
-        var failure = ok == false && !awaitingInitialization;
+        var awaitingClientLaunch = status == "awaiting-client-launch";
+        var failure = ok == false && !awaitingInitialization && !awaitingClientLaunch;
         var stage = failure ? MapFailureStage(GetString(result, "error")) : FullInstallStage.VerifyAndStart;
         var error = GetString(result, "error");
         return new FullInstallProgressSnapshot(
-            stage, StageLabel(stage), awaitingInitialization ? "完成初始化后验证服务与数据库" : ok == true ? "安装完成" : "安装事务失败",
+            stage, StageLabel(stage), awaitingInitialization ? "完成初始化后验证服务与数据库" : awaitingClientLaunch ? "正在启动控制中心和托盘" : ok == true ? "安装完成" : "安装事务失败",
             GetString(result, "version") ?? options.TargetVersion,
             status, TimeSpan.Zero, null, true, ok == true, failure,
-            ok == true ? DescribeSuccess(result, GetString(result, "version") ?? options.TargetVersion) : awaitingInitialization ? DescribeInitialization() : null,
+            ok == true ? DescribeSuccess(result, GetString(result, "version") ?? options.TargetVersion) : awaitingInitialization ? DescribeInitialization() : awaitingClientLaunch ? "程序已提交，正在启动控制中心和托盘。" : null,
             failure ? StageLabel(stage) : null, error, options.LogPath, GetRollbackStatus(result), GetBool(result, "metadataPending") == true);
     }
     private static string DescribeInitialization() => "程序已部署。请在 Novora 初始化向导完成配置；服务与数据库验证通过后才会完成安装。";

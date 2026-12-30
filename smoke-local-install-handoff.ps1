@@ -43,7 +43,7 @@ byte[] Record(bool repair = false) => JsonSerializer.SerializeToUtf8Bytes(new
 {
     format = 1, attemptId = id, installRoot = install, dataRoot = data, attemptRoot = attempt, version,
     operation = repair ? "repair" : "full-install", installKind = repair ? null : "fresh", silent = true,
-    buildId = build, manifestSha256 = sha
+    buildId = build, manifestSha256 = sha, confirmedAt = DateTimeOffset.UtcNow.ToString("o"), confirmationMode = "silent", confirmationSource = "silent-policy"
 });
 LocalInstallHandoff Read(string? candidateInstall = null, string? candidateData = null, string? candidateAttempt = null,
     string candidateVersion = version, string? candidateId = null, bool repair = false, bool silent = true)

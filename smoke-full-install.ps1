@@ -12,7 +12,10 @@ $runnerSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'install-runner.
 $invocationSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Novora.Updater\UpdateInvocation.cs'))
 $coordinatorSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Novora.MaintenanceCore\MaintenanceCoordinator.cs'))
 Assert ($updaterSource.Contains('CreateOfflineFullInstallPlan(invocation,') -and
-  $updaterSource.Contains('new("validate-attempt"') -and
+  $updaterSource.Contains('new("init"') -and
+  $updaterSource.Contains('new("precheck"') -and
+  $updaterSource.Contains('new("confirm"') -and
+  $updaterSource.Contains('new("verify-package"') -and
   $updaterSource.Contains('new("write-freeze"') -and
   $updaterSource.Contains('new("db-backup"') -and
   $updaterSource.Contains('new("snapshot-program"') -and
@@ -48,7 +51,7 @@ $recoveryGuardIndex = $coordinatorSource.IndexOf('if (plan.IsRecovery)')
 $rollbackIndex = $coordinatorSource.IndexOf('var rollbackStages =')
 Assert ($recoveryGuardIndex -ge 0 -and $rollbackIndex -gt $recoveryGuardIndex -and
   $coordinatorSource.Contains('RecoveryFailure = SafeMessage(failure)')) 'recovery-plan failures preserve the original recovery error without recursive compensation'
-$registrationStage = $updaterSource.IndexOf('InstallRegistration.Register(invocation.InstallRoot!, invocation.Version!);')
+$registrationStage = $updaterSource.IndexOf('InstallRegistration.Register(invocation.InstallRoot!, invocation.Version!, invocation.DataRoot!);')
 $markerDelete = $updaterSource.IndexOf('File.Delete(marker);', $registrationStage)
 $clearPending = $updaterSource.IndexOf('state["metadataPending"] = false;', $registrationStage)
 $markerWrite = $updaterSource.IndexOf('UpdatePackage.WriteAtomic(marker, new { version = invocation.Version, buildId = payload.BuildId')
@@ -57,6 +60,7 @@ Assert ($registrationStage -ge 0 -and $markerDelete -gt $registrationStage -and 
 $healthStage = $updaterSource.IndexOf('new MaintenanceStage("health-check"')
 $commitStage = $updaterSource.IndexOf('new MaintenanceStage("commit-application"')
 $metadataStage = $updaterSource.IndexOf('new MaintenanceStage("finalize-metadata"', $commitStage)
+Assert ($updaterSource.Contains('new MaintenanceStage("launch-clients"') -and $updaterSource.Contains('new MaintenanceStage("done"')) 'client launch and terminal stages are explicit in the full-install plan'
 Assert ($healthStage -ge 0 -and $commitStage -gt $healthStage -and $metadataStage -gt $commitStage) 'target-version service verification completes before ARP metadata finalization'
 Assert ($updaterSource.Contains('if (InstallRegistration.MatchesCommittedBuild(pendingInstall,') -and
   $updaterSource.Contains('if (state is null || !InstallRegistration.MatchesCommittedBuild(state,') -and

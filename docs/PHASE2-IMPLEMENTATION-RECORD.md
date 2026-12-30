@@ -1,26 +1,33 @@
-# Windows 更新阶段 2：实现记录
+﻿# Windows 更新阶段2：实现记录
 
-基线：`codex/windows-version-directory-foundation`。状态以[进度页](WINDOWS-UPDATE-PHASE-PROGRESS.md)为准；复现实测见[测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)。
+基线：`codex/windows-version-directory-foundation`。当前状态以[阶段进度](WINDOWS-UPDATE-PHASE-PROGRESS.md)为准；复现实测见[测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)。
 
 ## 正常路径
 
-1. Setup 读取现有安装位置，执行只读新装预检和前置运行时检查，再建立隔离暂存。运行库要求重启时不释放程序；重启后由管理员重跑原包。
-2. Setup 校验已暂存的交接脚本、Updater 和哈希清单，等待本次 worker 及回执。交互进度 UI 运行在 STA 并在终态关闭后退出；静默、交互和修复使用同一已提权交接以及管理员专用 .NET 解包目录。长驻客户端仍走普通桌面会话。
-3. Updater 验证本机交接记录、发行策略和文件后，在维护锁下执行预检、写冻结、备份、快照、部署、静态自检、兼容迁移、激活与快捷方式配置。覆盖随后更新 SCM、启动并验证。只有新装执行基础安装并进入 `awaiting-initialization`，以退出码 10 释放锁、保留原 attempt。
-4. 初始化向导验证目标版本、独立数据库和监听归属，写 `initialization-verified`；释放锁后，原 attempt 的 Updater 在锁内复验并提交。覆盖服务禁用或依赖不可用时阻断；原停但可启动的版本验证后仍停止。过渡启动授权只在活跃维护进程存在时有效。新装路径在 `await-initialization` 暂停；覆盖路径才执行 SCM 路径更新、服务启动和健康检查。控制中心/托盘启动由 Setup 交接脚本在 Updater 返回后执行，不属于当前 MaintenanceHost plan 的独立阶段。
-5. ARP 在程序提交后更新。写入失败保留持久待办，同一构建、同一载荷且仍活动时才跳过部署补写。当前 Host 负责写入 ARP，但 `UninstallString` 仍依赖 Inno 生成的 `unins000.exe`；稳定卸载入口替换保留到阶段 3。原平铺组件安装保留合法的根目录目标；已版本化 ServiceHost 用完整安装更新，不改写活动版本目录。
+1. Setup 先做新装只读预检和运行库检查，再把完整载荷释放到受保护的 `%ProgramData%\Novora\Updates\attempt-*`。运行库要求重启时不释放程序；重启后管理员重新运行同一个包。
+2. Setup 校验 `install-handoff.json`、Updater、哈希清单和 attempt ACL，Updater 再以显式 `attempt-dir`、`install-root`、`data-root` 启动。`Novora.Updater` 使用 `requireAdministrator` manifest；交互窗口只观察状态，普通桌面客户端由 Setup 在桌面会话启动。
+3. Updater 以同一 journal 按顺序推进：`init`、`precheck`、`confirm`、`verify-package`、`write-freeze`、`db-backup`、`snapshot-program`、`deploy-version`、`staged-self-test`、`migrate`、`activate-version`、`update-service-path`、`start-services`、`health-check`、`commit-application`、`finalize-metadata`、`launch-clients`、`done`。
+4. `confirm` 和 `verify-package` 分别写入 `confirmation.json`、`package-verification.json`；这些证据与 attempt、版本、build ID、manifest SHA256 绑定。已完成阶段只有在证据重新验证通过时才续跑。
+5. `HEALTH_CHECK` 位于目标版本激活、服务路径更新和服务启动之后。覆盖安装健康失败进入原有恢复；新装由初始化向导验证目标 HTTP 版本、独立数据库和监听归属，写入 `initialization-verified` 后才允许提交。
+6. `finalize-metadata` 由 Host 写 HKLM ARP。`InstallRegistration` 写入的 `UninstallString` 和 `QuietUninstallString` 都显式指向稳定的 `updater\NovoraUpdater.exe --offline-uninstall`，并绑定安装根、数据根、桌面路径和启动路径。登记失败只保留持久 marker，不回滚已提交应用；同构建、同载荷、活动指针仍匹配时重跑只补登记。
+7. `launch-clients` 在交互模式写 `client-launch-request.json`，Setup 启动控制中心和托盘并写 `last-client-launch.json`。无论客户端启动成功或失败，Setup 都调用 `--finalize-client-launch`；Updater 成功写 `client-launch-verified.json`，失败写 `client-launch-failed.json`，已提交应用保持成功状态。
+8. 新装的初始化交接使用 `awaiting-initialization` 和退出码10；客户端交接使用 `awaiting-client-launch`。两者都保留 attempt 与 journal，禁止把中断或缺少证据的历史事务当成新的安装。
 
-修复入口对版本化 ServiceHost 只接受活动版本的同一构建，按快照修复其真实文件位置；尚未初始化时不要求或创建数据库配置和服务。
+## 失败与恢复
 
-## 失败路径
+- 阶段失败会保留 attempt、journal、日志和恢复材料；事务未提交前按阶段补偿，无法安全补偿时进入 `RecoveryRequired`。
+- 提交应用后的登记、清理或客户端启动确认失败不执行普通应用回滚；通过持久 marker 或结果状态提示下一步。
+- 同一 attempt 重跑必须匹配原 handoff、版本、build ID、manifest、安装根和数据根；不同载荷即使版本号相同也不能吞掉新的部署。
+- ARP 重试不会替换已提交的活动版本；它重新读取提交状态、活动指针和载荷身份后才写登记。
 
-程序提交前：按快照恢复上一版指针、精确 SCM ImagePath、受管文件和原服务状态。兼容迁移使用同一个 PostgreSQL 事务写 SQL 和 ledger；常规程序回滚不回灌数据库。程序提交后：登记或清理失败转为待办，不补偿应用。交互覆盖会确认目标控制中心窗口和托盘进程；仅客户端启动失败时提示手动启动，不影响程序提交。
+## 阶段2待VM事项
 
-## 受控重试
+隔离 smoke 不能替代真实证据。VM 需要验证：
 
-- 新装退出 10：从开始菜单打开 Novora 完成首次配置；不重跑部署。向导调用原 attempt 的 `--finalize-initialized-install`，绑定初始化健康证据。
-- 登记待补：重新运行同一完整包。仅当活动目标与提交记录的完整清单匹配时执行 ARP 重试。
-- 中断在阶段之间：确认原 Setup、worker 及子进程均已退出后，以原交互或静默模式重跑同一个完整包。Updater 匹配原根目录、构建和清单后重验留存 attempt，再读取阶段证据，无法证明安全续跑则先补偿。新装已进入初始化时改从开始菜单继续。此入口不替代阶段 3 的自动恢复和 PID 防复用检查。
+- 真实 Inno/UAC 新装、静默新装、重启前后的运行库阻断和同包续跑。
+- 真实 SCM `ImagePath`、服务账户、服务启停、PostgreSQL 服务路径、独立数据库、HTTP 健康和监听 PID 归属。
+- 真实普通桌面会话中的控制中心和托盘启动，确保客户端没有继承管理员权限。
+- 真实 attempt/安装目录 ACL、ARP 注册表写入、登记失败重试、保留数据卸载和修复。
+- 旧平铺覆盖、已有版本目录覆盖、中断恢复、回滚，以及安装后状态文件和快捷方式。
 
-完整包当前只接受无迁移或[受限兼容迁移](PHASE2-DATABASE-PROTECTION.md)。破坏性迁移、降级例外及其自动 `pg_restore` 恢复不属于本阶段实现；相关包会被拒绝，待数据库契约和恢复策略明确后单独验收。
-
+阶段3的 RecoveryLauncher、PID 复用防护、稳定专用卸载器和完整故障矩阵不在本阶段交付范围内。

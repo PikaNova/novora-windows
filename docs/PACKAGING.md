@@ -90,7 +90,7 @@ Inno 先做新装只读预检和运行库检查，再把程序载荷释放到受
 
 覆盖安装冻结 Novora 业务写入，为现有 PostgreSQL 创建保护备份。版本部署不会改动 PostgreSQL 的运行时或服务路径。静态自检通过后先执行清单声明的[兼容迁移](PHASE2-DATABASE-PROTECTION.md)或 no-op，再切换指针、更新 Novora 服务路径并验证目标健康。服务禁用或数据库不可用会阻断，不改变启动策略。新装退出 10，必须从初始化向导验证服务和数据库后才提交并写 ARP。运行同一包可按原 attempt 的持久证据续跑，证据不足时先安全回滚。详细入口见[阶段 2 实现记录](PHASE2-IMPLEMENTATION-RECORD.md)。
 
-提交后登记失败不会回滚已提交程序；同一构建与载荷且活动指针仍匹配时，重跑完整包只补登记。当前保留 Inno 生成的 `unins000.exe` 兼容入口。具体阶段、待验收差异及复现命令见 [阶段进度](WINDOWS-UPDATE-PHASE-PROGRESS.md) 和 [测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)。
+提交后登记失败不会回滚已提交程序；同一构建与载荷且活动指针仍匹配时，重跑完整包只补登记。ARP 的卸载命令指向安装根下稳定的 `updater\\NovoraUpdater.exe`；Inno 生成的 `unins000.exe` 仅作为兼容性卸载入口保留。具体阶段、待验收差异及复现命令见 [阶段进度](WINDOWS-UPDATE-PHASE-PROGRESS.md) 和 [测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)。
 
 ## Windows 诊断包
 

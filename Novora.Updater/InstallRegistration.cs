@@ -31,10 +31,16 @@ internal static class InstallRegistration
         state?["metadataPending"]?.GetValue<bool>() == true &&
         MatchesCommittedBuild(state, installRoot, version, payload);
 
-    internal static IReadOnlyDictionary<string, object> Values(string installRoot, string version)
+    internal static IReadOnlyDictionary<string, object> Values(string installRoot, string version, string? dataRoot = null)
     {
         var root = Path.GetFullPath(installRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        var uninstaller = Path.Combine(root, "unins000.exe");
+        var data = Path.GetFullPath(dataRoot ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Novora"))
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        var startup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+        var uninstaller = Path.Combine(root, "updater", "NovoraUpdater.exe");
+        var command = BuildUninstallCommand(uninstaller, root, data, desktop, startup, silent: false);
+        var quietCommand = BuildUninstallCommand(uninstaller, root, data, desktop, startup, silent: true);
         return new Dictionary<string, object>(StringComparer.Ordinal)
         {
             ["DisplayName"] = "Novora 学校服务端",
@@ -42,19 +48,30 @@ internal static class InstallRegistration
             ["Publisher"] = "Novora",
             ["InstallLocation"] = root,
             ["DisplayIcon"] = Path.Combine(root, "favicon.ico"),
-            ["UninstallString"] = $"\"{uninstaller}\"",
-            ["QuietUninstallString"] = $"\"{uninstaller}\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
+            ["UninstallString"] = command,
+            ["QuietUninstallString"] = quietCommand,
             ["NoModify"] = 1,
             ["NoRepair"] = 1
         };
     }
 
-    internal static void Register(string installRoot, string version)
+    internal static void Register(string installRoot, string version, string dataRoot)
     {
-        var uninstaller = Path.Combine(Path.GetFullPath(installRoot), "unins000.exe");
-        if (!File.Exists(uninstaller)) throw new FileNotFoundException("Inno 卸载入口缺失，未更新应用和卸载登记。", uninstaller);
+        var root = Path.GetFullPath(installRoot);
+        var uninstaller = Path.Combine(root, "updater", "NovoraUpdater.exe");
+        if (!File.Exists(uninstaller)) throw new FileNotFoundException("缺少稳定的 Novora 卸载入口，未更新应用和卸载登记。", uninstaller);
         using var key = Registry.LocalMachine.CreateSubKey(KeyPath, writable: true)
             ?? throw new SecurityException("无法打开 Novora 应用登记项。");
-        foreach (var (name, value) in Values(installRoot, version)) key.SetValue(name, value, value is int ? RegistryValueKind.DWord : RegistryValueKind.String);
+        foreach (var (name, value) in Values(root, version, dataRoot)) key.SetValue(name, value, value is int ? RegistryValueKind.DWord : RegistryValueKind.String);
     }
+
+    private static string BuildUninstallCommand(string executable, string installRoot, string dataRoot,
+        string desktopPath, string startupPath, bool silent)
+    {
+        var command = $"{Quote(executable)} --offline-uninstall --install-root {Quote(installRoot)} --data-root {Quote(dataRoot)} " +
+            $"--desktop-path {Quote(desktopPath)} --startup-path {Quote(startupPath)}";
+        return silent ? command + " --silent true" : command;
+    }
+
+    private static string Quote(string value) => $"\"{value.Replace("\"", "\\\"")}\"";
 }
