@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Security.Principal;
@@ -26,10 +26,21 @@ public partial class App : Application
         TaskScheduler.UnobservedTaskException += (_, args) => ControlCenterLog.Error("unobserved task exception", args.Exception);
         try
         {
+            var activeLauncher = Runtime.ResolveActiveExecutable(Runtime.Root, "NovoraLauncher.exe");
+            var runningLauncher = Path.GetFullPath(Environment.ProcessPath ?? AppContext.BaseDirectory);
+            if (!runningLauncher.Equals(activeLauncher, StringComparison.OrdinalIgnoreCase))
+            {
+                var start = new ProcessStartInfo(activeLauncher) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(activeLauncher)! };
+                foreach (var argument in e.Args) start.ArgumentList.Add(argument);
+                Process.Start(start);
+                ControlCenterLog.Info("stable launcher redirected to the active version");
+                Shutdown();
+                return;
+            }
+
             if (e.Args.Contains("--tray-host", StringComparer.OrdinalIgnoreCase))
             {
-                var tray = Path.Combine(Runtime.Root, "tray", "NovoraTray.exe");
-                if (!File.Exists(tray)) throw new FileNotFoundException("找不到托盘程序，请重新安装完整安装包。", tray);
+                var tray = Runtime.ResolveActiveExecutable(Runtime.Root, Path.Combine("tray", "NovoraTray.exe"));
                 Process.Start(new ProcessStartInfo(tray) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(tray)! });
                 ControlCenterLog.Info("tray host launched");
                 Shutdown();

@@ -1,6 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.Text.Json;
+using System.Security.Principal;
 using System.Windows;
 using System.Windows.Threading;
 
@@ -12,7 +12,6 @@ public partial class FullInstallWindow : Window
     private readonly FullInstallWindowModel model;
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private readonly DateTimeOffset startedAt;
-    private Process? worker;
     private bool finished;
     private string? requestedTheme;
 
@@ -39,51 +38,55 @@ public partial class FullInstallWindow : Window
 
     public static int Run(FullInstallWindowOptions options)
     {
-        var arguments = Environment.GetCommandLineArgs().Skip(1).ToArray();
-        if (arguments.Any(argument => argument.Equals("--full-install-ui", StringComparison.OrdinalIgnoreCase)))
-            options = FullInstallWindowOptions.Parse(arguments);
-        var application = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-        var window = new FullInstallWindow(options);
-        application.MainWindow = window;
-        application.Run(window);
-        return window.ExitCode;
-    }
-
-    public static int Run(string[] arguments)
-    {
-        ArgumentNullException.ThrowIfNull(arguments);
-        return Run(FullInstallWindowOptions.Parse(["--full-install-ui", .. arguments]));
+        var exitCode = 1;
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                var application = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+                var window = new FullInstallWindow(options);
+                application.Run(window);
+                exitCode = window.ExitCode;
+            }
+            catch (Exception error) { failure = error; }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        if (failure is not null) throw new InvalidOperationException("完整安装窗口启动失败。", failure);
+        return exitCode;
     }
     private async Task StartWorkerAsync()
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(options.ProgressPath)!);
-            TryDelete(options.ProgressPath);
-            TryDelete(options.ResultPath!);
-            var workerPath = Path.Combine(options.StagingRoot!, "updater", "NovoraUpdater.exe");
+            var workerPath = Path.Combine(options.AttemptRoot!, "updater", "NovoraUpdater.exe");
             if (!File.Exists(workerPath)) throw new FileNotFoundException("暂存安装包缺少管理员安装程序。", workerPath);
+            using var identity = WindowsIdentity.GetCurrent();
+            if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                throw new UnauthorizedAccessException("请从 Novora 安装包打开安装窗口。");
+            LocalInstallHandoff.ReadForFullInstallUi(options);
 
             var start = new ProcessStartInfo(workerPath)
             {
-                UseShellExecute = true,
-                Verb = "runas",
-                WindowStyle = ProcessWindowStyle.Hidden,
-                WorkingDirectory = options.StagingRoot!
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = options.AttemptRoot!
             };
             foreach (var arg in new[]
             {
                 "--offline-full-install",
                 "--install-root", options.InstallRoot!,
                 "--data-root", options.DataRoot!,
-                "--staging-root", options.StagingRoot!,
+                "--attempt-dir", options.AttemptRoot!,
                 "--version", options.TargetVersion!,
                 "--install-kind", options.InstallKind!,
                 "--attempt-id", options.AttemptId!
             }) start.ArgumentList.Add(arg);
             if (options.Silent) { start.ArgumentList.Add("--silent"); start.ArgumentList.Add("true"); }
 
-            worker = Process.Start(start) ?? throw new InvalidOperationException("无法启动管理员安装事务。");
+            using var worker = Process.Start(start) ?? throw new InvalidOperationException("无法启动管理员安装事务。");
             await worker.WaitForExitAsync();
             ReadProgress();
             var snapshot = FullInstallProgressReader.Read(options, startedAt);
@@ -98,10 +101,6 @@ public partial class FullInstallWindow : Window
             ExitCode = worker.ExitCode == 0 && snapshot.IsSuccess ? 0 : worker.ExitCode == 0 ? 1 : worker.ExitCode;
             Finish();
         }
-        catch (Win32Exception error) when (error.NativeErrorCode == 1223)
-        {
-            Fail("管理员授权", "用户取消了管理员授权，安装尚未开始。", "安装未执行。", 1);
-        }
         catch (Exception error)
         {
             Fail("启动安装", error.Message, "安装未执行或未能确认结果。", 1);
@@ -112,7 +111,6 @@ public partial class FullInstallWindow : Window
     {
         var snapshot = FullInstallProgressReader.Read(options, startedAt);
         model.Apply(snapshot);
-        if (snapshot.IsTerminal) Finish();
     }
 
     private void Finish()
@@ -120,7 +118,7 @@ public partial class FullInstallWindow : Window
         if (finished) return;
         finished = true;
         timer.Stop();
-        CloseButton.Content = model.IsSuccess ? "打开 Novora" : "关闭";
+        CloseButton.Content = model.IsSuccess ? "完成" : model.IsTerminal && !model.IsFailure ? "继续" : "关闭";
         CloseButton.IsEnabled = true;
         CloseButton.Focus();
     }
@@ -154,24 +152,7 @@ public partial class FullInstallWindow : Window
 
     private void Close_Click(object sender, RoutedEventArgs e)
     {
-        if (model.IsSuccess) TryOpenNovora();
         Close();
-    }
-
-    private void TryOpenNovora()
-    {
-        if (string.IsNullOrWhiteSpace(options.InstallRoot)) return;
-        var candidates = new[] { "Novora.Launcher.exe", "Novora.ControlCenter.exe" };
-        var executable = candidates.Select(name => Path.Combine(options.InstallRoot, name)).FirstOrDefault(File.Exists);
-        if (executable is null) return;
-        try { Process.Start(new ProcessStartInfo(executable) { UseShellExecute = true, WorkingDirectory = options.InstallRoot }); }
-        catch (Win32Exception) { }
-    }
-
-    private static void TryDelete(string path)
-    {
-        try { File.Delete(path); }
-        catch (FileNotFoundException) { }
     }
 
     protected override void OnClosing(CancelEventArgs e)

@@ -76,23 +76,25 @@ public sealed class WindowsComponentUpdateEngine
             return new("Blocked", component, "", null,
                 "Updater 自更新需要独立 helper 完成进程退出后的替换；当前未提供可信交接实现。");
 
-        var target = RequireInsideInstallRoot(targetRoot, "组件目标目录");
+        var target = ValidateTargetRoot(component, targetRoot, installRoot);
         var archivePath = Path.GetFullPath(payloadZip);
         if (!File.Exists(archivePath)) throw new FileNotFoundException("组件更新包不存在。", archivePath);
         if (component == "service-host" && string.IsNullOrWhiteSpace(serviceName))
             throw new ArgumentException("ServiceHost 更新必须指定 Windows 服务名。", nameof(serviceName));
         if (component != "service-host" && serviceName is not null)
             throw new ArgumentException("仅 ServiceHost 更新允许指定 Windows 服务名。", nameof(serviceName));
-        if (component == "control-center" && parentProcessId is null)
-            throw new ArgumentException("控制中心更新必须提供待退出的父进程 PID。", nameof(parentProcessId));
+        if (component is ("control-center" or "launcher") && parentProcessId is null)
+            throw new ArgumentException("控制中心或 Launcher 更新必须提供待退出的父进程 PID。", nameof(parentProcessId));
         if (component == "updater" && parentProcessId is null) parentProcessId = Environment.ProcessId;
 
-        EnsureNoReparsePoints(installRoot, target);
         EnsureNoReparseAncestors(archivePath);
         using var maintenanceLock = AcquireMaintenanceLock();
         var manifest = await VerifyArchiveAsync(archivePath, component, trust, token);
         if (expectedVersion is not null && !string.Equals(manifest.Version, expectedVersion, StringComparison.Ordinal))
             throw new InvalidDataException("组件包内部版本与发布端签名清单不一致。");
+        var managedPaths = manifest.Files.Select(file => file.Path).Concat(manifest.RemovedFiles ?? []).ToArray();
+        foreach (var path in managedPaths)
+            ValidateTargetFile(component, path, target, installRoot);
         var id = Guid.NewGuid().ToString("N");
         var transactionRoot = Path.Combine(journalDirectory, id);
         var stagedRoot = Path.Combine(transactionRoot, "payload");
@@ -126,7 +128,6 @@ public sealed class WindowsComponentUpdateEngine
                 await platform.StopServiceAsync(serviceName!, token);
             }
 
-            var managedPaths = manifest.Files.Select(file => file.Path).Concat(manifest.RemovedFiles ?? []).ToArray();
             var snapshots = await SnapshotFilesAsync(target, snapshotRoot, managedPaths, token);
             journal = journal with { Snapshots = snapshots, Phase = "snapshotted", UpdatedAt = DateTimeOffset.UtcNow };
             WriteJournal(journalPath, journal);
@@ -241,6 +242,7 @@ public sealed class WindowsComponentUpdateEngine
             ?? throw new InvalidDataException("维护 journal 无效。");
         ValidateJournal(journal, installRoot, path);
         if (journal.Phase != "succeeded") throw new InvalidOperationException("只能补偿已成功提交的组件事务。");
+        ValidateTargetRoot(journal.Component, journal.TargetRoot, installRoot);
         await RollbackJournalAsync(path, journal, token);
     }
 
@@ -383,9 +385,9 @@ public sealed class WindowsComponentUpdateEngine
 
     private FileStream AcquireMaintenanceLock()
     {
-        Directory.CreateDirectory(journalDirectory);
         EnsureNoReparsePoints(installRoot, journalDirectory);
-        var lockPath = Path.Combine(journalDirectory, "maintenance.lock");
+        Directory.CreateDirectory(journalDirectory);
+        var lockPath = SafeCombine(journalDirectory, "maintenance.lock");
         try { return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
         catch (IOException error) { throw new InvalidOperationException("已有 Windows 组件维护任务持有维护锁。", error); }
     }
@@ -583,28 +585,26 @@ public sealed class WindowsComponentUpdateEngine
         if (!PathEquals(Path.GetFullPath(journal.TransactionRoot), expectedTransaction) || !PathEquals(Path.GetFullPath(journalPath), expectedJournal))
             throw new InvalidDataException("维护 journal 的事务路径与其 ID 不一致。");
         EnsureNoReparsePoints(installRoot, expectedTransaction);
-        if (!IsWithin(Path.GetFullPath(journal.TargetRoot), installRoot) || PathEquals(Path.GetFullPath(journal.TargetRoot), installRoot))
-            throw new InvalidDataException("维护 journal 的组件目标越出安装目录。");
-        EnsureNoReparsePoints(installRoot, journal.TargetRoot);
+        // Historical terminal journals can be read, but cannot authorize writes to an immutable version.
+        var target = ValidateTargetRoot(journal.Component, journal.TargetRoot, installRoot, historical: IsTerminal(journal.Phase));
         var declared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in journal.PayloadFiles)
         {
-            ValidateRelativePath(file.Path);
+            ValidateTargetFile(journal.Component, file.Path, target, installRoot);
             if (file.Size < 0 || !Sha256.IsMatch(file.Sha256) || !declared.Add(file.Path)) throw new InvalidDataException("维护 journal 的 payload 文件清单无效。");
             _ = SafeCombine(Path.Combine(expectedTransaction, "payload"), file.Path);
         }
         foreach (var relativePath in journal.RemovedFiles ?? [])
         {
-            ValidateRelativePath(relativePath);
+            ValidateTargetFile(journal.Component, relativePath, target, installRoot);
             if (!declared.Add(relativePath)) throw new InvalidDataException("维护 journal 删除清单无效。");
-            _ = SafeCombine(journal.TargetRoot, relativePath);
         }
         if (journal.Phase is not ("prepared" or "waiting-parent" or "stopping-service") && journal.Snapshots.Length != declared.Count)
             throw new InvalidDataException("维护 journal 文件快照与受管文件清单不完整。");
         foreach (var snapshot in journal.Snapshots)
         {
             ValidateRelativePath(snapshot.RelativePath);
-            if (!declared.Contains(snapshot.RelativePath)) throw new InvalidDataException("维护 journal 快照不属于已签名 payload。");
+            if (!declared.Remove(snapshot.RelativePath)) throw new InvalidDataException("维护 journal 快照重复或不属于已签名 payload。");
             if (snapshot.Existed)
             {
                 var expectedBackup = SafeCombine(Path.Combine(expectedTransaction, "snapshot"), snapshot.RelativePath);
@@ -630,12 +630,47 @@ public sealed class WindowsComponentUpdateEngine
         }
     }
 
-    private string RequireInsideInstallRoot(string path, string label)
+    private static string ValidateTargetRoot(string component, string path, string installRoot, bool historical = false)
     {
-        var full = Path.GetFullPath(path);
-        if (!IsWithin(full, installRoot) || string.Equals(full, installRoot, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException($"{label}必须位于 Novora 安装目录内。");
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        if (PathEquals(full, installRoot))
+        {
+            if (component == "updater")
+                throw new InvalidDataException("Updater 不能以 Novora 安装根目录为替换目标。");
+        }
+        else
+        {
+            if (!IsWithin(full, installRoot))
+                throw new InvalidDataException("组件目标目录必须位于 Novora 安装目录内。");
+            var relative = Path.GetRelativePath(installRoot, full).Replace(Path.DirectorySeparatorChar, '/');
+            ValidateRelativePath(relative);
+            if (!historical && relative.Split('/')[0].Equals("versions", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("版本目录不可原地修改。请使用完整安装包升级或修复此组件。");
+        }
+        EnsureNoReparsePoints(installRoot, full);
         return full;
+    }
+
+    private static void ValidateTargetFile(string component, string relativePath, string target, string installRoot)
+    {
+        _ = SafeCombine(target, relativePath);
+        if (!PathEquals(target, installRoot)) return;
+
+        // A signed list grants access only to this component's files, not the shared flat install.
+        var path = relativePath.ToLowerInvariant();
+        var allowed = component switch
+        {
+            "service-host" => path == "novoraservicehost.exe",
+            "control-center" or "launcher" =>
+                path is "novoralauncher.exe" or "novoralauncher.dll" or "novoralauncher.deps.json" or
+                    "novoralauncher.runtimeconfig.json" or "novora.ui.dll" or "novora.update.dll" or
+                    "microsoft.web.webview2.core.dll" or "microsoft.web.webview2.wpf.dll" or "microsoft.web.webview2.winforms.dll" or
+                    "webview2loader.dll" or "runtimes/win-x64/native/webview2loader.dll" ||
+                path.StartsWith("web/", StringComparison.Ordinal) ||
+                (component == "launcher" && path.StartsWith("tray/", StringComparison.Ordinal)),
+            _ => false
+        };
+        if (!allowed) throw new InvalidDataException($"组件 {component} 不管理平铺安装文件：{relativePath}");
     }
 
     private static bool IsWithin(string path, string root)
@@ -692,7 +727,7 @@ public sealed class WindowsComponentUpdateEngine
     private static void ValidateRelativePath(string path)
     {
         if (string.IsNullOrWhiteSpace(path) || path.StartsWith('/') || path.Contains(':') || path.Contains('\\') ||
-            path.Split('/').Any(part => part.Length == 0 || part is "." or "..") || path.Any(char.IsControl))
+            path.Split('/').Any(part => part.Length == 0 || part.TrimEnd(' ', '.') != part) || path.Any(char.IsControl))
             throw new InvalidDataException("组件 payload 含有非法相对路径。");
     }
 

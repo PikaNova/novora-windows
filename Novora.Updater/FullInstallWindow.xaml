@@ -62,7 +62,7 @@
                 <TextBlock x:Name="Heading" Text="正在安装 Novora" FontSize="22" FontWeight="SemiBold" />
                 <TextBlock Text="目标版本：" Style="{DynamicResource BodyText}" Margin="0,7,0,0">
                     <Run Text="目标版本：" />
-                    <Run Text="{Binding TargetVersion}" FontWeight="SemiBold" />
+                    <Run Text="{Binding TargetVersion, Mode=OneWay}" FontWeight="SemiBold" />
                 </TextBlock>
             </StackPanel>
             <TextBlock Grid.Column="1" Text="安装与更新" Style="{DynamicResource BodyText}" VerticalAlignment="Center" />
@@ -125,8 +125,8 @@
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <ProgressBar Height="8" Minimum="0" Maximum="100" Value="{Binding ProgressValue}"
-                                     IsIndeterminate="{Binding IsIndeterminate}" VerticalAlignment="Center" />
+                        <ProgressBar Height="8" Minimum="0" Maximum="100" Value="{Binding ProgressValue, Mode=OneWay}"
+                                     IsIndeterminate="{Binding IsIndeterminate, Mode=OneWay}" VerticalAlignment="Center" />
                         <TextBlock Grid.Column="1" Text="{Binding PercentText}" Style="{DynamicResource BodyText}" Margin="10,0,0,0"
                                    Visibility="{Binding HasPercent, Converter={StaticResource BooleanToVisibility}}" />
                     </Grid>
@@ -134,20 +134,20 @@
                         <TextBlock Text="{Binding StepsSummary}" Style="{DynamicResource BodyText}" />
                         <TextBlock Text="{Binding ElapsedText}" Style="{DynamicResource BodyText}" Margin="0,5,0,0" />
                         <Border Background="{DynamicResource WindowBackground}" CornerRadius="4" Padding="10" Margin="0,16,0,0"
-                                Visibility="{Binding IsSuccess, Converter={StaticResource BooleanToVisibility}}">
+                                Visibility="{Binding ShowResult, Converter={StaticResource BooleanToVisibility}}">
                             <StackPanel>
-                                <TextBlock Text="安装成功" FontWeight="SemiBold" Foreground="#2E8B57" />
-                                <TextBlock Text="{Binding ResultText}" Style="{DynamicResource BodyText}" Margin="0,4,0,0" />
+                                <TextBlock Text="{Binding StatusText}" FontWeight="SemiBold" />
+                                <TextBlock Text="{Binding ResultText}" Style="{DynamicResource BodyText}" Margin="0,4,0,0" TextWrapping="Wrap" />
                             </StackPanel>
                         </Border>
                         <Border Background="{DynamicResource WindowBackground}" CornerRadius="4" Padding="10" Margin="0,16,0,0"
                                 Visibility="{Binding IsFailure, Converter={StaticResource BooleanToVisibility}}">
                             <StackPanel>
                                 <TextBlock Text="安装未完成" FontWeight="SemiBold" Foreground="#C0392B" />
-                                <TextBlock Text="失败阶段：" Style="{DynamicResource BodyText}" Margin="0,5,0,0"><Run Text="失败阶段：" /><Run Text="{Binding FailureStage}" /></TextBlock>
-                                <TextBlock Text="原因：" Style="{DynamicResource BodyText}" Margin="0,3,0,0"><Run Text="原因：" /><Run Text="{Binding FailureReason}" /></TextBlock>
-                                <TextBlock Text="回滚：" Style="{DynamicResource BodyText}" Margin="0,3,0,0"><Run Text="回滚：" /><Run Text="{Binding RollbackStatus}" /></TextBlock>
-                                <TextBlock Text="日志：" Style="{DynamicResource BodyText}" Margin="0,3,0,0" TextWrapping="Wrap"><Run Text="日志：" /><Run Text="{Binding LogPath}" /></TextBlock>
+                                <TextBlock Style="{DynamicResource BodyText}" Margin="0,5,0,0"><Run Text="失败阶段：" /><Run Text="{Binding FailureStage, Mode=OneWay}" /></TextBlock>
+                                <TextBlock Style="{DynamicResource BodyText}" Margin="0,3,0,0"><Run Text="原因：" /><Run Text="{Binding FailureReason, Mode=OneWay}" /></TextBlock>
+                                <TextBlock Style="{DynamicResource BodyText}" Margin="0,3,0,0"><Run Text="回滚：" /><Run Text="{Binding RollbackStatus, Mode=OneWay}" /></TextBlock>
+                                <TextBlock Style="{DynamicResource BodyText}" Margin="0,3,0,0" TextWrapping="Wrap"><Run Text="日志：" /><Run Text="{Binding LogPath, Mode=OneWay}" /></TextBlock>
                             </StackPanel>
                         </Border>
                     </StackPanel>

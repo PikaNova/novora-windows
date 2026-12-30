@@ -29,8 +29,44 @@ internal static class Runtime
 
     static Runtime() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
-    public static string Root { get; } = Path.GetFullPath(Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar);
+    public static string Root { get; } = FindInstallRoot(Path.GetFullPath(Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory));
     public static string Data { get; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Novora");
+    private static string FindInstallRoot(string executableDirectory)
+    {
+        var current = new DirectoryInfo(executableDirectory);
+        while (current is not null)
+        {
+            if (File.Exists(Path.Combine(current.FullName, "active-version.json"))) return current.FullName.TrimEnd(Path.DirectorySeparatorChar);
+            current = current.Parent;
+        }
+        return executableDirectory.TrimEnd(Path.DirectorySeparatorChar);
+    }
+
+    internal static string ResolveActiveExecutable(string installRoot, string relativeExecutable)
+    {
+        var root = Path.GetFullPath(installRoot).TrimEnd(Path.DirectorySeparatorChar);
+        var pointer = Path.Combine(root, "active-version.json");
+        var directory = ".";
+        if (File.Exists(pointer))
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(pointer));
+            if (!document.RootElement.TryGetProperty("directory", out var value) || value.ValueKind != JsonValueKind.String)
+                throw new InvalidDataException("活动版本指针缺少有效目录。");
+            directory = value.GetString()!;
+        }
+        if (Path.IsPathRooted(directory) || directory.Split(new[] { '/', '\\' }, StringSplitOptions.None).Any(part => part == ".."))
+            throw new InvalidDataException("活动版本目录越界。");
+
+        var versionRoot = Path.GetFullPath(Path.Combine(root, directory));
+        if (!versionRoot.Equals(root, StringComparison.OrdinalIgnoreCase) &&
+            !versionRoot.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("活动版本目录越界。");
+        var executable = Path.GetFullPath(Path.Combine(versionRoot, relativeExecutable));
+        if (!executable.StartsWith(versionRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("活动程序路径越界。");
+        if (!File.Exists(executable)) throw new FileNotFoundException("活动版本缺少启动程序。", executable);
+        return executable;
+    }
 
     public static bool InitializationCompleted()
     {
@@ -83,7 +119,9 @@ internal static class Runtime
         var powershell = ReadPowerShellVersion();
         var node = ReadToolVersion(Path.Combine(Root, "runtime", "node.exe"), "--version", cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        var postgres = ReadToolVersion(Path.Combine(Root, "postgres", "bin", "postgres.exe"), "--version", cancellationToken);
+        var postgresPath = Path.Combine(Root, "runtime", "postgres", "bin", "postgres.exe");
+        if (!File.Exists(postgresPath)) postgresPath = Path.Combine(Root, "postgres", "bin", "postgres.exe");
+        var postgres = ReadToolVersion(postgresPath, "--version", cancellationToken);
         return new(productVersion, activeVersion, build, buildTime, windows, windowsBuild,
             RuntimeInformation.OSArchitecture.ToString(), RuntimeInformation.FrameworkDescription,
             powershell, node, postgres, Root, Data);

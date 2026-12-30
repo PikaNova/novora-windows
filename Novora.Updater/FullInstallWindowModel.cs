@@ -109,6 +109,7 @@ public sealed class FullInstallWindowModel : INotifyPropertyChanged
     public bool IsTerminal { get => isTerminal; private set => SetField(ref isTerminal, value); }
     public bool IsSuccess { get => isSuccess; private set => SetField(ref isSuccess, value); }
     public bool IsFailure { get => isFailure; private set => SetField(ref isFailure, value); }
+    public bool ShowResult => IsTerminal && !IsFailure;
 
     public FullInstallWindowModel(string? targetVersion = null, string? defaultLogPath = null)
     {
@@ -122,12 +123,13 @@ public sealed class FullInstallWindowModel : INotifyPropertyChanged
         if (!string.IsNullOrWhiteSpace(snapshot.TargetVersion)) TargetVersion = snapshot.TargetVersion!;
         if (!string.IsNullOrWhiteSpace(snapshot.Action)) CurrentAction = snapshot.Action!;
         CurrentStageText = snapshot.StageLabel;
-        StatusText = snapshot.IsSuccess ? "安装完成" : snapshot.IsFailure ? "安装未完成" : "安装进行中";
+        StatusText = snapshot.Status == "awaiting-initialization" ? "等待初始化"
+            : snapshot.IsSuccess ? (snapshot.MetadataPending ? "安装完成，登记待重试" : "安装完成")
+            : snapshot.IsFailure ? "安装未完成" : "安装进行中";
         ElapsedText = FormatElapsed(snapshot.Elapsed);
         HasPercent = snapshot.Percent is not null;
         ProgressValue = snapshot.Percent ?? 0;
         OnPropertyChanged(nameof(PercentText));
-        OnPropertyChanged(nameof(IsIndeterminate));
         ResultText = snapshot.ResultText ?? "";
         FailureStage = snapshot.FailureStage ?? "";
         FailureReason = snapshot.FailureReason ?? "";
@@ -136,6 +138,8 @@ public sealed class FullInstallWindowModel : INotifyPropertyChanged
         IsTerminal = snapshot.IsTerminal;
         IsSuccess = snapshot.IsSuccess;
         IsFailure = snapshot.IsFailure;
+        OnPropertyChanged(nameof(IsIndeterminate));
+        OnPropertyChanged(nameof(ShowResult));
 
         currentStageIndex = (int)snapshot.Stage;
         ApplyStageStates(currentStageIndex, snapshot.IsFailure ? FullInstallStageState.Failed : snapshot.IsSuccess ? FullInstallStageState.Completed : FullInstallStageState.Current);
@@ -184,7 +188,7 @@ public sealed record FullInstallWindowOptions(
     DateTimeOffset? StartedAt = null,
     string? InstallRoot = null,
     string? DataRoot = null,
-    string? StagingRoot = null,
+    string? AttemptRoot = null,
     string? InstallKind = null,
     string? AttemptId = null,
     bool Silent = false)
@@ -211,21 +215,24 @@ public sealed record FullInstallWindowOptions(
 
         var installRoot = Path.GetFullPath(Required("--install-root"));
         var dataRoot = Path.GetFullPath(Required("--data-root"));
-        var stagingRoot = Path.GetFullPath(Required("--staging-root"));
+        var hasAttempt = values.TryGetValue("--attempt-dir", out var suppliedAttemptRoot) && !string.IsNullOrWhiteSpace(suppliedAttemptRoot);
+        var hasLegacy = values.TryGetValue("--staging-root", out var legacyAttemptRoot) && !string.IsNullOrWhiteSpace(legacyAttemptRoot);
+        if (hasAttempt == hasLegacy) throw new ArgumentException("完整安装窗口必须且只能指定一个 attempt 目录。");
+        var attemptRoot = AttemptDirectory.Validate(dataRoot, hasAttempt ? suppliedAttemptRoot! : legacyAttemptRoot!);
         var version = Required("--version");
         var installKind = Required("--install-kind");
         var attemptId = values.TryGetValue("--attempt-id", out var suppliedAttempt) && Guid.TryParse(suppliedAttempt, out var parsedAttempt)
             ? parsedAttempt.ToString("D") : Guid.NewGuid().ToString("D");
-        if (values.Keys.Any(key => key is not ("--install-root" or "--data-root" or "--staging-root" or "--version" or "--install-kind" or "--attempt-id")) ||
+        if (values.Keys.Any(key => key is not ("--install-root" or "--data-root" or "--attempt-dir" or "--staging-root" or "--version" or "--install-kind" or "--attempt-id")) ||
             installKind is not ("fresh" or "existing")) throw new ArgumentException("完整安装窗口参数无效。");
 
-        var updaterDirectory = Path.Combine(stagingRoot, "updater");
+        var updaterDirectory = Path.Combine(attemptRoot, "updater");
         return new FullInstallWindowOptions(
             Path.Combine(updaterDirectory, "progress.json"), version,
             Path.Combine(dataRoot, "logs", "maintenance.log"),
             Path.Combine(updaterDirectory, "result.json"),
             Path.Combine(dataRoot, "config", "maintenance-transaction.json"),
-            DateTimeOffset.UtcNow, installRoot, dataRoot, stagingRoot, installKind, attemptId, silent);
+            DateTimeOffset.UtcNow, installRoot, dataRoot, attemptRoot, installKind, attemptId, silent);
     }
 }
 
@@ -244,7 +251,8 @@ public sealed record FullInstallProgressSnapshot(
     string? FailureStage,
     string? FailureReason,
     string? LogPath,
-    string? RollbackStatus);
+    string? RollbackStatus,
+    bool MetadataPending = false);
 
 public static class FullInstallProgressReader
 {
@@ -256,24 +264,28 @@ public static class FullInstallProgressReader
         var rawStage = GetString(progress, "stage") ?? "";
         var action = GetString(progress, "item") ?? GetString(progress, "message");
         var stage = MapStage(rawStage, action, null);
-        var status = GetString(progress, "status") ?? "running";
+        var status = GetString(result, "status") ?? GetString(progress, "status") ?? "running";
         var percent = ReadPercent(progress);
         var elapsedSeconds = GetInt64(progress, "elapsedSeconds");
         var elapsed = elapsedSeconds is >= 0 ? TimeSpan.FromSeconds(elapsedSeconds.Value) : DateTimeOffset.UtcNow - startedAt;
         var resultOk = GetBool(result, "ok");
         var isSuccess = resultOk == true;
-        var isFailure = resultOk == false;
-        var terminal = isSuccess || isFailure;
+        var awaitingInitialization = status == "awaiting-initialization";
+        var isFailure = resultOk == false && !awaitingInitialization;
+        var terminal = isSuccess || isFailure || awaitingInitialization;
         var targetVersion = GetString(result, "version") ?? options.TargetVersion;
         var failureReason = GetString(result, "error") ?? (status == "failed" ? GetString(progress, "message") : null);
         var rollback = GetRollbackStatus(result);
-        var resultText = isSuccess ? $"Novora {targetVersion ?? "新版"} 已完成安装。" : null;
+        var metadataPending = GetBool(result, "metadataPending") == true;
+        var resultText = isSuccess ? DescribeSuccess(result, targetVersion) : awaitingInitialization ? DescribeInitialization() : null;
+        if (isSuccess || awaitingInitialization) stage = FullInstallStage.VerifyAndStart;
+        if (awaitingInitialization) action = "完成初始化后验证服务与数据库";
 
         return new FullInstallProgressSnapshot(
             stage, StageLabel(stage), action, targetVersion, status,
             elapsed < TimeSpan.Zero ? TimeSpan.Zero : elapsed, percent, terminal, isSuccess, isFailure,
             resultText, isFailure ? StageLabel(MapFailureStage(failureReason)) : null,
-            failureReason, options.LogPath, rollback);
+            failureReason, options.LogPath, rollback, metadataPending);
     }
 
     public static FullInstallProgressSnapshot? ReadResult(FullInstallWindowOptions options)
@@ -282,15 +294,32 @@ public static class FullInstallProgressReader
         if (result is null) return null;
         var ok = GetBool(result, "ok");
         if (ok is null) return null;
-        var stage = ok == true ? FullInstallStage.VerifyAndStart : MapFailureStage(GetString(result, "error"));
+        var status = GetString(result, "status") ?? (ok == true ? "succeeded" : "failed");
+        var awaitingInitialization = status == "awaiting-initialization";
+        var failure = ok == false && !awaitingInitialization;
+        var stage = failure ? MapFailureStage(GetString(result, "error")) : FullInstallStage.VerifyAndStart;
         var error = GetString(result, "error");
         return new FullInstallProgressSnapshot(
-            stage, StageLabel(stage), ok == true ? "安装完成" : "安装事务失败",
+            stage, StageLabel(stage), awaitingInitialization ? "完成初始化后验证服务与数据库" : ok == true ? "安装完成" : "安装事务失败",
             GetString(result, "version") ?? options.TargetVersion,
-            ok == true ? "succeeded" : "failed", TimeSpan.Zero, null, true, ok == true, ok == false,
-            ok == true ? $"Novora {GetString(result, "version") ?? options.TargetVersion ?? "新版"} 已完成安装。" : null,
-            ok == false ? StageLabel(stage) : null, error, options.LogPath, GetRollbackStatus(result));
+            status, TimeSpan.Zero, null, true, ok == true, failure,
+            ok == true ? DescribeSuccess(result, GetString(result, "version") ?? options.TargetVersion) : awaitingInitialization ? DescribeInitialization() : null,
+            failure ? StageLabel(stage) : null, error, options.LogPath, GetRollbackStatus(result), GetBool(result, "metadataPending") == true);
     }
+    private static string DescribeInitialization() => "程序已部署。请在 Novora 初始化向导完成配置；服务与数据库验证通过后才会完成安装。";
+    private static string DescribeSuccess(JsonElement? result, string? version)
+    {
+        var details = GetString(result, "healthStatus") switch
+        {
+            "deferred-initialization" => "请完成初始化以验证服务和数据库。",
+            "deferred-stopped" => "服务保持原停止状态；运行健康待启动后验证。",
+            _ => ""
+        };
+        if (GetBool(result, "metadataPending") == true)
+            details += "应用和卸载登记待下次运行安装器重试。";
+        return $"Novora {version ?? "新版"} 已完成安装。{details}";
+    }
+
     private static double? ReadPercent(JsonElement? progress)
     {
         if (progress is null) return null;
@@ -342,6 +371,9 @@ public static class FullInstallProgressReader
 
     private static string GetRollbackStatus(JsonElement? result)
     {
+        var state = GetString(result, "status");
+        if (state == "rolled-back") return "已恢复原程序与服务。";
+        if (state == "rollback-failed") return "自动恢复未完成；请保留恢复记录并查看日志。";
         var status = GetString(result, "rollbackStatus");
         return string.IsNullOrWhiteSpace(status) ? "结果文件未记录回滚状态。" : status;
     }

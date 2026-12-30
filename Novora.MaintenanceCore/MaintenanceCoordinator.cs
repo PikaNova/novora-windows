@@ -12,7 +12,8 @@ public enum MaintenanceStatus
     Succeeded,
     Failed,
     RolledBack,
-    RecoveryRequired
+    RecoveryRequired,
+    AwaitingInitialization
 }
 
 /// <summary>A named operation step. Rollback compensates effects of ExecuteAsync.</summary>
@@ -21,13 +22,29 @@ public sealed record MaintenanceStage(
     Func<CancellationToken, Task> ExecuteAsync,
     Func<CancellationToken, Task>? RollbackAsync = null);
 
+public sealed record MaintenanceCheckpoint(
+    string AttemptId,
+    string AttemptRoot,
+    string InstallRoot,
+    string DataRoot,
+    string BuildId,
+    string ManifestSha256);
+
 /// <summary>Operation-specific ordered steps; the coordinator owns transaction mechanics only.</summary>
 public sealed record MaintenancePlan(
     string Id,
     string? TargetVersion,
     IReadOnlyList<MaintenanceStage> Stages,
     bool IsRecovery = false,
-    string[]? RecoverablePlanIds = null);
+    string[]? RecoverablePlanIds = null,
+    Func<bool>? IsApplicationCommitted = null,
+    MaintenanceCheckpoint? Checkpoint = null,
+    Func<MaintenanceJournal, bool>? CanContinue = null,
+    string? PauseAfterStage = null,
+    bool RequireContinuation = false,
+    bool PreservePausedCheckpointOnFailure = false,
+    Action<MaintenanceJournal?>? BeforeStart = null,
+    Func<MaintenanceJournal, bool>? CanResumeInterruptedPause = null);
 
 /// <summary>Durable recovery summary. Stage callbacks and sensitive payload are never serialized.</summary>
 public sealed record MaintenanceJournal(
@@ -42,7 +59,8 @@ public sealed record MaintenanceJournal(
     string? Failure,
     string? RecoveryFailure,
     bool AbandonedLockObserved,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    MaintenanceCheckpoint? Checkpoint = null);
 
 public sealed class MaintenanceBusyException(string lockName)
     : InvalidOperationException($"维护操作正在运行（{lockName}）。");
@@ -80,7 +98,34 @@ public sealed class MaintenanceCoordinator(string journalPath, string mutexName 
     }
 
     public static bool NeedsRecovery(MaintenanceJournal? journal) =>
-        journal?.Status is MaintenanceStatus.Running or MaintenanceStatus.RollingBack or MaintenanceStatus.RecoveryRequired;
+        journal?.Status is MaintenanceStatus.Running or MaintenanceStatus.RollingBack or MaintenanceStatus.RecoveryRequired or MaintenanceStatus.AwaitingInitialization;
+
+    public static bool IsContinuation(MaintenancePlan plan, MaintenanceJournal? previous) => GetContinuation(plan, previous) is not null;
+
+    private static MaintenanceJournal? GetContinuation(MaintenancePlan plan, MaintenanceJournal? previous)
+    {
+        if (plan.Checkpoint is null || previous?.Checkpoint != plan.Checkpoint ||
+            previous.PlanId != plan.Id || previous.TargetVersion != plan.TargetVersion ||
+            previous.Status is not (MaintenanceStatus.Running or MaintenanceStatus.AwaitingInitialization or MaintenanceStatus.RecoveryRequired) ||
+            previous.RecoveryFailure is not null || previous.FailedStage is not null ||
+            previous.CompletedStages.Length >= plan.Stages.Count ||
+            !previous.CompletedStages.SequenceEqual(plan.Stages.Take(previous.CompletedStages.Length).Select(stage => stage.Id)))
+            return null;
+        if (previous.CurrentStage is { } current)
+        {
+            // A durable, independently verified handoff can outlive either the
+            // original worker's acknowledgement or the follow-up commit worker.
+            if (plan.Stages[previous.CompletedStages.Length].Id != current ||
+                plan.PauseAfterStage is null || plan.CanResumeInterruptedPause?.Invoke(previous) != true)
+                return null;
+            if (current == plan.PauseAfterStage && previous.CompletedStages.Length + 1 < plan.Stages.Count)
+                previous = previous with { CompletedStages = [..previous.CompletedStages, current] };
+            else if (previous.CompletedStages.LastOrDefault() != plan.PauseAfterStage)
+                return null;
+            previous = previous with { CurrentStage = null, Status = MaintenanceStatus.AwaitingInitialization };
+        }
+        return plan.CanContinue?.Invoke(previous) == true ? previous : null;
+    }
 
     public Task<MaintenanceJournal> RunAsync(MaintenancePlan plan, CancellationToken cancellationToken = default)
     {
@@ -104,11 +149,20 @@ public sealed class MaintenanceCoordinator(string journalPath, string mutexName 
             }
 
             var previous = ReadJournal();
+            plan.BeforeStart?.Invoke(previous);
+            var continuation = GetContinuation(plan, previous);
+            var continuing = continuation is not null;
+            if (plan.RequireContinuation && !continuing)
+                throw new InvalidOperationException("未找到与已验证载荷和阶段证据匹配的安装事务。");
             if (plan.IsRecovery && NeedsRecovery(previous) && plan.RecoverablePlanIds is { } allowed &&
                 !allowed.Contains(previous!.PlanId, StringComparer.Ordinal))
                 throw new MaintenanceRecoveryRequiredException(previous);
-            if ((abandoned || NeedsRecovery(previous)) && !plan.IsRecovery)
+            if ((abandoned || NeedsRecovery(previous)) && !plan.IsRecovery && !continuing)
             {
+                // An unrelated operation cannot change the disposition or identity of a paused install.
+                if (previous?.Status == MaintenanceStatus.AwaitingInitialization ||
+                    previous?.Status == MaintenanceStatus.RecoveryRequired && previous.Checkpoint is not null)
+                    throw new MaintenanceRecoveryRequiredException(previous);
                 var interrupted = previous is { Status: MaintenanceStatus.Running or MaintenanceStatus.RollingBack }
                     ? previous with
                     {
@@ -128,13 +182,15 @@ public sealed class MaintenanceCoordinator(string journalPath, string mutexName 
                 throw new MaintenanceRecoveryRequiredException(interrupted);
             }
 
-            var journal = NewJournal(plan, MaintenanceStatus.Running);
+            var journal = continuing
+                ? continuation! with { Status = MaintenanceStatus.Running, Failure = null, AbandonedLockObserved = abandoned, UpdatedAt = DateTimeOffset.UtcNow }
+                : NewJournal(plan, MaintenanceStatus.Running);
             WriteAtomic(JournalPath, journal);
-            var completed = new List<MaintenanceStage>();
+            var completed = plan.Stages.Take(journal.CompletedStages.Length).ToList();
             MaintenanceStage? current = null;
             try
             {
-                foreach (var stage in plan.Stages)
+                foreach (var stage in plan.Stages.Skip(completed.Count))
                 {
                     token.ThrowIfCancellationRequested();
                     current = stage;
@@ -143,13 +199,16 @@ public sealed class MaintenanceCoordinator(string journalPath, string mutexName 
                     stage.ExecuteAsync(token).GetAwaiter().GetResult();
                     completed.Add(stage);
                     current = null;
+                    var paused = !plan.RequireContinuation && stage.Id == plan.PauseAfterStage;
                     journal = journal with
                     {
+                        Status = paused ? MaintenanceStatus.AwaitingInitialization : MaintenanceStatus.Running,
                         CompletedStages = completed.Select(x => x.Id).ToArray(),
                         CurrentStage = null,
                         UpdatedAt = DateTimeOffset.UtcNow
                     };
                     WriteAtomic(JournalPath, journal);
+                    if (paused) return journal;
                 }
 
                 journal = journal with { Status = MaintenanceStatus.Succeeded, CurrentStage = null, UpdatedAt = DateTimeOffset.UtcNow };
@@ -158,6 +217,43 @@ public sealed class MaintenanceCoordinator(string journalPath, string mutexName 
             }
             catch (Exception failure)
             {
+                if (plan.IsRecovery)
+                {
+                    journal = journal with
+                    {
+                        Status = MaintenanceStatus.RecoveryRequired,
+                        FailedStage = current?.Id,
+                        Failure = previous?.Failure ?? SafeMessage(failure),
+                        RecoveryFailure = SafeMessage(failure),
+                        CurrentStage = current?.Id,
+                        UpdatedAt = DateTimeOffset.UtcNow
+                    };
+                    WriteAtomic(JournalPath, journal);
+                    return journal;
+                }
+
+                // Once application state is durable, only post-commit work can be retried.
+                // A failed journal/metadata write must not compensate a committed application.
+                if (plan.IsApplicationCommitted?.Invoke() == true)
+                {
+                    journal = journal with
+                    {
+                        Status = MaintenanceStatus.RecoveryRequired,
+                        FailedStage = current?.Id,
+                        Failure = SafeMessage(failure),
+                        UpdatedAt = DateTimeOffset.UtcNow
+                    };
+                    WriteAtomic(JournalPath, journal);
+                    return journal;
+                }
+
+                if (plan.PreservePausedCheckpointOnFailure && continuation?.Status == MaintenanceStatus.AwaitingInitialization)
+                {
+                    journal = continuation with { Failure = SafeMessage(failure), UpdatedAt = DateTimeOffset.UtcNow };
+                    WriteAtomic(JournalPath, journal);
+                    return journal;
+                }
+
                 journal = journal with
                 {
                     Status = MaintenanceStatus.RollingBack,
@@ -217,7 +313,8 @@ public sealed class MaintenanceCoordinator(string journalPath, string mutexName 
         Failure: null,
         RecoveryFailure: null,
         AbandonedLockObserved: false,
-        UpdatedAt: DateTimeOffset.UtcNow);
+        UpdatedAt: DateTimeOffset.UtcNow,
+        Checkpoint: plan.Checkpoint);
 
     private static void Validate(MaintenancePlan plan)
     {

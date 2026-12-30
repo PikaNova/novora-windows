@@ -531,7 +531,7 @@ public static class ComponentUpdateUiHost
         {
             var path = component switch
             {
-                "service-host" => Path.Combine(root, "NovoraServiceHost.exe"),
+                "service-host" => EnvironmentPreflight.GetRegisteredNovoraServiceExecutable(root) ?? Path.Combine(root, "NovoraServiceHost.exe"),
                 "updater" => Path.Combine(root, "updater", "NovoraUpdater.exe"),
                 _ => Path.Combine(root, "NovoraLauncher.exe")
             };

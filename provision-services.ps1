@@ -56,6 +56,35 @@ function Protect-NovoraCredentialFile([string]$Path, [switch]$AllowLocalServiceR
   Set-Acl -LiteralPath $Path -AclObject $fileAcl
 }
 
+function Get-NovoraServiceRegistration([string]$InstallRoot, [string]$EnvPath) {
+  $installRootPath = [IO.Path]::GetFullPath($InstallRoot)
+  $hostExe = Get-NovoraServiceHostPath $installRootPath -AllowInstalledHost
+  $nodeExe = Join-Path $installRootPath 'runtime\node.exe'
+  $applicationRoot = $installRootPath
+  $activePath = Join-Path $installRootPath 'active-version.json'
+  if (Test-Path -LiteralPath $activePath -PathType Leaf) {
+    try { $active = [IO.File]::ReadAllText($activePath) | ConvertFrom-Json }
+    catch { throw '活动版本指针损坏，无法注册 Novora 服务。' }
+    if (-not (Test-NovoraActiveVersionPointer $active)) { throw '活动版本指针无效，无法注册 Novora 服务。' }
+    $directory = [string]$active.directory
+    if ($directory -ne '.') {
+      $applicationRoot = [IO.Path]::GetFullPath((Join-Path $installRootPath $directory.Replace('/', '\')))
+      $versionsRoot = [IO.Path]::GetFullPath((Join-Path $installRootPath 'versions')) + [IO.Path]::DirectorySeparatorChar
+      if (-not $applicationRoot.StartsWith($versionsRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw '活动版本目录超出安装目录，无法注册 Novora 服务。'
+      }
+    }
+  }
+  $entrypoint = Join-Path $applicationRoot 'server-build\server\serve.js'
+  if (-not (Test-Path -LiteralPath $hostExe -PathType Leaf)) { throw "缺少服务宿主：$hostExe" }
+  if (-not (Test-Path -LiteralPath $nodeExe -PathType Leaf)) { throw "缺少 Node.js 运行时：$nodeExe" }
+  if (-not (Test-Path -LiteralPath $entrypoint -PathType Leaf)) { throw "缺少 Novora 服务入口：$entrypoint" }
+  return [pscustomobject]@{
+    ApplicationRoot = $applicationRoot
+    BinaryPath = ('"{0}" --app-root "{1}" --node-path "{2}" --env-file "{3}"' -f $hostExe, $installRootPath, $nodeExe, $EnvPath)
+  }
+}
+
 function Get-PostgresMemoryProfile {
   $memoryBytes = 4GB
   try {
@@ -166,8 +195,10 @@ Write-NovoraProgress -Stage preflight -Item '检查管理员权限与安装目�
 Assert-Administrator
 if (-not $LockAlreadyHeld) { $maintenance = Enter-NovoraMaintenance $InstallRoot $DataRoot }
 Assert-NovoraUpdateReady $InstallRoot
-Assert-NovoraServicePath Novora (Join-Path $InstallRoot 'NovoraServiceHost.exe')
-Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $InstallRoot 'postgres\bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data')
+Get-NovoraServiceHostPath $InstallRoot -Registered | Out-Null
+$postgresRoot = Join-Path $InstallRoot 'runtime\postgres'
+if (-not (Test-Path -LiteralPath (Join-Path $postgresRoot 'bin\pg_ctl.exe') -PathType Leaf)) { $postgresRoot = Join-Path $InstallRoot 'postgres' }
+Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $postgresRoot 'bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data')
 if ($Port -lt 1 -or $Port -gt 65535 -or $DatabasePort -notmatch '^\d+$' -or [int]$DatabasePort -lt 1 -or [int]$DatabasePort -gt 65535 -or [int]$DatabasePort -eq 5432) { throw '服务或独立数据库端口无效。' }
 New-Item -ItemType Directory -Force -Path $InstallRoot, "$DataRoot\config", "$DataRoot\logs", "$DataRoot\backups" | Out-Null
 
@@ -213,7 +244,8 @@ if (-not (Test-Path $envPath)) {
 }
 
 Write-NovoraProgress -Stage configuration -Item '读取并保留已有配置'
-$postgresRoot = Join-Path $InstallRoot "postgres"
+$postgresRoot = Join-Path $InstallRoot 'runtime\postgres'
+if (-not (Test-Path -LiteralPath (Join-Path $postgresRoot 'bin\initdb.exe') -PathType Leaf)) { $postgresRoot = Join-Path $InstallRoot 'postgres' }
 # Expose only connection metadata to the unelevated control center and tray.
 $configuredPort = Get-Content -LiteralPath $envPath | Where-Object { $_ -match '^PORT=' } | Select-Object -First 1
 if ($configuredPort -and ($configuredPort -split '=', 2)[1].Trim().Trim('"', "'") -match '^\d+$') { $Port = [int](($configuredPort -split '=', 2)[1].Trim().Trim('"', "'")) }
@@ -249,14 +281,8 @@ $logAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccess
 Set-Acl -Path "$DataRoot\logs" -AclObject $logAcl
 
 Write-NovoraProgress -Stage service -Item '检查并注册 Novora 服务'
-$hostExe = Join-Path $InstallRoot "NovoraServiceHost.exe"
-$nodeExe = Join-Path $InstallRoot "runtime\node.exe"
-$entrypoint = Join-Path $InstallRoot "server-build\server\serve.js"
-if (-not (Test-Path $hostExe)) { throw "缺少服务宿主：$hostExe" }
-if (-not (Test-Path $nodeExe)) { throw "缺少 Node.js 运行时：$nodeExe" }
-if (-not (Test-Path $entrypoint)) { throw "缺少 Novora 服务入口：$entrypoint" }
-
-$binPath = '"{0}" --app-root "{1}" --node-path "{2}" --env-file "{3}" --entrypoint "{4}"' -f $hostExe, $InstallRoot, $nodeExe, $envPath, $entrypoint
+$serviceRegistration = Get-NovoraServiceRegistration $InstallRoot $envPath
+$binPath = $serviceRegistration.BinaryPath
 # The start mode is set here so initialization never needs a second sc config pass;
 # that pass was what failed with Windows error 5 and aborted the whole initialization.
 $desiredNodeStartMode = if ($ServiceStartupType -eq 'Automatic') { 'Auto' } else { 'Manual' }
@@ -276,6 +302,10 @@ if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
 } else {
   $credential = New-Object Management.Automation.PSCredential('NT AUTHORITY\LocalService', (New-Object Security.SecureString))
   New-Service -Name $serviceName -BinaryPathName $binPath -DisplayName "Novora School Server" -Description "Novora school LAN server" -StartupType $ServiceStartupType -Credential $credential | Out-Null
+}
+$registeredPath = Get-CimInstance Win32_Service -Filter "Name='Novora'" -ErrorAction Stop
+if (-not $registeredPath -or -not ([string]$registeredPath.PathName).Equals($binPath, [StringComparison]::OrdinalIgnoreCase)) {
+  throw 'Novora service ImagePath did not commit to the active version.'
 }
 $recovery = Invoke-NovoraNative "$env:SystemRoot\System32\sc.exe" @('failure', $serviceName, 'reset=', '86400', 'actions=', 'restart/10000/restart/30000/restart/60000')
 if ($recovery.ExitCode -ne 0) { throw "无法设置 Novora 故障恢复策略（退出码 $($recovery.ExitCode)）：$($recovery.Output)" }

@@ -1,10 +1,13 @@
-﻿[CmdletBinding()]
+﻿#requires -Version 7.0
+[CmdletBinding()]
 param(
   [string]$SourceRoot = $env:NOVORA_SOURCE_ROOT,
   [string]$OutputRoot,
   [string]$NodeVersion = "24.18.0",
   [ValidatePattern('^\d+\.\d+(?:\.\d+)?$')][string]$PostgresVersion = "16.10",
-  [string]$UpdateTrustFile
+  [string]$UpdateTrustFile,
+  [string]$FullInstallSigningKeyFile,
+  [string]$DatabaseMigrationDirectory
 )
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -13,6 +16,30 @@ $repoRoot = (Resolve-Path $scriptRoot).Path
 if ([string]::IsNullOrWhiteSpace($SourceRoot)) { throw 'Pass -SourceRoot or set NOVORA_SOURCE_ROOT to a Novora source checkout.' }
 $sourceRoot = (Resolve-Path -LiteralPath $SourceRoot -ErrorAction Stop).Path
 if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot 'package.json'))) { throw "SourceRoot is not a Novora source checkout: $sourceRoot" }
+. (Join-Path $scriptRoot 'install-database-common.ps1')
+$migrationBytes = @{}
+$migrationScripts = @()
+if ($PSBoundParameters.ContainsKey('DatabaseMigrationDirectory')) {
+  $migrationSource = Get-Item -LiteralPath $DatabaseMigrationDirectory -Force
+  if (-not $migrationSource.PSIsContainer -or ($migrationSource.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'DatabaseMigrationDirectory 必须指向普通目录。'
+  }
+  $migrationFiles = @(Get-ChildItem -LiteralPath $migrationSource.FullName -Force)
+  if ($migrationFiles.Count -lt 1 -or $migrationFiles.Count -gt 16) { throw '请提供 1–16 个已评审迁移 SQL；无迁移时不要指定 DatabaseMigrationDirectory。' }
+  foreach ($sql in $migrationFiles) {
+    if ($sql.PSIsContainer -or ($sql.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $sql.Name -cnotmatch '\A[0-9]{4}_[a-z][a-z0-9_]{0,47}\.sql\z' -or $sql.Length -gt 8192) {
+      throw "无效的迁移 SQL：$($sql.Name)"
+    }
+    $bytes = [IO.File]::ReadAllBytes($sql.FullName)
+    ConvertFrom-NovoraMigrationSql -Bytes $bytes | Out-Null
+    $migrationBytes[$sql.BaseName] = $bytes
+  }
+  [string[]]$ids = @($migrationBytes.Keys)
+  [Array]::Sort($ids, [StringComparer]::Ordinal)
+  $migrationScripts = @(foreach ($id in $ids) { [ordered]@{ id = $id; path = "database-migrations/$id.sql" } })
+}
+$databaseMigration = [ordered]@{ mode = if ($migrationScripts.Count) { 'compatible' } else { 'none' }; scripts = $migrationScripts }
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) { $OutputRoot = Join-Path $repoRoot "artifacts\windows" }
 $OutputRoot = if ([IO.Path]::IsPathRooted($OutputRoot)) { [IO.Path]::GetFullPath($OutputRoot) } else { [IO.Path]::GetFullPath((Join-Path (Get-Location) $OutputRoot)) }
 function Assert-BuildDirectory([string]$Path) {
@@ -38,7 +65,7 @@ if ($UpdateTrustFile) {
 $stage = Join-Path $OutputRoot "stage"
 Assert-BuildDirectory $stage
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force -Path $stage, "$stage\runtime", "$stage\server-build", "$stage\config", "$stage\postgres" | Out-Null
+New-Item -ItemType Directory -Force -Path $stage, "$stage\runtime", "$stage\runtime\postgres", "$stage\server-build", "$stage\config" | Out-Null
 
 # package.json is the only release-version source: it is stamped into the staged scripts and
 # passed to Inno Setup, so no installer artifact carries a hand-maintained version.
@@ -98,7 +125,8 @@ $launcherProject = Join-Path $scriptRoot "Novora.ControlCenter\Novora.ControlCen
 dotnet publish $launcherProject -c Release -r win-x64 --self-contained true -p:Version=$releaseVersion -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=false -o $stage
 if ($LASTEXITCODE -ne 0) { throw "Publishing Windows payload failed." }
 $updaterProject = Join-Path $scriptRoot 'Novora.Updater\Novora.Updater.csproj'
-dotnet publish $updaterProject -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$stage\updater"
+$signatureRequired = if ($FullInstallSigningKeyFile) { 'true' } else { 'false' }
+dotnet publish $updaterProject -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true "-p:RequireFullInstallSignature=$signatureRequired" -o "$stage\updater"
 if ($LASTEXITCODE -ne 0) { throw 'Publishing Windows updater failed.' }
 $updateHelperProject = Join-Path $scriptRoot 'Novora.UpdateHelper\Novora.UpdateHelper.csproj'
 dotnet publish $updateHelperProject -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$stage\updater"
@@ -158,7 +186,7 @@ if (-not $postgresPayload) { throw "PostgreSQL payload is empty after extraction
 foreach ($runtimeDirectory in @('bin', 'lib', 'share')) {
   $sourceDirectory = Join-Path $postgresPayload.FullName $runtimeDirectory
   if (-not (Test-Path $sourceDirectory)) { throw "PostgreSQL payload is missing $runtimeDirectory." }
-  Copy-Item $sourceDirectory -Destination (Join-Path $stage 'postgres') -Recurse -Force
+  Copy-Item $sourceDirectory -Destination (Join-Path $stage 'runtime\postgres') -Recurse -Force
 }
 
 $vcRedist = Join-Path $OutputRoot "vc_redist.x64.exe"
@@ -181,6 +209,13 @@ if (-not (Test-WindowsExecutable $webView2RuntimeInstaller)) {
 Copy-Item $webView2RuntimeInstaller (Join-Path $stage 'webview2-runtime-installer.exe') -Force
 
 Copy-Item "$scriptRoot\service-operation.ps1", "$scriptRoot\operation-progress.ps1", "$scriptRoot\stop-running-clients.ps1", "$scriptRoot\install-runner.ps1", "$scriptRoot\prepare-install.ps1", "$scriptRoot\install-recovery.ps1", "$scriptRoot\restore-install-services.ps1", "$scriptRoot\deploy-staged-payload.ps1", "$scriptRoot\repair-install.ps1", "$scriptRoot\install.ps1", "$scriptRoot\initialize.ps1", "$scriptRoot\provision-services.ps1", "$scriptRoot\inspect.ps1", "$scriptRoot\shortcuts.ps1", "$scriptRoot\launch-setup.ps1", "$scriptRoot\uninstall.ps1", "$scriptRoot\status.ps1", "$scriptRoot\backup.ps1", "$scriptRoot\validate-backup.ps1", "$scriptRoot\remove-backup.ps1", "$scriptRoot\restore-backup.ps1" $stage
+Copy-Item "$scriptRoot\install-database-common.ps1", "$scriptRoot\migrate-install-database.ps1" $stage
+if ($migrationScripts.Count) {
+  New-Item -ItemType Directory -Path (Join-Path $stage 'database-migrations') | Out-Null
+  foreach ($migration in $migrationScripts) {
+    [IO.File]::WriteAllBytes((Join-Path $stage $migration.path), $migrationBytes[$migration.id])
+  }
+}
 
 # Stamp the release version into the staged helper. Inno embeds the staged copy of
 # operation-progress.ps1 for its pre-install step, so the version must be resolved here
@@ -210,7 +245,38 @@ $buildInfo = [ordered]@{
 [IO.File]::WriteAllText((Join-Path $stage 'build-info.json'), ($buildInfo | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
 
 $payloadFiles = @(Get-ChildItem -LiteralPath $stage -File -Recurse | ForEach-Object { $_.FullName.Substring($stage.TrimEnd('\').Length + 1) }) + @('payload-files.json')
+$payloadFiles = @($payloadFiles | Sort-Object -Unique)
 [IO.File]::WriteAllText((Join-Path $stage 'payload-files.json'), ($payloadFiles | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
+$payloadHashes = @(foreach ($relative in $payloadFiles) {
+  $file = Join-Path $stage $relative.Replace('/', '\\')
+  [ordered]@{ path = $relative; sha256 = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() }
+})
+[string[]]$applicationPaths = @($payloadFiles | Where-Object { $_ -match '^(?i:dist|server-build|node_modules)[\\/]' -or $_ -match '^(?i:package\.json|package-lock\.json|NovoraServiceHost\.exe)$' })
+[Array]::Sort($applicationPaths, [StringComparer]::Ordinal)
+$hashByPath = @{}
+foreach ($file in $payloadHashes) { $hashByPath[$file.path] = $file.sha256.ToUpperInvariant() }
+$buildIdInput = ($applicationPaths | ForEach-Object { $_.Replace('\','/') + ':' + $hashByPath[$_] }) -join "`n"
+$buildId = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($buildIdInput))).Substring(0,12).ToLowerInvariant()
+$hashManifest = [ordered]@{ format = 1; targetProduct = 'PikaNova/Novora'; version = $releaseVersion; buildId = $buildId; databaseMigration = $databaseMigration; files = $payloadHashes }
+$hashManifestPath = Join-Path $stage 'payload-hashes.json'
+$manifestBytes = [Text.Encoding]::UTF8.GetBytes(($hashManifest | ConvertTo-Json -Depth 4))
+[IO.File]::WriteAllBytes($hashManifestPath, $manifestBytes)
+if ($FullInstallSigningKeyFile) {
+  $keyPath = (Resolve-Path -LiteralPath $FullInstallSigningKeyFile).Path
+  $signer = [Security.Cryptography.RSA]::Create()
+  $verifier = [Security.Cryptography.RSA]::Create()
+  try {
+    $signer.ImportFromPem([IO.File]::ReadAllText($keyPath))
+    $verifier.ImportFromPem([IO.File]::ReadAllText((Join-Path $scriptRoot 'Assets\full-install-release-public.pem')))
+    $algorithm = [Security.Cryptography.HashAlgorithmName]::SHA256
+    $padding = [Security.Cryptography.RSASignaturePadding]::Pkcs1
+    $signature = $signer.SignData($manifestBytes, $algorithm, $padding)
+    if (-not $verifier.VerifyData($manifestBytes, $signature, $algorithm, $padding)) { throw '完整安装签名密钥与发行公钥不匹配。' }
+    [IO.File]::WriteAllBytes((Join-Path $stage 'payload-hashes.sig'), $signature)
+  } finally { $signer.Dispose(); $verifier.Dispose() }
+} else {
+  Write-Warning '完整安装载荷未使用发行密钥签名；产物仅供开发测试。'
+}
 Write-Host "Windows payload staged at $stage"
 Write-Host "Bundled Node.js $NodeVersion and PostgreSQL $PostgresVersion are included in the payload."
 
@@ -227,7 +293,10 @@ if ($compiler) {
   $compilerCommand = if ($compiler -is [System.IO.FileInfo]) { $compiler.FullName } else { $compiler.Source }
   $installerOutput = Join-Path $OutputRoot "installer"
   New-Item -ItemType Directory -Force -Path $installerOutput | Out-Null
-  & $compilerCommand (Join-Path $scriptRoot "Novora.iss") "/DPayloadDir=$stage" "/DInstallerOutputDir=$installerOutput" "/DAppVersion=$releaseVersion"
+  $manifestHash = (Get-FileHash -LiteralPath $hashManifestPath -Algorithm SHA256).Hash
+  $updaterHash = (Get-FileHash -LiteralPath (Join-Path $stage 'updater\NovoraUpdater.exe') -Algorithm SHA256).Hash
+  $launcherHash = (Get-FileHash -LiteralPath (Join-Path $stage 'launch-setup.ps1') -Algorithm SHA256).Hash
+  & $compilerCommand (Join-Path $scriptRoot "Novora.iss") "/DPayloadDir=$stage" "/DInstallerOutputDir=$installerOutput" "/DAppVersion=$releaseVersion" "/DPayloadManifestHash=$manifestHash" "/DUpdaterHash=$updaterHash" "/DSetupLauncherHash=$launcherHash"
   if ($LASTEXITCODE -ne 0) { throw "Inno Setup compile failed with exit code $LASTEXITCODE." }
 } else {
   Write-Warning "Payload staged; Inno Setup 6 compiler ISCC.exe was not found."

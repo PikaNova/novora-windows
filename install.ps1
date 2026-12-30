@@ -71,8 +71,8 @@ Assert-Administrator
 if (-not $LockAlreadyHeld) { $maintenance = Enter-NovoraMaintenance $InstallRoot $DataRoot }
 Assert-NovoraUpdateReady $InstallRoot
 Assert-NovoraFullInstall $InstallRoot
-Assert-NovoraServicePath Novora (Join-Path $InstallRoot 'NovoraServiceHost.exe')
-Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $InstallRoot 'postgres\bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data')
+Get-NovoraServiceHostPath $InstallRoot -Registered | Out-Null
+Assert-NovoraServicePath NovoraPostgreSQL (Join-Path (Get-NovoraPostgresRoot $InstallRoot) 'bin\pg_ctl.exe') (Join-Path $DataRoot 'postgres-data')
 if ($Port -lt 1 -or $Port -gt 65535 -or $DatabasePort -notmatch '^\d+$' -or [int]$DatabasePort -lt 1 -or [int]$DatabasePort -gt 65535 -or [int]$DatabasePort -eq 5432) { throw '服务或独立数据库端口无效。' }
 New-Item -ItemType Directory -Force -Path $InstallRoot, "$DataRoot\config", "$DataRoot\logs", "$DataRoot\backups" | Out-Null
 $journal = Update-NovoraInstallJournal -DataRoot $DataRoot -Phase 'payload-staged' -ProductVersion (Get-NovoraProductVersion $InstallRoot)

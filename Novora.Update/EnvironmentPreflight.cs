@@ -275,8 +275,54 @@ public static class EnvironmentPreflight
     [SupportedOSPlatform("windows")]
     private static void Services(string root, string data, List<EnvironmentFinding> f)
     {
-        Service("Novora", Join(root, "NovoraServiceHost.exe"), null, "NT AUTHORITY\\LocalService", f);
-        Service("NovoraPostgreSQL", Join(root, "postgres/bin/pg_ctl.exe"), Join(data, "postgres-data"), "NT AUTHORITY\\NetworkService", f);
+        Service("Novora", executable => IsNovoraServiceExecutableOwned(executable, root), null, "NT AUTHORITY\\LocalService", f);
+        var postgresRuntime = Join(root, "runtime/postgres/bin/pg_ctl.exe");
+        if (!File.Exists(postgresRuntime)) postgresRuntime = Join(root, "postgres/bin/pg_ctl.exe");
+        Service("NovoraPostgreSQL", executable => SamePath(executable, postgresRuntime), Join(data, "postgres-data"), "NT AUTHORITY\\NetworkService", f);
+    }
+
+    [SupportedOSPlatform("windows")]
+    public static string? GetRegisteredNovoraServiceExecutable(string installRoot)
+    {
+        using var service = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\Novora");
+        if (service is null) return null;
+        var image = service.GetValue("ImagePath") as string;
+        var account = service.GetValue("ObjectName") as string;
+        if (string.IsNullOrWhiteSpace(image) || string.IsNullOrWhiteSpace(account))
+            throw new InvalidDataException("无法读取 Novora 服务路径或账户。");
+        var executable = ParseExecutable(Environment.ExpandEnvironmentVariables(image.Trim()));
+        if (!IsNovoraServiceExecutableOwned(executable, installRoot) ||
+            !string.Equals(NormalizeAccount(account), NormalizeAccount(@"NT AUTHORITY\LocalService"), StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Novora 服务注册不属于当前安装。");
+        return executable;
+    }
+
+    public static bool IsNovoraServiceExecutableOwned(string executable, string installRoot)
+    {
+        const string hostName = "NovoraServiceHost.exe";
+        if (!Path.IsPathFullyQualified(executable)) return false;
+        try
+        {
+            var path = Path.GetFullPath(executable);
+            if (!string.Equals(path, executable.Replace(Path.AltDirectorySeparatorChar, Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(Path.GetFileName(path), hostName, StringComparison.OrdinalIgnoreCase)) return false;
+
+            var parent = new DirectoryInfo(Path.GetDirectoryName(path)!);
+            var isLegacy = SamePath(path, Join(installRoot, hostName));
+            // The registered host can outlive several application-only active versions.
+            if (!isLegacy &&
+                (parent.Parent is not { } versions || !SamePath(versions.FullName, Join(installRoot, "versions")) ||
+                 !Regex.IsMatch(parent.Name, @"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9a-f]{12})?\z"))) return false;
+
+            const FileAttributes directoryOrLink = FileAttributes.Directory | FileAttributes.ReparsePoint;
+            for (DirectoryInfo? directory = parent; directory is not null; directory = directory.Parent)
+                if ((directory.Attributes & directoryOrLink) != FileAttributes.Directory) return false;
+
+            try { return (File.GetAttributes(path) & directoryOrLink) == 0; }
+            catch (FileNotFoundException) when (isLegacy) { return true; } // Preserve repair of a missing flat host.
+        }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException)
+        { return false; }
     }
 
     public static bool IsServiceRegistrationOwned(string? imagePath, string? dataDirectory, string? account,
@@ -291,7 +337,7 @@ public static class EnvironmentPreflight
     }
 
     [SupportedOSPlatform("windows")]
-    private static void Service(string name, string expected, string? data, string expectedAccount, List<EnvironmentFinding> f)
+    private static void Service(string name, Func<string, bool> matchesExecutable, string? data, string expectedAccount, List<EnvironmentFinding> f)
     {
         try
         {
@@ -307,7 +353,7 @@ public static class EnvironmentPreflight
 
             var executable = ParseExecutable(Environment.ExpandEnvironmentVariables(image.Trim()));
             var actualData = ParseDataDirectory(image);
-            var pathMatches = SamePath(executable, expected);
+            var pathMatches = matchesExecutable(executable);
             var dataMatches = data is null || (actualData is not null && SamePath(actualData, data));
             var accountMatches = string.Equals(NormalizeAccount(account), NormalizeAccount(expectedAccount), StringComparison.OrdinalIgnoreCase);
             if (!pathMatches || !dataMatches)

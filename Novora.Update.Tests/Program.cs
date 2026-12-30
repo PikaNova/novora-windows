@@ -2,6 +2,8 @@ using System.IO.Compression;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using Novora.MaintenanceCore;
 using Novora.Update;
 using Novora.Updater;
 
@@ -18,6 +20,94 @@ static async Task Reject(Func<Task> action, string name)
     throw new Exception("FAIL: accepted " + name);
 }
 static Task Sync(Action action) { action(); return Task.CompletedTask; }
+
+if (args is ["--component-targets"])
+{
+    await ComponentTargetFixtures.TestAsync();
+    return;
+}
+
+var coordinatorTestRoot = Path.Combine(Path.GetTempPath(), "novora-maintenance-coordinator-" + Guid.NewGuid().ToString("N"));
+var coordinator = new MaintenanceCoordinator(
+    Path.Combine(coordinatorTestRoot, "maintenance-transaction.json"),
+    "Novora.Update.Tests." + Guid.NewGuid().ToString("N"));
+var interrupted = await coordinator.RunAsync(new MaintenancePlan("test-update", null,
+[
+    new MaintenanceStage("apply-update",
+        _ => Task.FromException(new InvalidOperationException("original failure")),
+        _ => Task.FromException(new InvalidOperationException("rollback failure")))
+]));
+Check(interrupted.Status == MaintenanceStatus.RecoveryRequired && interrupted.Failure == "original failure",
+    "Failed rollback creates a recovery-required maintenance journal");
+var recoveryRollbackCalled = false;
+var recovery = await coordinator.RunAsync(new MaintenancePlan("test-recovery", null,
+[
+    new MaintenanceStage("recover-update",
+        _ => Task.FromException(new InvalidOperationException("recovery failed")),
+        _ => { recoveryRollbackCalled = true; return Task.CompletedTask; })
+], IsRecovery: true, RecoverablePlanIds: ["test-update"]));
+Check(recovery.Status == MaintenanceStatus.RecoveryRequired && recovery.Failure == "original failure" &&
+    recovery.RecoveryFailure == "recovery failed" && !recoveryRollbackCalled,
+    "Recovery failure preserves the original error and skips compensating the recovery stage");
+
+var phasedRoot = Directory.CreateTempSubdirectory("novora-full-install-checkpoint-").FullName;
+try
+{
+    var journalPath = Path.Combine(phasedRoot, "journal.json");
+    var phased = new MaintenanceCoordinator(journalPath, coordinator.MutexName);
+    var checkpoint = new MaintenanceCheckpoint(Guid.NewGuid().ToString("D"), "attempt", "program", "data", "build", "manifest");
+    var staged = 0;
+    var committed = 0;
+    var initializationVerified = false;
+    var failCommit = true;
+    Task NoChanges(CancellationToken _) => Task.CompletedTask;
+    var plan = new MaintenancePlan("full-install-fresh", "2.8.6",
+    [
+        new("stage", _ => { staged++; return Task.CompletedTask; }, NoChanges),
+        new("await-initialization", NoChanges, NoChanges),
+        new("commit", _ =>
+        {
+            if (failCommit) throw new IOException("commit file is temporarily in use");
+            committed++;
+            return Task.CompletedTask;
+        }, NoChanges)
+    ], Checkpoint: checkpoint, CanContinue: _ => initializationVerified, PauseAfterStage: "await-initialization");
+    var paused = await phased.RunAsync(plan);
+    Check(paused.Status == MaintenanceStatus.AwaitingInitialization && committed == 0 && staged == 1 &&
+        phased.ReadJournal()!.Checkpoint == checkpoint, "Fresh install pauses durably without committing");
+
+    var finalizer = plan with { RequireContinuation = true, PreservePausedCheckpointOnFailure = true };
+    await Reject(() => phased.RunAsync(finalizer), "Finalizer rejects an unverified initialization");
+    await Reject(() => phased.RunAsync(new MaintenancePlan("other-maintenance", null, [new("change", NoChanges)])),
+        "Unrelated maintenance cannot overwrite a paused full install");
+    initializationVerified = true;
+    await Reject(() => phased.RunAsync(finalizer with { Checkpoint = checkpoint with { ManifestSha256 = "other" } }),
+        "Finalizer rejects a mismatched manifest");
+    var failed = await phased.RunAsync(finalizer);
+    Check(failed.Status == MaintenanceStatus.AwaitingInitialization && failed.TransactionId == paused.TransactionId &&
+        committed == 0 && staged == 1, "A pre-commit finalizer failure retains the initialized attempt for retry");
+    failCommit = false;
+    var done = await phased.RunAsync(finalizer);
+    Check(done.Status == MaintenanceStatus.Succeeded && done.TransactionId == paused.TransactionId && staged == 1 && committed == 1,
+        "Verified initialization resumes only the unfinished stages of the same transaction");
+
+    // Simulate the real durability boundary, after the script handed off to initialization
+    // but before the coordinator acknowledged the stage in its own journal.
+    var boundary = JsonSerializer.SerializeToNode(paused with { CurrentStage = "await-initialization", CompletedStages = ["stage"],
+        Status = MaintenanceStatus.Running })!;
+    File.WriteAllText(journalPath, boundary.ToJsonString());
+    await Reject(() => phased.RunAsync(finalizer), "An interrupted stage is not accepted on journal entries alone");
+    done = await phased.RunAsync(finalizer with { CanResumeInterruptedPause = _ => true });
+    Check(done.Status == MaintenanceStatus.Succeeded && staged == 1 && committed == 2,
+        "Independent initialization evidence closes an interrupted handoff without redeploying");
+    File.WriteAllText(journalPath, JsonSerializer.Serialize(paused with { CurrentStage = "commit",
+        Status = MaintenanceStatus.Running }));
+    done = await phased.RunAsync(finalizer with { CanResumeInterruptedPause = _ => true });
+    Check(done.Status == MaintenanceStatus.Succeeded && staged == 1 && committed == 3,
+        "Verified but uncommitted fresh installation can retry its interrupted finalizer");
+}
+finally { Directory.Delete(phasedRoot, true); }
+
 WindowsPlatform.ValidateDatabaseIdentity("novora|55432|C:\\NovoraData\\postgres-data", 55432, @"C:\NovoraData\postgres-data");
 Check(true, "Expected database identity accepted");
 RejectIdentity("other|55432|C:\\NovoraData\\postgres-data", "Database role mismatch rejected");
@@ -35,6 +125,62 @@ Check(!EnvironmentPreflight.IsServiceRegistrationOwned($"\"{servicePgCtl}\" runs
     "Mismatched PostgreSQL service registration is rejected");
 Check(!EnvironmentPreflight.IsServiceRegistrationOwned(null, serviceData, "NT AUTHORITY\\NetworkService", servicePgCtl, serviceData, "NT AUTHORITY\\NetworkService"),
     "Unreadable service registration fails closed");
+
+var hostFixture = Directory.CreateTempSubdirectory("novora-service-host-").FullName;
+var hostInstall = Path.Combine(hostFixture, "Novora");
+var versions = Path.Combine(hostInstall, "versions");
+var junction = Path.Combine(versions, "2.8.4-abcdef123456");
+string CreateHost(string directory)
+{
+    Directory.CreateDirectory(directory);
+    var path = Path.Combine(directory, "NovoraServiceHost.exe");
+    File.WriteAllText(path, "");
+    return path;
+}
+try
+{
+    const string installedVersion = "2.8.6-abcdef123456";
+    const string onlineVersion = "2.8.7-123456abcdef";
+    var installedHost = CreateHost(Path.Combine(versions, installedVersion));
+    Directory.CreateDirectory(Path.Combine(versions, onlineVersion));
+    UpdatePackage.WriteAtomic(Path.Combine(hostInstall, "active-version.json"),
+        new ActiveVersion("2.8.7", $"versions/{onlineVersion}", "123456abcdef"));
+    Check(EnvironmentPreflight.IsNovoraServiceExecutableOwned(installedHost, hostInstall),
+        "Novora accepts the full-install service host after the app-only active pointer moves");
+    Check(!EnvironmentPreflight.IsNovoraServiceExecutableOwned(Path.Combine(versions, onlineVersion, "NovoraServiceHost.exe"), hostInstall),
+        "Novora rejects a version directory without a service host");
+    Check(EnvironmentPreflight.IsNovoraServiceExecutableOwned(CreateHost(hostInstall), hostInstall) &&
+        EnvironmentPreflight.IsNovoraServiceExecutableOwned(CreateHost(Path.Combine(versions, "2.8.5")), hostInstall),
+        "Novora accepts flat and legacy version-directory service hosts");
+
+    var outsideHost = CreateHost(Path.Combine(hostFixture, "Novora-other", "versions", installedVersion));
+    Check(!EnvironmentPreflight.IsNovoraServiceExecutableOwned(outsideHost, hostInstall) &&
+        !EnvironmentPreflight.IsNovoraServiceExecutableOwned(Path.Combine(hostInstall, "..", "Novora-other", "versions", installedVersion, "NovoraServiceHost.exe"), hostInstall) &&
+        !EnvironmentPreflight.IsNovoraServiceExecutableOwned(Path.Combine(versions, installedVersion, "..", installedVersion, "NovoraServiceHost.exe"), hostInstall),
+        "Novora rejects external and non-canonical traversal paths");
+    Check(!EnvironmentPreflight.IsNovoraServiceExecutableOwned(CreateHost(Path.Combine(versions, installedVersion, "nested")), hostInstall) &&
+        !EnvironmentPreflight.IsNovoraServiceExecutableOwned(CreateHost(Path.Combine(versions, "unmanaged")), hostInstall),
+        "Novora rejects hosts outside the managed version directory layout");
+
+    // A junction exercises Windows reparse points without requiring symlink privileges.
+    var junctionMaker = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true };
+    foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-Command",
+        "New-Item -ItemType Junction -Path $env:NOVORA_TEST_JUNCTION -Target $env:NOVORA_TEST_JUNCTION_TARGET -ErrorAction Stop | Out-Null" })
+        junctionMaker.ArgumentList.Add(argument);
+    junctionMaker.Environment["NOVORA_TEST_JUNCTION"] = junction;
+    junctionMaker.Environment["NOVORA_TEST_JUNCTION_TARGET"] = Path.GetDirectoryName(outsideHost)!;
+    using var junctionProcess = Process.Start(junctionMaker)!;
+    junctionProcess.WaitForExit();
+    Check(junctionProcess.ExitCode == 0 && File.Exists(Path.Combine(junction, "NovoraServiceHost.exe")) &&
+        !EnvironmentPreflight.IsNovoraServiceExecutableOwned(Path.Combine(junction, "NovoraServiceHost.exe"), hostInstall),
+        "Novora rejects a managed-looking version junction that redirects the service host");
+}
+finally
+{
+    if (Directory.Exists(junction)) Directory.Delete(junction, recursive: false);
+    Directory.Delete(hostFixture, recursive: true);
+}
+
 Check(EnvironmentPreflight.IsProcessOwnedByInstall(Path.Combine(serviceRoot, "runtime", "node.exe"), serviceRoot) &&
     !EnvironmentPreflight.IsProcessOwnedByInstall(Path.Combine(serviceRoot + "-old", "runtime", "node.exe"), serviceRoot),
     "Port listener ownership distinguishes current and old Novora roots");
@@ -51,6 +197,94 @@ var componentAttemptId = Guid.NewGuid().ToString("D");
 var componentAttemptInvocation = UpdateInvocation.Parse(["--install-components", "--component-package-root", Path.GetTempPath(), "--attempt-id", componentAttemptId]);
 Check(componentAttemptInvocation.InstallComponents && componentAttemptInvocation.AttemptId == componentAttemptId,
     "Offline component worker preserves its attempt ID");
+var installContractRoot = Path.Combine(Path.GetTempPath(), "novora-attempt-contract-" + Guid.NewGuid().ToString("N"));
+var installContractData = Path.Combine(installContractRoot, "data");
+var installContractAttempt = Path.Combine(installContractData, "Updates", "attempt-2.8.6-fixture");
+Directory.CreateDirectory(installContractAttempt);
+var fullInstallAttemptId = Guid.NewGuid().ToString("D");
+var fullInstallInvocation = UpdateInvocation.Parse(["--offline-full-install", "--install-root", Path.Combine(installContractRoot, "program"), "--data-root", installContractData, "--attempt-dir", installContractAttempt, "--version", "2.8.6", "--install-kind", "existing", "--attempt-id", fullInstallAttemptId]);
+Check(fullInstallInvocation.AttemptRoot == Path.GetFullPath(installContractAttempt) && fullInstallInvocation.AttemptId == fullInstallAttemptId,
+    "Offline full install accepts a direct ProgramData Updates attempt directory and preserves its attempt ID");
+await Reject(() => Sync(() => UpdateInvocation.Parse(["--offline-full-install", "--install-root", Path.Combine(installContractRoot, "program"), "--data-root", installContractData, "--attempt-dir", Path.Combine(installContractRoot, "outside-attempt"), "--version", "2.8.6", "--install-kind", "existing", "--attempt-id", fullInstallAttemptId])),
+    "Offline full install rejects an attempt directory outside DataRoot Updates");
+var pendingResultPath = Path.Combine(installContractAttempt, "result.json");
+File.WriteAllText(pendingResultPath, JsonSerializer.Serialize(new
+{
+    attemptId = fullInstallAttemptId, version = "2.8.6", ok = false, exitCode = 10, status = "awaiting-initialization"
+}));
+var statusOptions = new FullInstallWindowOptions(Path.Combine(installContractAttempt, "progress.json"),
+    ResultPath: pendingResultPath, AttemptId: fullInstallAttemptId);
+var pendingStatus = FullInstallProgressReader.ReadResult(statusOptions)!;
+Check(pendingStatus.IsTerminal && !pendingStatus.IsSuccess && !pendingStatus.IsFailure && pendingStatus.ResultText!.Contains("初始化向导"),
+    "Full-install UI distinguishes awaiting initialization from both success and failure");
+var manifestRoot = Path.Combine(Path.GetTempPath(), "novora-payload-manifest-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(Path.Combine(manifestRoot, "updater"));
+var manifestPayload = new Dictionary<string, byte[]> { ["payload-files.json"] = System.Text.Encoding.UTF8.GetBytes("[\"payload-files.json\",\"package.json\"]"), ["package.json"] = System.Text.Encoding.UTF8.GetBytes("{\"version\":\"2.8.6\"}") };
+foreach (var entry in manifestPayload) File.WriteAllBytes(Path.Combine(manifestRoot, entry.Key), entry.Value);
+void WritePayloadHashes(string buildId = "aaaaaaaaaaaa") => File.WriteAllText(Path.Combine(manifestRoot, "payload-hashes.json"),
+    JsonSerializer.Serialize(new { format = 1, targetProduct = "PikaNova/Novora", version = "2.8.6", buildId,
+        databaseMigration = new { mode = "none", scripts = Array.Empty<object>() },
+        files = manifestPayload.Select(x => new { path = x.Key, sha256 = Convert.ToHexString(SHA256.HashData(x.Value)).ToLowerInvariant() }) }));
+WritePayloadHashes();
+using (var releaseKey = RSA.Create(2048))
+{
+    var manifestBytes = File.ReadAllBytes(Path.Combine(manifestRoot, "payload-hashes.json"));
+    var signature = releaseKey.SignData(manifestBytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+    var publicKey = releaseKey.ExportSubjectPublicKeyInfoPem();
+    PayloadManifest.ValidateReleaseSignature(manifestBytes, signature, publicKey);
+    Check(true, "Offline full-install accepts a valid release signature");
+    await Reject(() => Sync(() => PayloadManifest.ValidateReleaseSignature([.. manifestBytes, 32], signature, publicKey)), "Offline full-install rejects a modified signed manifest");
+    using var unrelatedKey = RSA.Create(2048);
+    await Reject(() => Sync(() => PayloadManifest.ValidateReleaseSignature(manifestBytes, signature, unrelatedKey.ExportSubjectPublicKeyInfoPem())), "Offline full-install rejects a different signing identity");
+}
+var verifiedPayload = PayloadManifest.Validate(manifestRoot, manifestPayload.Keys.ToArray(), "2.8.6")!;
+Check(verifiedPayload.BuildId == "aaaaaaaaaaaa" && verifiedPayload.ManifestSha256.Length == 64,
+    "Offline full-install authenticates payload contents before returning the application and full manifest identities");
+File.AppendAllText(Path.Combine(manifestRoot, "package.json"), " ");
+await Reject(() => Sync(() => PayloadManifest.Validate(manifestRoot, manifestPayload.Keys.ToArray())), "Offline full-install payload corruption is rejected by SHA256");
+File.WriteAllBytes(Path.Combine(manifestRoot, "package.json"), manifestPayload["package.json"]);
+File.WriteAllText(Path.Combine(manifestRoot, "extra.bin"), "unlisted");
+await Reject(() => Sync(() => PayloadManifest.Validate(manifestRoot, manifestPayload.Keys.ToArray())), "Offline full-install attempt rejects unlisted files");
+File.Delete(Path.Combine(manifestRoot, "extra.bin"));
+WritePayloadHashes("bbbbbbbbbbbb");
+var otherBuild = PayloadManifest.Validate(manifestRoot, manifestPayload.Keys.ToArray(), "2.8.6")!;
+Directory.Delete(manifestRoot, true);
+
+var registrationRoot = Directory.CreateTempSubdirectory("novora-arp-").FullName;
+try
+{
+    const string version = "2.8.6";
+    var activePath = Path.Combine(registrationRoot, "active-version.json");
+    void SetActive(string build)
+    {
+        var directory = $"versions/{version}-{build}";
+        Directory.CreateDirectory(Path.Combine(registrationRoot, directory));
+        UpdatePackage.WriteAtomic(activePath, new ActiveVersion(version, directory, build));
+    }
+
+    SetActive(verifiedPayload.BuildId);
+    var state = new JsonObject
+    {
+        ["phase"] = "completed", ["committedVersion"] = version, ["committedInstallRoot"] = registrationRoot,
+        ["committedBuildId"] = verifiedPayload.BuildId, ["committedManifestSha256"] = verifiedPayload.ManifestSha256,
+        ["metadataPending"] = true
+    };
+    bool CanRetry(PayloadManifestIdentity payload) => InstallRegistration.CanRetry(state, registrationRoot, version, payload);
+    Check(CanRetry(verifiedPayload), "ARP retry accepts the exact pending commit and active build");
+    Check(!CanRetry(otherBuild), "Same version with a different application build must deploy");
+    Check(!CanRetry(verifiedPayload with { ManifestSha256 = otherBuild.ManifestSha256 }),
+        "Same application build with a different installer payload must deploy");
+    SetActive(otherBuild.BuildId);
+    Check(!CanRetry(verifiedPayload), "ARP retry rejects a stale commit whose active pointer has moved to another build of the same version");
+    SetActive(verifiedPayload.BuildId);
+    state["metadataPending"] = false;
+    Check(!CanRetry(verifiedPayload), "A diagnostic marker cannot override a cleared durable pending flag");
+    state["metadataPending"] = true;
+    state.Remove("committedBuildId");
+    state.Remove("committedManifestSha256");
+    Check(!CanRetry(verifiedPayload), "Legacy commit records without build identity cannot skip the deployment stages");
+}
+finally { Directory.Delete(registrationRoot, recursive: true); }
 var controlCenterInvocation = UpdateInvocation.Parse(["--install-release-component", "--component", "control-center", "--channel", "beta", "--artifact", Path.Combine(Path.GetTempPath(), "control-center.zip"), "--version", "2.8.6", "--parent-pid", "123", "--attempt-id", componentAttemptId]);
 Check(controlCenterInvocation.AttemptId == componentAttemptId,
     "Online component worker preserves its attempt ID");
@@ -158,6 +392,7 @@ using (var archive = ZipFile.Open(componentArtifact, ZipArchiveMode.Create))
     using (var output = archive.CreateEntry("files/NovoraServiceHost.exe").Open()) output.Write(componentBytes);
 }
 var managedFilePlatform = new FakeWindowsComponentPlatform();
+await ComponentTargetFixtures.TestAsync();
 var componentEngine = new WindowsComponentUpdateEngine(signedComponentRoot, managedFilePlatform);
 await Reject(() => componentEngine.InstallAsync("service-host", signedComponentTarget, componentArtifact, trust,
     "Novora", expectedVersion: "2.8.7"), "Windows component package version must match signed release envelope");
@@ -286,9 +521,43 @@ try
     using var telemetry = new UpdateTelemetry(trust, optedInInstallationId: installationId, stateDirectory: eventDirectory);
     var engine = new UpdateEngine(installRoot, platform, telemetry: telemetry);
     await engine.InstallAsync(valid.Source, trust, default, attemptId, "github");
-    Check(engine.ReadActive().Version == "2.8.2" && engine.ReadState()?.Phase == "succeeded", "Successful version switch persisted");
+    var activeVersion = engine.ReadActive();
+    Check(activeVersion.Version == "2.8.2" && activeVersion.BuildId == valid.Manifest.Sha256[..12].ToLowerInvariant() &&
+        activeVersion.Directory == $"versions/2.8.2-{activeVersion.BuildId}" && engine.ReadState()?.Phase == "succeeded",
+        "Successful version switch persists build ID and version directory");
+    Check(Directory.Exists(Path.Combine(installRoot, activeVersion.Directory.Replace('/', Path.DirectorySeparatorChar))),
+        "Application payload is deployed into its immutable version directory");
     Check(platform.Calls.SequenceEqual(new[] { "preflight", "backup", "stop", "migrate", "start", "health:2.8.2" }), "Backup precedes stop, migration precedes switch health");
     Check(File.Exists(Path.Combine(installRoot, "package.json")), "Original application retained");
+
+    platform = new FakePlatform();
+    installRoot = Installation("orphan-version-replay");
+    var orphanBuildId = valid.Manifest.Sha256[..12].ToLowerInvariant();
+    var orphanDirectory = Path.Combine(installRoot, "versions", $"2.8.2-{orphanBuildId}");
+    UpdatePackage.ExtractPayload(Path.Combine(valid.Source, "payload.zip"), orphanDirectory, default, CancellationToken.None, valid.Manifest.PayloadType);
+    engine = new UpdateEngine(installRoot, platform);
+    await engine.InstallAsync(valid.Source, trust, default);
+    Check(engine.ReadActive() is { Version: "2.8.2", BuildId: var replayedBuild } && replayedBuild == orphanBuildId,
+        "Interrupted update reuses an exact orphan version directory and completes the pointer switch");
+
+    platform = new FakePlatform { FailNewHealth = true };
+    installRoot = Installation("orphan-version-rollback");
+    orphanDirectory = Path.Combine(installRoot, "versions", $"2.8.2-{orphanBuildId}");
+    UpdatePackage.ExtractPayload(Path.Combine(valid.Source, "payload.zip"), orphanDirectory, default, CancellationToken.None, valid.Manifest.PayloadType);
+    engine = new UpdateEngine(installRoot, platform);
+    await Reject(() => engine.InstallAsync(valid.Source, trust, default), "Reused orphan version health failure triggers rollback");
+    Check(engine.ReadActive().Version == "2.8.1" && Directory.Exists(orphanDirectory),
+        "Rollback preserves a reused immutable version directory for a later retry");
+
+    platform = new FakePlatform();
+    installRoot = Installation("orphan-version-mismatch");
+    orphanDirectory = Path.Combine(installRoot, "versions", $"2.8.2-{orphanBuildId}");
+    UpdatePackage.ExtractPayload(Path.Combine(valid.Source, "payload.zip"), orphanDirectory, default, CancellationToken.None, valid.Manifest.PayloadType);
+    File.WriteAllText(Path.Combine(orphanDirectory, "unexpected.txt"), "unexpected");
+    engine = new UpdateEngine(installRoot, platform);
+    await Reject(() => engine.InstallAsync(valid.Source, trust, default), "Orphan version directory with an unexpected file is rejected");
+    Check(engine.ReadActive().Version == "2.8.1" && platform.Calls.Count == 0,
+        "Mismatched orphan version is rejected before backup, service stop, or pointer switch");
 
     platform = new FakePlatform();
     installRoot = Installation("fast-success");
@@ -381,6 +650,17 @@ try
     await engine.InstallAsync(valid.Source, trust, default);
     Check(engine.ReadActive().Version == "2.8.2", "Failed version can be safely retried after rollback");
 
+    platform = new FakePlatform { FailNewHealth = true };
+    installRoot = Installation("same-version-rollback");
+    var previousBuild = new ActiveVersion("2.8.2", "versions/2.8.2-111111111111", "111111111111");
+    Directory.CreateDirectory(Path.Combine(installRoot, previousBuild.Directory.Replace('/', Path.DirectorySeparatorChar)));
+    UpdatePackage.WriteAtomic(Path.Combine(installRoot, "active-version.json"), previousBuild);
+    engine = new UpdateEngine(installRoot, platform);
+    await Reject(() => engine.InstallAsync(valid.Source, trust, default), "Same-version build health failure triggers rollback");
+    var failedBuildDirectory = Path.Combine(installRoot, "versions", $"2.8.2-{valid.Manifest.Sha256[..12].ToLowerInvariant()}");
+    Check(engine.ReadActive() == previousBuild && !Directory.Exists(failedBuildDirectory),
+        "Same-version rollback restores the previous build and removes the failed build directory");
+
     platform = new FakePlatform { FailMigration = true };
     engine = new UpdateEngine(Installation("migration"), platform);
     await Reject(() => engine.InstallAsync(valid.Source, trust, default), "Migration failure triggers rollback");
@@ -396,8 +676,17 @@ try
     Check(engine.ReadState()?.Phase == "rolled-back", "Interrupted/failed rollback recoverable");
 
     var interruptedRoot = Installation("interrupted");
+    File.WriteAllText(Path.Combine(interruptedRoot, "active-version.json"), "{\"Version\":\"2.8.1\",\"Directory\":\"versions/2.8.1\"}");
     engine = new UpdateEngine(interruptedRoot, new FakePlatform());
-    UpdatePackage.WriteAtomic(engine.StatePath, new UpdateState("migrating", "2.8.2", new("2.8.1", "."), "interrupted", DateTimeOffset.Now));
+    Check(engine.ReadActive() is { Version: "2.8.1", Directory: "versions/2.8.1", BuildId: null },
+        "Legacy active-version pointer remains readable");
+    UpdatePackage.WriteAtomic(engine.ActivePath, new ActiveVersion("2.8.1", "versions/2.8.1-abcdef123456", "abcdef123456"));
+    Check(engine.ReadActive() is { BuildId: "abcdef123456" }, "Build ID pointer is readable");
+    UpdatePackage.WriteAtomic(engine.ActivePath, new ActiveVersion("2.8.1", "versions/2.8.1-../../outside", "../../outside"));
+    await Reject(() => Sync(() => engine.ReadActive()), "Build ID path escape denied");
+    UpdatePackage.WriteAtomic(engine.ActivePath, new ActiveVersion("2.8.1", "versions/2.8.1-abcdef123456", "abcdef123456"));
+    engine = new UpdateEngine(interruptedRoot, new FakePlatform());
+    UpdatePackage.WriteAtomic(engine.StatePath, new UpdateState("migrating", "2.8.2", new("2.8.1", "versions/2.8.1-abcdef123456", "abcdef123456"), "interrupted", DateTimeOffset.Now));
     await engine.RecoverAsync();
     Check(engine.ReadActive().Version == "2.8.1" && engine.ReadState()?.Phase == "rolled-back", "Power loss journal recovers previous application");
     UpdatePackage.WriteAtomic(engine.ActivePath, new ActiveVersion("2.8.2", "../../outside"));
@@ -517,7 +806,140 @@ sealed class DownloadHandler(byte[] bytes) : HttpMessageHandler
     }
 }
 
-sealed class FakeWindowsComponentPlatform : IWindowsComponentUpdatePlatform
+// The component-target regressions can run without the broader release-packaging fixtures.
+static class ComponentTargetFixtures
+{
+    public static async Task RunAsync(string fixture)
+    {
+        using var key = RSA.Create(2048);
+        var trust = new UpdateTrust("PikaNova/Novora", key.ExportSubjectPublicKeyInfoPem(), "https://update.novorahub.top");
+        var root = Path.Combine(fixture, "install");
+        Directory.CreateDirectory(root);
+        var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var platform = new FakeWindowsComponentPlatform { ServiceWasRunning = true };
+        var engine = new WindowsComponentUpdateEngine(root, platform, platform);
+        string? serviceJournalPath = null;
+
+        string Payload(string name, string component, string file, string[]? removed = null)
+        {
+            var artifact = Path.Combine(fixture, name + ".zip");
+            var content = System.Text.Encoding.UTF8.GetBytes("updated:" + name);
+            var manifest = new WindowsComponentPayloadManifest(1, component, "2.8.6", "win-x64",
+                [new(file, content.Length, Convert.ToHexString(SHA256.HashData(content)))], removed);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(manifest, json);
+            using var archive = ZipFile.Open(artifact, ZipArchiveMode.Create);
+            void Add(string path, byte[] contents)
+            {
+                using var output = archive.CreateEntry(path).Open();
+                output.Write(contents);
+            }
+            Add("manifest.json", bytes);
+            Add("manifest.sig", key.SignData(bytes, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1));
+            Add("files/" + file, content);
+            return artifact;
+        }
+
+        foreach (var (component, file) in new[]
+        {
+            ("launcher", "NovoraLauncher.exe"),
+            ("control-center", "Web/index.html"),
+            ("service-host", "NovoraServiceHost.exe")
+        })
+        {
+            var path = Path.Combine(root, file);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllTextAsync(path, "previous:" + component);
+            var result = await engine.InstallAsync(component, root + Path.DirectorySeparatorChar, Payload(component, component, file), trust,
+                serviceName: component == "service-host" ? "Novora" : null, parentProcessId: component == "service-host" ? null : 123);
+            Require(result.Status == "Succeeded" && await File.ReadAllTextAsync(path) == "updated:" + component, component + " updates a flat install");
+            if (component == "service-host")
+            {
+                serviceJournalPath = result.JournalPath!;
+                var journal = JsonSerializer.Deserialize<WindowsComponentUpdateJournal>(File.ReadAllText(serviceJournalPath), json)!;
+                File.WriteAllText(serviceJournalPath, JsonSerializer.Serialize(journal with { Phase = "deploying" }, json));
+                await engine.RecoverPendingAsync();
+                Require(JsonSerializer.Deserialize<WindowsComponentUpdateJournal>(File.ReadAllText(serviceJournalPath), json)!.Phase == "rolled-back",
+                    "interrupted flat ServiceHost update reaches a terminal rollback");
+            }
+            else
+                await engine.RollbackCommittedAsync(result.JournalPath!);
+            Require(await File.ReadAllTextAsync(path) == "previous:" + component, component + " restores the previous flat file");
+        }
+
+        var serviceZip = Path.Combine(fixture, "service-host.zip");
+        var versionRoot = Path.Combine(root, "versions", "2.8.5-0123456789ab");
+        Directory.CreateDirectory(versionRoot);
+        var versionHost = Path.Combine(versionRoot, "NovoraServiceHost.exe");
+        await File.WriteAllTextAsync(versionHost, "versioned host");
+        platform.Calls.Clear();
+        await RejectTarget(() => engine.InstallAsync("service-host", versionRoot, serviceZip, trust, "Novora"), "versioned ServiceHost update must use full setup");
+        var historical = JsonSerializer.Deserialize<WindowsComponentUpdateJournal>(File.ReadAllText(serviceJournalPath!), json)! with
+        {
+            TargetRoot = versionRoot, Phase = "succeeded"
+        };
+        File.WriteAllText(serviceJournalPath!, JsonSerializer.Serialize(historical, json));
+        await engine.RecoverPendingAsync(); // Historical terminal records must not block discovery.
+        await RejectTarget(() => engine.RollbackCommittedAsync(serviceJournalPath!), "committed rollback cannot rewrite the versioned ServiceHost");
+        File.WriteAllText(serviceJournalPath!, JsonSerializer.Serialize(historical with { Phase = "deploying" }, json));
+        await RejectTarget(() => engine.RecoverPendingAsync(), "interrupted flat journal cannot be redirected into a version directory");
+        await RejectTarget(() => engine.InstallAsync("service-host", root + "-outside", serviceZip, trust, "Novora"), "target outside install root is rejected");
+        await RejectTarget(() => engine.InstallAsync("updater", root, serviceZip, trust), "Updater cannot target the flat install root");
+        await RejectTarget(() => engine.InstallAsync("service-host", root,
+            Payload("wrong-owner", "service-host", "NovoraServiceHost.exe", ["updater/trust.json"]), trust, "Novora"),
+            "signed flat update cannot remove another component's files");
+        await RejectTarget(() => engine.InstallAsync("control-center", root,
+            Payload("traversal", "control-center", "Web/../active-version.json"), trust, parentProcessId: 123),
+            "signed flat update cannot traverse out of its allowed directory");
+        Require(platform.Calls.Count == 0 && await File.ReadAllTextAsync(versionHost) == "versioned host",
+            "rejected targets do not touch the service or the versioned file");
+
+        var junction = Path.Combine(root, "tray");
+        var outside = Directory.CreateDirectory(Path.Combine(fixture, "outside")).FullName;
+        var start = new ProcessStartInfo("powershell.exe") { UseShellExecute = false, CreateNoWindow = true };
+        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-Command",
+            "New-Item -ItemType Junction -Path $env:NOVORA_TEST_JUNCTION -Target $env:NOVORA_TEST_JUNCTION_TARGET -ErrorAction Stop | Out-Null" })
+            start.ArgumentList.Add(argument);
+        start.Environment["NOVORA_TEST_JUNCTION"] = junction;
+        start.Environment["NOVORA_TEST_JUNCTION_TARGET"] = outside;
+        try
+        {
+            using var process = Process.Start(start)!;
+            await process.WaitForExitAsync();
+            Require(process.ExitCode == 0 && Directory.Exists(junction), "flat component junction fixture created");
+            await RejectTarget(() => engine.InstallAsync("launcher", root,
+                Payload("linked-tray", "launcher", "tray/NovoraTray.exe"), trust, parentProcessId: 123),
+                "flat component update cannot follow a junction in an allowed directory");
+            Require(!File.Exists(Path.Combine(outside, "NovoraTray.exe")) && platform.Calls.Count == 0,
+                "junction refusal leaves the external directory and client untouched");
+        }
+        finally
+        {
+            if (Directory.Exists(junction)) Directory.Delete(junction, recursive: false);
+        }
+
+        static async Task RejectTarget(Func<Task> action, string message)
+        {
+            try { await action(); }
+            catch (InvalidDataException) { Console.WriteLine("PASS: " + message); return; }
+            throw new InvalidOperationException("FAIL: " + message);
+        }
+
+        static void Require(bool condition, string message)
+        {
+            if (!condition) throw new InvalidOperationException("FAIL: " + message);
+            Console.WriteLine("PASS: " + message);
+        }
+    }
+
+    public static async Task TestAsync()
+    {
+        var fixture = Directory.CreateTempSubdirectory("novora-component-targets-").FullName;
+        try { await RunAsync(fixture); }
+        finally { Directory.Delete(fixture, recursive: true); }
+    }
+}
+
+sealed class FakeWindowsComponentPlatform : IWindowsComponentUpdatePlatform, IUpdaterReplacementHandoff
 {
     public List<string> Calls { get; } = [];
     public bool ServiceWasRunning { get; init; }
@@ -527,4 +949,5 @@ sealed class FakeWindowsComponentPlatform : IWindowsComponentUpdatePlatform
     public Task StartServiceAsync(string serviceName, CancellationToken token) { Calls.Add("start"); return Task.CompletedTask; }
     public Task<bool> WaitForServiceHealthyAsync(string serviceName, TimeSpan timeout, CancellationToken token) { Calls.Add("health"); if (FailNextHealth) { FailNextHealth = false; return Task.FromResult(false); } return Task.FromResult(true); }
     public Task WaitForParentClosedAsync(int processId, CancellationToken token) { Calls.Add("wait-parent"); return Task.CompletedTask; }
+    public Task ScheduleAsync(PendingUpdaterReplacement replacement, CancellationToken token) => throw new InvalidOperationException("Unexpected helper handoff.");
 }

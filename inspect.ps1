@@ -1,6 +1,7 @@
 ﻿[CmdletBinding()]
 param([string]$InstallRoot = "$env:ProgramFiles\Novora", [string]$DataRoot = "$env:ProgramData\Novora")
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'operation-progress.ps1')
 $warnings = @()
 function Read-ServiceConfig([string]$Name) {
   try {
@@ -59,7 +60,37 @@ if ($null -ne $task) {
   $backupDaily = [bool]($task -and $task.State -ne 'Disabled')
   $backupSchedule = if ($task) { "$($task.State) · $($task.Triggers.StartBoundary -join ', ')" } else { '未配置' }
 }
-$files = @('NovoraServiceHost.exe', 'runtime\node.exe', 'postgres\bin\initdb.exe', 'postgres\bin\pg_ctl.exe', 'postgres\bin\psql.exe', 'postgres\bin\pg_dump.exe', 'postgres\bin\pg_restore.exe', 'server-build\server\serve.js', 'dist\index.html', 'initialize.ps1', 'operation-progress.ps1', 'provision-services.ps1', 'backup.ps1', 'tray\NovoraTray.exe')
+$applicationRoot = $InstallRoot
+$activePath = Join-Path $InstallRoot 'active-version.json'
+if (Test-Path -LiteralPath $activePath -PathType Leaf) {
+  try {
+    $active = [IO.File]::ReadAllText($activePath) | ConvertFrom-Json
+    if (-not (Test-NovoraActiveVersionPointer $active)) { throw '活动版本指针无效。' }
+    if ([string]$active.directory -ne '.') {
+      $candidate = [IO.Path]::GetFullPath((Join-Path $InstallRoot ([string]$active.directory).Replace('/', '\')))
+      $installPrefix = [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\') + '\'
+      if (-not $candidate.StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $candidate -PathType Container)) { throw '活动版本目录不存在。' }
+      $applicationRoot = $candidate
+    }
+  } catch { $warnings += '活动版本目录无法读取，请检查 active-version.json。' }
+}
+$postgresRoot = Get-NovoraPostgresRoot $InstallRoot
+$files = @(
+  @{ name = 'NovoraServiceHost.exe'; path = (Join-Path $InstallRoot 'NovoraServiceHost.exe'); required = $true },
+  @{ name = 'runtime\node.exe'; path = (Join-Path $InstallRoot 'runtime\node.exe'); required = $true },
+  @{ name = 'runtime\postgres\bin\initdb.exe'; path = (Join-Path $postgresRoot 'bin\initdb.exe'); required = $true },
+  @{ name = 'runtime\postgres\bin\pg_ctl.exe'; path = (Join-Path $postgresRoot 'bin\pg_ctl.exe'); required = $true },
+  @{ name = 'runtime\postgres\bin\psql.exe'; path = (Join-Path $postgresRoot 'bin\psql.exe'); required = $true },
+  @{ name = 'runtime\postgres\bin\pg_dump.exe'; path = (Join-Path $postgresRoot 'bin\pg_dump.exe'); required = $true },
+  @{ name = 'runtime\postgres\bin\pg_restore.exe'; path = (Join-Path $postgresRoot 'bin\pg_restore.exe'); required = $true },
+  @{ name = 'server-build\server\serve.js'; path = (Join-Path $applicationRoot 'server-build\server\serve.js'); required = $true },
+  @{ name = 'dist\index.html'; path = (Join-Path $applicationRoot 'dist\index.html'); required = $true },
+  @{ name = 'initialize.ps1'; path = (Join-Path $InstallRoot 'initialize.ps1'); required = $true },
+  @{ name = 'operation-progress.ps1'; path = (Join-Path $InstallRoot 'operation-progress.ps1'); required = $true },
+  @{ name = 'provision-services.ps1'; path = (Join-Path $InstallRoot 'provision-services.ps1'); required = $true },
+  @{ name = 'backup.ps1'; path = (Join-Path $InstallRoot 'backup.ps1'); required = $true },
+  @{ name = 'tray\NovoraTray.exe'; path = (Join-Path $InstallRoot 'tray\NovoraTray.exe'); required = $false }
+)
 [ordered]@{
   service = (Read-ServiceConfig 'Novora')
   database = (Read-ServiceConfig 'NovoraPostgreSQL')
@@ -71,6 +102,6 @@ $files = @('NovoraServiceHost.exe', 'runtime\node.exe', 'postgres\bin\initdb.exe
   desktopShortcut = (Test-Path -LiteralPath (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Novora.lnk'))
   startMenuShortcut = (Test-Path -LiteralPath (Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Novora\Novora.lnk'))
   initialized = [bool]($state -and $state.completed)
-  files = @($files | ForEach-Object { @{ name = $_; exists = (Test-Path -LiteralPath (Join-Path $InstallRoot $_) -PathType Leaf); required = ($_ -ne 'tray\NovoraTray.exe') } })
+  files = @($files | ForEach-Object { @{ name = $_.name; exists = (Test-Path -LiteralPath $_.path -PathType Leaf); required = $_.required } })
   warnings = $warnings
 } | ConvertTo-Json -Depth 6 -Compress

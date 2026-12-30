@@ -1,5 +1,5 @@
-[CmdletBinding()]
-param([string]$InstallRoot = "$env:ProgramFiles\Novora", [string]$DataRoot = "$env:ProgramData\Novora", [string]$DesktopPath, [string]$StagingRoot, [string]$TargetVersion, [string]$CleanupPath, [switch]$Silent, [switch]$Headless, [switch]$FullInstall, [switch]$RepairOnly, [switch]$PrepareOnly, [switch]$DeployStagedOnly, [switch]$ClearStagingOnly, [switch]$QuarantineStagingOnly, [switch]$CurrentStagingOnly, [switch]$CleanupOnly, [switch]$RecoveryOnly, [switch]$Rollback, [switch]$CurrentAttemptOnly, [switch]$LockAlreadyHeld, [switch]$UninstallOnly, [switch]$PreservePostgres)
+﻿[CmdletBinding()]
+param([string]$InstallRoot = "$env:ProgramFiles\Novora", [string]$DataRoot = "$env:ProgramData\Novora", [string]$DesktopPath, [string]$StagingRoot, [string]$TargetVersion, [string]$CleanupPath, [switch]$Silent, [switch]$Headless, [switch]$FullInstall, [switch]$RepairOnly, [switch]$PrepareOnly, [ValidateSet('FreezeWrites','ProtectDatabase','SnapshotProgram')][string]$PreparationStage, [switch]$DeployStagedOnly, [switch]$DeployVersionOnly, [switch]$StagedSelfTestOnly, [switch]$PreflightOnly, [switch]$MigrateOnly, [switch]$ActivateVersionOnly, [switch]$BaseInstallOnly, [switch]$ShortcutsOnly, [ValidateSet('UpdateServicePath','StartServices','HealthCheck','CommitApplication','AwaitInitialization')][string]$FullInstallStage, [switch]$FinalizeFullInstallOnly, [switch]$ClearStagingOnly, [switch]$QuarantineStagingOnly, [switch]$CurrentStagingOnly, [switch]$CleanupOnly, [switch]$RecoveryOnly, [switch]$Rollback, [switch]$CurrentAttemptOnly, [switch]$LockAlreadyHeld, [switch]$UninstallOnly, [switch]$PreservePostgres)
 $ErrorActionPreference = 'Stop'
 $ownsProgressDirectory = -not $env:NOVORA_PROGRESS_FILE
 $directory = if ($ownsProgressDirectory) { Join-Path ([IO.Path]::GetTempPath()) ("novora-install-" + [Guid]::NewGuid().ToString('N')) } else { $null }
@@ -72,25 +72,24 @@ if ($bundledVersion -and $installedVersion -and $installedVersion -ge $bundledVe
 $runtimeCommand = $runtimeCommand.Replace('__RUNTIME_PATH__', (Quote (Join-Path $InstallRoot 'vc_redist.x64.exe'))).Replace('__LOG_PATH__', (Quote (Join-Path $DataRoot 'logs')))
 $clearStagingCommand = @'
 $target = __TARGET_PATH__
-$installRoot = __INSTALL_ROOT__
+$dataRoot = __DATA_ROOT__
 $targetVersion = __TARGET_VERSION__
-$stagingParent = [IO.Path]::GetFullPath((Join-Path $installRoot '.novora-staging')).TrimEnd('\')
+$attemptParent = [IO.Path]::GetFullPath((Join-Path $dataRoot 'Updates')).TrimEnd('\')
 $cleanupMode = __CLEANUP_MODE__
 $lastCleanupProgress = 0L
 $removed = 0
 $watch = [Diagnostics.Stopwatch]::StartNew()
 $target = [IO.Path]::GetFullPath($target).TrimEnd('\')
-if (-not $target.StartsWith($stagingParent + '\', [StringComparison]::OrdinalIgnoreCase)) { throw '暂存清理路径不在受控安装目录内。' }
-$relativeTarget = $target.Substring(($stagingParent + '\').Length)
-if ($relativeTarget.Contains('\')) { throw '暂存清理路径必须是受控目录的直接子目录。' }
-if (Test-Path -LiteralPath $stagingParent -PathType Leaf) { throw '暂存父路径被文件占用，拒绝清理。' }
-if (Test-Path -LiteralPath $stagingParent -PathType Container) {
-  $parentAttributes = [IO.File]::GetAttributes($stagingParent)
+if (-not [IO.Path]::GetDirectoryName($target).Equals($attemptParent, [StringComparison]::OrdinalIgnoreCase)) { throw '暂存清理路径必须是 Updates 的直接子目录。' }
+$relativeTarget = [IO.Path]::GetFileName($target)
+if (Test-Path -LiteralPath $attemptParent -PathType Leaf) { throw 'Updates 路径被文件占用，拒绝清理。' }
+if (Test-Path -LiteralPath $attemptParent -PathType Container) {
+  $parentAttributes = [IO.File]::GetAttributes($attemptParent)
   if (($parentAttributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw '暂存父目录是重解析点，拒绝清理。' }
 }
 if ($cleanupMode -eq 'staging') {
-    if ($relativeTarget -notmatch ('^' + [regex]::Escape($targetVersion) + '(?:-\d+-\d+)?$')) { throw '暂存清理路径与当前安装版本不匹配。' }
-} elseif ($targetVersion -notmatch '^\d+\.\d+\.\d+$' -or $relativeTarget -notmatch ('^\.cleanup-' + [regex]::Escape($targetVersion) + '-[0-9a-f]{32}$')) {
+    if ($relativeTarget -notmatch ('^attempt-' + [regex]::Escape($targetVersion) + '-[A-Za-z0-9][A-Za-z0-9._-]*$')) { throw 'attempt 清理路径与当前安装版本不匹配。' }
+} elseif ($targetVersion -notmatch '^\d+\.\d+\.\d+$' -or $relativeTarget -notmatch ('^\.cleanup-attempt-' + [regex]::Escape($targetVersion) + '-[A-Za-z0-9._-]+-[0-9a-f]{32}$')) {
   throw '后台清理路径名称无效，拒绝清理。'
 }
 if (Test-Path -LiteralPath $target -PathType Leaf) { throw '暂存清理路径不是目录，拒绝清理。' }
@@ -136,27 +135,28 @@ Write-NovoraProgress -Stage cleanup -Item '同版本暂存目录已清理' -Stat
 '@
 $cleanupTarget = if ($CleanupOnly) { $CleanupPath } else { $StagingRoot }
 $cleanupMode = if ($CleanupOnly) { 'cleanup' } else { 'staging' }
-$clearStagingCommand = $clearStagingCommand.Replace('__TARGET_PATH__', (Quote $cleanupTarget)).Replace('__INSTALL_ROOT__', (Quote $InstallRoot)).Replace('__TARGET_VERSION__', (Quote $TargetVersion)).Replace('__CLEANUP_MODE__', (Quote $cleanupMode))
+$clearStagingCommand = $clearStagingCommand.Replace('__TARGET_PATH__', (Quote $cleanupTarget)).Replace('__DATA_ROOT__', (Quote $DataRoot)).Replace('__TARGET_VERSION__', (Quote $TargetVersion)).Replace('__CLEANUP_MODE__', (Quote $cleanupMode))
 $quarantineCommand = @'
 $installRoot = __INSTALL_ROOT__
 $dataRoot = __DATA_ROOT__
 $targetVersion = __TARGET_VERSION__
-$stagingParent = [IO.Path]::GetFullPath((Join-Path $installRoot '.novora-staging')).TrimEnd('\')
+$attemptParent = [IO.Path]::GetFullPath((Join-Path $dataRoot 'Updates')).TrimEnd('\')
 $target = [IO.Path]::GetFullPath(__STAGING_ROOT__).TrimEnd('\')
 $runnerPath = __RUNNER_PATH__
 if ($targetVersion -notmatch '^\d+\.\d+\.\d+$') { throw '产品版本格式无效，拒绝重命名暂存目录。' }
-$relativeTarget = $target.Substring(($stagingParent + '\').Length)
-if ($relativeTarget -notmatch ('^' + [regex]::Escape($targetVersion) + '(?:-\d+-\d+)?$')) { throw '暂存重命名路径与当前安装版本不匹配。' }
+$relativeTarget = [IO.Path]::GetFileName($target)
+if (-not [IO.Path]::GetDirectoryName($target).Equals($attemptParent, [StringComparison]::OrdinalIgnoreCase) -or
+    $relativeTarget -notmatch ('^attempt-' + [regex]::Escape($targetVersion) + '-[A-Za-z0-9][A-Za-z0-9._-]*$')) { throw 'attempt 重命名路径与当前安装版本不匹配。' }
 $cleanupTargets = New-Object 'System.Collections.Generic.List[string]'
-if (Test-Path -LiteralPath $stagingParent -PathType Leaf) { throw '暂存父路径被文件占用，拒绝操作。' }
-if (Test-Path -LiteralPath $stagingParent -PathType Container) {
-  $parentAttributes = [IO.File]::GetAttributes($stagingParent)
+if (Test-Path -LiteralPath $attemptParent -PathType Leaf) { throw 'Updates 路径被文件占用，拒绝操作。' }
+if (Test-Path -LiteralPath $attemptParent -PathType Container) {
+  $parentAttributes = [IO.File]::GetAttributes($attemptParent)
   if (($parentAttributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw '暂存父目录是重解析点，拒绝操作。' }
   if (-not __CURRENT_STAGING_ONLY__) {
-    $cleanupPattern = '^\.cleanup-' + [regex]::Escape($targetVersion) + '-[0-9a-f]{32}$'
-    foreach ($candidate in Get-ChildItem -LiteralPath $stagingParent -Directory -Force) {
+    $cleanupPattern = '^\.cleanup-attempt-' + [regex]::Escape($targetVersion) + '-[A-Za-z0-9._-]+-[0-9a-f]{32}$'
+    foreach ($candidate in Get-ChildItem -LiteralPath $attemptParent -Directory -Force) {
       $candidatePath = [IO.Path]::GetFullPath($candidate.FullName).TrimEnd('\')
-      if ($candidate.Name -match $cleanupPattern -and $candidatePath.StartsWith($stagingParent + '\', [StringComparison]::OrdinalIgnoreCase)) {
+      if ($candidate.Name -match $cleanupPattern -and [IO.Path]::GetDirectoryName($candidatePath).Equals($attemptParent, [StringComparison]::OrdinalIgnoreCase)) {
         $cleanupTargets.Add($candidatePath)
       }
     }
@@ -166,7 +166,7 @@ if (Test-Path -LiteralPath $target -PathType Leaf) { throw '暂存路径已被�
 if (Test-Path -LiteralPath $target -PathType Container) {
   $attributes = [IO.File]::GetAttributes($target)
   if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw '暂存目录是重解析点，拒绝重命名。' }
-  $quarantine = Join-Path $stagingParent ('.cleanup-' + $targetVersion + '-' + [Guid]::NewGuid().ToString('N'))
+  $quarantine = Join-Path $attemptParent ('.cleanup-' + $relativeTarget + '-' + [Guid]::NewGuid().ToString('N'))
   [IO.Directory]::Move($target, $quarantine)
   $cleanupTargets.Add([IO.Path]::GetFullPath($quarantine).TrimEnd('\'))
   Write-NovoraProgress -Stage cleanup -Item '同版本暂存目录已快速重命名，准备后台清理' -Current 1 -Total 1
@@ -178,7 +178,7 @@ function New-NovoraStagingCleanupStart([string]$CleanupTarget) {
     ' -InstallRoot ' + (ConvertTo-NovoraNativeArgument $installRoot) +
     ' -DataRoot ' + (ConvertTo-NovoraNativeArgument $dataRoot) +
     ' -TargetVersion ' + (ConvertTo-NovoraNativeArgument $targetVersion) +
-    ' -CleanupOnly -CleanupPath ' + (ConvertTo-NovoraNativeArgument $CleanupTarget) + ' -Silent'
+    ' -CleanupOnly -CleanupPath ' + (ConvertTo-NovoraNativeArgument $CleanupTarget) + ' -LockAlreadyHeld -Silent'
   $start.UseShellExecute = $false
   $start.CreateNoWindow = $true
   if ($start.EnvironmentVariables.ContainsKey('NOVORA_PROGRESS_FILE')) { [void]$start.EnvironmentVariables.Remove('NOVORA_PROGRESS_FILE') }
@@ -195,17 +195,25 @@ function Invoke-NovoraStagingCleanupFallback([string]$CleanupTarget) {
 }
 function Start-NovoraStagingCleanup([string]$CleanupTarget) {
   $start = New-NovoraStagingCleanupStart $CleanupTarget
+  $child = $null
   try {
     $child = [Diagnostics.Process]::Start($start)
     if (-not $child) { throw '后台暂存清理进程未能启动。' }
-    $child.Dispose()
+    if ($child.WaitForExit(0)) {
+      $message = "后台清理子进程已退出（exit=$($child.ExitCode)）；residue=$(Test-Path -LiteralPath $CleanupTarget)"
+      $status = if ($child.ExitCode -eq 0) { 'succeeded' } else { 'failed' }
+      Write-NovoraProgress -Stage cleanup -Item $message -Status $status -Current 1 -Total 1
+    } else {
+      Write-NovoraProgress -Stage cleanup -Item ("后台清理子进程仍在运行（PID $($child.Id)）") -Current 0 -Total 1
+    }
   } catch {
-    Write-NovoraProgress -Stage cleanup -Item '后台清理启动失败，正在同步清理暂存目录' -Message $_.Exception.Message
-    Invoke-NovoraStagingCleanupFallback $CleanupTarget
+    Write-NovoraProgress -Stage cleanup -Item '后台清理子进程启动失败' -Message $_.Exception.Message
+  } finally {
+    if ($child) { $child.Dispose() }
   }
 }
 foreach ($cleanupTarget in $cleanupTargets) { Start-NovoraStagingCleanup $cleanupTarget }
-Write-NovoraProgress -Stage cleanup -Item ("后台暂存清理已启动（$($cleanupTargets.Count) 个目录）") -Status succeeded -Current $cleanupTargets.Count -Total $cleanupTargets.Count
+Write-NovoraProgress -Stage cleanup -Item ("后台暂存清理子进程已启动（$($cleanupTargets.Count) 个目录）") -Status succeeded -Current $cleanupTargets.Count -Total $cleanupTargets.Count
 '@
 $currentStagingOnlyLiteral = if ($CurrentStagingOnly) { '$true' } else { '$false' }
 $quarantineCommand = $quarantineCommand.Replace('__CURRENT_STAGING_ONLY__', $currentStagingOnlyLiteral).Replace('__INSTALL_ROOT__', (Quote $InstallRoot)).Replace('__DATA_ROOT__', (Quote $DataRoot)).Replace('__TARGET_VERSION__', (Quote $TargetVersion)).Replace('__STAGING_ROOT__', (Quote $StagingRoot)).Replace('__RUNNER_PATH__', (Quote (Join-Path $PSScriptRoot 'install-runner.ps1')))
@@ -214,13 +222,58 @@ $steps = @(
   @{ Label = '完成基础安装（数据库与服务交由初始化）'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote (Join-Path $InstallRoot 'install.ps1')) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-NoTray') + ',' + (Quote '-NoInitialize') + ',' + (Quote '-NoShortcuts') + ',' + (Quote '-Quiet') + ',' + (Quote '-LockAlreadyHeld') + ')' },
   @{ Label = '创建桌面和开始菜单快捷方式'; RetrySafe = $true; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote (Join-Path $InstallRoot 'shortcuts.ps1')) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DesktopPath') + ',' + (Quote $DesktopPath) + ')' }
 )
-if ($DeployStagedOnly) {
+if ($DeployVersionOnly -or $StagedSelfTestOnly -or $ActivateVersionOnly) {
+  if (-not $StagingRoot) { throw '版本部署、自检或激活缺少暂存目录。' }
+  $deployScript = Join-Path $PSScriptRoot 'deploy-staged-payload.ps1'
+  $deployMode = if ($DeployVersionOnly) { 'Deploy' } elseif ($StagedSelfTestOnly) { 'SelfTest' } else { 'Activate' }
+  $deployLabel = if ($DeployVersionOnly) { '发布目标版本目录' } elseif ($StagedSelfTestOnly) { '执行目标版本静态自检' } else { '激活目标版本' }
+  $steps = @(@{ Label = $deployLabel; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $deployScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-StagingRoot') + ',' + (Quote $StagingRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-Mode') + ',' + (Quote $deployMode) + $(if ($PreservePostgres) { ',' + (Quote '-PreservePostgres') } else { '' }) + ') -TimeoutSeconds 2400' })
+} elseif ($DeployStagedOnly) {
   if (-not $StagingRoot) { throw '暂存目录未指定。' }
   $deployScript = Join-Path $PSScriptRoot 'deploy-staged-payload.ps1'
   $steps = @(@{ Label = '校验并切换暂存程序文件'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $deployScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-StagingRoot') + ',' + (Quote $StagingRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + $(if ($PreservePostgres) { ',' + (Quote '-PreservePostgres') } else { '' }) + ') -TimeoutSeconds 2400' })
-} elseif ($PrepareOnly) {
+} elseif ($PreflightOnly) {
+  # Start-Step's guards run under the parent maintenance lock before write-freeze.
+  $check = 'Write-NovoraProgress -Stage preflight -Item "安装版本检查通过" -Status succeeded'
+  if ($PreservePostgres) {
+    $check = '$service = Get-CimInstance Win32_Service -Filter "Name=''Novora''" -ErrorAction Stop; ' +
+      'if (-not $service -or $service.StartMode -eq "Disabled") { throw "Novora 服务未配置或已禁用；未停止服务或修改启动策略。" }; ' +
+      'if ((Get-Service -Name NovoraPostgreSQL -ErrorAction Stop).Status -ne "Running") { throw "NovoraPostgreSQL 未运行；请启动原数据库服务后重试。" }; ' +
+      $check
+  }
+  $steps = @(@{ Label = '检查安装状态与版本兼容性'; RetrySafe = $true; Command = $check })
+} elseif ($MigrateOnly) {
+  if (-not $StagingRoot -or -not $LockAlreadyHeld) { throw '数据库迁移缺少当前安装 attempt 或维护锁。' }
+  $arguments = @('-InstallRoot', $InstallRoot, '-DataRoot', $DataRoot, '-StagingRoot', $StagingRoot,
+    '-TargetVersion', $TargetVersion, '-LockAlreadyHeld')
+  $quoted = ($arguments | ForEach-Object { Quote $_ }) -join ','
+  $steps = @(@{ Label = '检查并执行数据库迁移'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' +
+    (Quote (Join-Path $PSScriptRoot 'migrate-install-database.ps1')) + ' -ScriptArguments @(' + $quoted + ') -TimeoutSeconds 600; ' +
+    'Update-NovoraInstallJournal -DataRoot ' + (Quote $DataRoot) + ' -Phase database-migrated -AttemptId $env:NOVORA_ATTEMPT_ID | Out-Null' })
+} elseif ($PreparationStage) {
+  if (-not $StagingRoot) { throw '完整安装准备缺少 attempt 目录。' }
   $prepareScript = Join-Path $PSScriptRoot 'prepare-install.ps1'
-  $steps = @(@{ Label = '创建保护备份、校验数据版本并停止服务'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $prepareScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-TargetVersion') + ',' + (Quote $TargetVersion) + ',' + (Quote '-LockAlreadyHeld') + ') -TimeoutSeconds 2400' })
+  $arguments = @('-InstallRoot', $InstallRoot, '-DataRoot', $DataRoot, '-StagingRoot', $StagingRoot,
+    '-TargetVersion', $TargetVersion, '-LockAlreadyHeld', '-KeepNovoraRegistration', '-Mode', $PreparationStage)
+  if ($PreservePostgres) { $arguments += '-PreservePostgres' }
+  $quoted = ($arguments | ForEach-Object { Quote $_ }) -join ','
+  $steps = @(@{ Label = $PreparationStage; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $prepareScript) + ' -ScriptArguments @(' + $quoted + ') -TimeoutSeconds 2400' })
+} elseif ($PrepareOnly) {
+  if (-not $StagingRoot) { throw '完整安装准备缺少 attempt 目录。' }
+  $prepareScript = Join-Path $PSScriptRoot 'prepare-install.ps1'
+  $steps = @(@{ Label = '创建保护备份、校验数据版本并停止服务'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $prepareScript) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-StagingRoot') + ',' + (Quote $StagingRoot) + ',' + (Quote '-TargetVersion') + ',' + (Quote $TargetVersion) + ',' + (Quote '-LockAlreadyHeld') + $(if ($env:NOVORA_ATTEMPT_ID -and $StagingRoot) { ',' + (Quote '-KeepNovoraRegistration') } else { '' }) + $(if ($PreservePostgres) { ',' + (Quote '-PreservePostgres') } else { '' }) + ') -TimeoutSeconds 2400' })
+} elseif ($BaseInstallOnly) {
+  $steps = @(@{ Label = '完成基础安装（数据库与服务交由初始化）'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote (Join-Path $InstallRoot 'install.ps1')) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-NoTray') + ',' + (Quote '-NoInitialize') + ',' + (Quote '-NoShortcuts') + ',' + (Quote '-Quiet') + ',' + (Quote '-LockAlreadyHeld') + ')' })
+} elseif ($ShortcutsOnly) {
+  $steps = @(@{ Label = '创建桌面和开始菜单快捷方式'; RetrySafe = $true; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote (Join-Path $InstallRoot 'shortcuts.ps1')) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DesktopPath') + ',' + (Quote $DesktopPath) + ')' })
+} elseif ($FullInstallStage) {
+  $recoveryScript = Join-Path $PSScriptRoot 'restore-install-services.ps1'
+  $arguments = @('-InstallRoot', $InstallRoot, '-DataRoot', $DataRoot, '-LockAlreadyHeld', '-FullInstallStage', $FullInstallStage)
+  if ($PreservePostgres) { $arguments += '-PreservePostgres' }
+  $quoted = ($arguments | ForEach-Object { Quote $_ }) -join ','
+  $steps = @(@{ Label = $FullInstallStage; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote $recoveryScript) + ' -ScriptArguments @(' + $quoted + ') -TimeoutSeconds 2400' })
+} elseif ($FinalizeFullInstallOnly) {
+  $steps = @(@{ Label = '提交安装并恢复原服务运行状态'; RetrySafe = $false; Command = 'Invoke-NovoraPowerShellScript -FilePath ' + (Quote (Join-Path $PSScriptRoot 'restore-install-services.ps1')) + ' -ScriptArguments @(' + (Quote '-InstallRoot') + ',' + (Quote $InstallRoot) + ',' + (Quote '-DataRoot') + ',' + (Quote $DataRoot) + ',' + (Quote '-LockAlreadyHeld') + $(if ($PreservePostgres) { ',' + (Quote '-PreservePostgres') } else { '' }) + ') -TimeoutSeconds 1200' })
 } elseif ($FullInstall) {
   if (-not $StagingRoot) { throw '完整安装缺少暂存目录。' }
   $prepareScript = Join-Path $PSScriptRoot 'prepare-install.ps1'
@@ -284,6 +337,46 @@ function Test-FullInstallRollbackRequired {
 # instead acquires it below and keeps ownership on this UI thread.
 . (Join-Path $PSScriptRoot 'operation-progress.ps1')
 $runnerMaintenance = $null
+$fullInstallStageMode = $PreflightOnly -or $MigrateOnly -or $FullInstall -or $PrepareOnly -or $PreparationStage -or $DeployStagedOnly -or $DeployVersionOnly -or $StagedSelfTestOnly -or $ActivateVersionOnly -or $BaseInstallOnly -or $ShortcutsOnly -or $FinalizeFullInstallOnly -or $FullInstallStage
+$fullInstallContinuationMode = $MigrateOnly -or $DeployStagedOnly -or $DeployVersionOnly -or $StagedSelfTestOnly -or $ActivateVersionOnly -or $BaseInstallOnly -or $ShortcutsOnly -or $FinalizeFullInstallOnly -or $FullInstallStage -or ($PreparationStage -in @('ProtectDatabase','SnapshotProgram'))
+if (($fullInstallStageMode -or $RepairOnly) -and $StagingRoot) {
+  $attemptPath = [IO.Path]::GetFullPath($StagingRoot).TrimEnd('\')
+  $attemptParent = [IO.Path]::GetFullPath((Join-Path $DataRoot 'Updates')).TrimEnd('\')
+  if (-not [IO.Path]::GetDirectoryName($attemptPath).Equals($attemptParent, [StringComparison]::OrdinalIgnoreCase) -or
+      [IO.Path]::GetFileName($attemptPath) -notmatch '^attempt-[A-Za-z0-9][A-Za-z0-9._-]*$' -or
+      -not (Test-Path -LiteralPath $attemptParent -PathType Container) -or
+      -not (Test-Path -LiteralPath $attemptPath -PathType Container)) { throw '完整安装或修复的 attempt 目录无效。' }
+  foreach ($path in @($attemptParent, $attemptPath)) {
+    if (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw '完整安装或修复的 attempt 路径不能是重解析点。' }
+  }
+}
+if ($fullInstallContinuationMode) {
+  $parsedAttemptId = [Guid]::Empty
+  if ([string]::IsNullOrWhiteSpace($env:NOVORA_ATTEMPT_ID) -or
+      -not [Guid]::TryParseExact($env:NOVORA_ATTEMPT_ID, 'D', [ref]$parsedAttemptId) -or
+      $parsedAttemptId -eq [Guid]::Empty) { throw '完整安装续跑缺少有效 attemptId。' }
+  $recoveryStatePath = Join-Path $DataRoot 'config\windows-install-recovery.json'
+  $installJournalPath = Join-Path $DataRoot 'config\windows-install-state.json'
+  if (-not (Test-Path -LiteralPath $recoveryStatePath -PathType Leaf) -or -not (Test-Path -LiteralPath $installJournalPath -PathType Leaf)) {
+    throw '完整安装续跑缺少当前 attempt 的恢复记录。'
+  }
+  try { $recoveryState = [IO.File]::ReadAllText($recoveryStatePath) | ConvertFrom-Json }
+  catch { throw '完整安装续跑的恢复记录损坏。' }
+  try { $installJournal = [IO.File]::ReadAllText($installJournalPath) | ConvertFrom-Json }
+  catch { throw '完整安装续跑的 journal 损坏。' }
+  $expectedAttemptId = $parsedAttemptId.ToString('D')
+  if ([string]::IsNullOrWhiteSpace([string]$recoveryState.attemptId) -or
+      [string]::IsNullOrWhiteSpace([string]$installJournal.attemptId) -or
+      -not ([string]$recoveryState.attemptId).Equals($expectedAttemptId, [StringComparison]::OrdinalIgnoreCase) -or
+      -not ([string]$installJournal.attemptId).Equals($expectedAttemptId, [StringComparison]::OrdinalIgnoreCase)) {
+    throw '完整安装续跑 attemptId 与恢复记录不一致。'
+  }
+  if (-not ([string]$recoveryState.installRoot).Equals([IO.Path]::GetFullPath($InstallRoot), [StringComparison]::OrdinalIgnoreCase) -or
+      ($TargetVersion -and -not ([string]$recoveryState.targetVersion).Equals($TargetVersion, [StringComparison]::OrdinalIgnoreCase)) -or
+      (($recoveryState.preservePostgres -eq $true) -ne [bool]$PreservePostgres)) {
+    throw '完整安装续跑参数与恢复记录不一致。'
+  }
+}
 function Start-Step {
   $script:failed = $false
   $script:timedOut = $false
@@ -291,9 +384,11 @@ function Start-Step {
   Remove-Item -LiteralPath $progressPath -Force -ErrorAction SilentlyContinue
   $script:watch.Restart()
   $guard = ''
+  $markDeploying = $DeployStagedOnly -or $DeployVersionOnly -or ($FullInstall -and $script:step -eq 1)
   if (-not $RecoveryOnly -and -not $CleanupOnly) {
     $guard = 'Assert-NovoraUpdateReady ' + (Quote $InstallRoot) + '; '
-    $currentFullInstallRecovery = $FullInstall -and -not $script:recoveryMarkerAtStart -and ($script:fullInstallRollback -or (Test-Path -LiteralPath (Join-Path $DataRoot 'config\windows-install-recovery.json') -PathType Leaf))
+    $currentFullInstallRecovery = (($FullInstall -and -not $script:recoveryMarkerAtStart) -or $fullInstallContinuationMode) -and
+      (Test-Path -LiteralPath (Join-Path $DataRoot 'config\windows-install-recovery.json') -PathType Leaf)
     if (-not $UninstallOnly -and -not $RepairOnly -and -not $ClearStagingOnly -and -not $QuarantineStagingOnly -and -not $currentFullInstallRecovery) { $guard += 'Assert-NovoraInstallRecoveryReady ' + (Quote $DataRoot) + '; ' }
     if (-not $UninstallOnly -and -not $RepairOnly) {
       $guard += 'Assert-NovoraFullInstall ' + (Quote $InstallRoot)
@@ -302,7 +397,7 @@ function Start-Step {
     } elseif ($RepairOnly -and -not $Rollback) {
       $guard += 'Assert-NovoraRepairVersion ' + (Quote $InstallRoot) + ' -TargetVersion ' + (Quote $TargetVersion) + '; '
     }
-    if (-not $PrepareOnly -and -not $RepairOnly -and -not $UninstallOnly -and -not $ClearStagingOnly -and -not $QuarantineStagingOnly -and (-not $FullInstall -or $script:step -gt 0)) { $guard += 'Update-NovoraInstallJournal -DataRoot ' + (Quote $DataRoot) + ' -Phase deploying | Out-Null; ' }
+    if ($markDeploying) { $guard += 'Update-NovoraInstallJournal -DataRoot ' + (Quote $DataRoot) + ' -Phase deploying | Out-Null; ' }
   }
   $command = '$ErrorActionPreference="Stop"; $env:NOVORA_PROGRESS_FILE=' + (Quote $progressPath) + '; . ' + (Quote (Join-Path $PSScriptRoot 'operation-progress.ps1')) + '; try { ' + $guard + $steps[$script:step].Command + '; exit 0 } catch { Write-NovoraProgress -Stage install -Item ' + (Quote $steps[$script:step].Label) + ' -Status failed -Message $_.Exception.Message; exit 1 }'
   $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
@@ -352,7 +447,7 @@ try {
   if (-not $LockAlreadyHeld) { $runnerMaintenance = Enter-NovoraMaintenance $InstallRoot $DataRoot -AllowInstallRecovery:$RecoveryOnly }
   # Each step runs a child PowerShell whose own script waits are bounded at 2400 s;
   # this outer bound catches a child that ignores them and never returns.
-  $script:stepTimeoutSeconds = if ($PrepareOnly -or $DeployStagedOnly -or $ClearStagingOnly -or $QuarantineStagingOnly -or $CleanupOnly -or $FullInstall) { 2700 } else { 1500 }
+  $script:stepTimeoutSeconds = if ($fullInstallStageMode -or $ClearStagingOnly -or $QuarantineStagingOnly -or $CleanupOnly) { 2700 } else { 1500 }
   if ($Silent -or $Headless) {
     while ($script:step -lt $steps.Count) {
       Start-Step

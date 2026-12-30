@@ -11,5 +11,12 @@
     <Page Include="..\Novora.ControlCenter\Themes\Tokens.Light.xaml" Link="Themes\Tokens.Light.xaml" />
     <Page Include="..\Novora.ControlCenter\Themes\Tokens.Dark.xaml" Link="Themes\Tokens.Dark.xaml" />
   </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="../Assets/full-install-release-public.pem" LogicalName="Novora.FullInstallReleasePublicKey" />
+    <InternalsVisibleTo Include="Novora.Update.Tests" />
+  </ItemGroup>
+  <PropertyGroup Condition="'$(RequireFullInstallSignature)' == 'true'">
+    <DefineConstants>$(DefineConstants);REQUIRE_FULL_INSTALL_SIGNATURE</DefineConstants>
+  </PropertyGroup>
   <ItemGroup><ProjectReference Include="../Novora.Update/Novora.Update.csproj" /><ProjectReference Include="../Novora.MaintenanceCore/Novora.MaintenanceCore.csproj" /></ItemGroup>
 </Project>
