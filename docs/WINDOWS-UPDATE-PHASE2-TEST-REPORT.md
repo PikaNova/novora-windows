@@ -1,6 +1,6 @@
 # Novora Windows 阶段 2：验证报告
 
-**候选：** `codex/windows-version-directory-foundation` 工作树，2026-12-27。  
+**候选：** `codex/windows-version-directory-foundation` 工作树；审计截至 2026-12-30。
 **结论：** 已修复独立审核发现的三个安装阻断或回退缺陷，候选可进入 GitHub 测试包与隔离 VM 验收。下列结果区分本机验证和真实安装；[阶段进度](WINDOWS-UPDATE-PHASE-PROGRESS.md)记录仍存在的架构差异。
 
 ## 已验证
@@ -32,6 +32,12 @@
 - 已迁移识别到的旧数据根 ACL 格式：移除普通令牌也能使用的根写权限，保留既有子目录授权；不复用来历不明的暂存目录。
 - 复现了 PowerShell 7 构建器与 Windows PowerShell 5.1 部署脚本对 `package.json`、`package-lock.json` 的不同本地化排序。统一为序号排序后，对同一 fixture 运行构建身份逻辑及部署脚本，双方均生成 `e45850fb337c`。
 
+## 阶段 2 未闭环的真实验收项
+
+隔离替身 smoke 不替代以下 VM 证据：真实 Inno/UAC 新装；真实 SCM `ImagePath`；真实 `LocalService`/`NetworkService` 服务账户；真实 PostgreSQL 服务路径和独立数据库；真实客户端非提权启动；真实 .NET 单文件解包路径；真实 ARP 注册表写入、失败重试和卸载；分离令牌下的完整 ACL；旧平铺覆盖、版本目录覆盖、中断恢复和回滚。
+
+当前候选还存在两个架构契约差异：`InstallRegistration` 写入的 ARP 卸载字符串仍依赖 Inno `unins000.exe`，以及完整安装 Host plan 没有逐字建立独立的 `CONFIRM`、`VERIFY_PACKAGE`、`LAUNCH_CLIENTS`、`DONE` 阶段。详见[阶段 2架构一致性审计](PHASE2-CONFORMANCE-AUDIT.md)。
+
 ## 下一轮验收
 
 1. 在干净 VM 实测交互与静默新装、运行库返回需重启、同一开机周期重跑仍被阻断、重启后继续、初始化后 HTTP/DB/SCM 正常。用分离令牌同账户核对目录 ACL、实际 .NET 原生库加载路径和客户端非提权启动。
@@ -47,11 +53,15 @@
 
 ```powershell
 dotnet build Novora.Updater/Novora.Updater.csproj -c Release --no-restore
+dotnet build Novora.Updater/Novora.Updater.csproj -c Release --no-restore -p:RequireFullInstallSignature=true
 dotnet run --project Novora.Update.Tests/Novora.Update.Tests.csproj -c Release
 powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-staged-deploy.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-inno-full-upgrade.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-install-handoff.ps1 -InteractiveUpdater .\Novora.Updater\bin\Release\net10.0-windows\NovoraUpdater.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-repair-install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-fresh-initialization.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-install-database-migration.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-local-install-handoff.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke-prepare-attempt-acl.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Novora.ServiceHost\verify-servicehost.ps1
 ```
