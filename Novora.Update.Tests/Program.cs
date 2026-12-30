@@ -1,4 +1,4 @@
-using System.IO.Compression;
+﻿using System.IO.Compression;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -299,6 +299,19 @@ catch (ArgumentException) { Check(true, "Control-center update rejects missing p
 var clientInvocation = UpdateInvocation.Parse(new[] { "--recover-client" });
 Check(clientInvocation.RecoverClient && !clientInvocation.Recover && !clientInvocation.Client && clientInvocation.Directory is null,
     "Client recovery uses an independent updater command");
+var clientCheckpoint = new MaintenanceCheckpoint("11111111-1111-1111-1111-111111111111", @"C:\NovoraData\Updates\attempt-2.8.6", @"C:\Novora", @"C:\ProgramData\Novora", "aaaaaaaaaaaa", new string('a', 64));
+var failedClientEvidence = new JsonObject
+{
+    ["attemptId"] = clientCheckpoint.AttemptId, ["version"] = "2.8.6", ["buildId"] = clientCheckpoint.BuildId,
+    ["manifestSha256"] = clientCheckpoint.ManifestSha256, ["installRoot"] = clientCheckpoint.InstallRoot,
+    ["dataRoot"] = clientCheckpoint.DataRoot, ["attemptRoot"] = clientCheckpoint.AttemptRoot,
+    ["status"] = "failed"
+};
+Check(ClientLaunchEvidence.Matches(failedClientEvidence, clientCheckpoint, "2.8.6"),
+    "Failed client launch evidence can close a matching post-commit handoff");
+failedClientEvidence["manifestSha256"] = new string('b', 64);
+Check(!ClientLaunchEvidence.Matches(failedClientEvidence, clientCheckpoint, "2.8.6"),
+    "Client launch evidence rejects a different manifest");
 var clientJournalRoot = Path.Combine(Path.GetTempPath(), "novora-client-journal-" + Guid.NewGuid().ToString("N"));
 var clientEngine = new ClientUpdateEngine(clientJournalRoot);
 Check(clientEngine.StatePath.EndsWith(Path.Combine("updater", "client-state.json"), StringComparison.OrdinalIgnoreCase),

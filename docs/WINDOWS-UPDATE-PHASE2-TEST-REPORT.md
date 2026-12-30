@@ -14,6 +14,7 @@
 | `smoke-inno-full-upgrade.ps1` | PASS | Inno/Updater 隔离交接、稳定 ARP 命令、阶段窗口、恢复/回滚，以及客户端启动成功/失败都调用最终确认的脚本契约。 |
 | `smoke-install-handoff.ps1` | PASS | 安装交接、初始化、客户端分流、控制中心/托盘版本与活动 build 绑定。 |
 | `smoke-local-install-handoff.ps1` | PASS | attempt、confirmation source、ACL、repair、fresh pending 和同 attempt 绑定。 |
+| 独立审核修复契约 | PASS | 失败客户端回执必须完整匹配 attempt、安装根、数据根、attempt 根、build ID 和 manifest；匹配失败证据可收口，篡改 manifest 被拒绝。 |
 | `git diff --check` | PASS | 无 whitespace error；存在 Git 的 LF/CRLF 提示，不影响结果。 |
 
 以上检查均为局部构建或隔离 smoke，没有生成完整 Windows 安装包，也没有触发 GitHub Actions。

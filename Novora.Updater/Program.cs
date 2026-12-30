@@ -95,6 +95,11 @@ try
                 WriteOfflineResult(receiptInvocation, "full-install", status: "awaiting-initialization");
                 return 10;
             }
+            if (IsPendingClientLaunch(previous) && !invocation.FinalizeClientLaunch)
+            {
+                WriteOfflineResult(receiptInvocation, "full-install", status: "awaiting-client-launch");
+                return 10;
+            }
             if (MaintenanceCoordinator.NeedsRecovery(previous) && previous?.PlanId == InstallRegistration.RetryPlanId)
             {
                 // This plan never mutates the application. Retire the interrupted journal;
@@ -703,6 +708,10 @@ static bool IsPendingInitialization(UpdateInvocation invocation, MaintenanceJour
         "awaiting-initialization" or "initialization-health-starting" or "initialization-verified";
 }
 
+static bool IsPendingClientLaunch(MaintenanceJournal? journal) =>
+    journal?.Status == MaintenanceStatus.AwaitingInitialization &&
+    journal.CompletedStages.LastOrDefault() == "launch-clients";
+
 static bool HasFullInstallCheckpoint(UpdateInvocation invocation, MaintenanceJournal journal)
 {
     var last = journal.CompletedStages.LastOrDefault();
@@ -713,7 +722,7 @@ static bool HasFullInstallCheckpoint(UpdateInvocation invocation, MaintenanceJou
     if (last == "launch-clients")
         return !File.Exists(Path.Combine(invocation.DataRoot!, "config", "windows-install-recovery.json")) &&
             (invocation.FinalizeClientLaunch
-                ? HasClientLaunchReceipt(invocation, journal.Checkpoint!)
+                ? HasClientLaunchCompletionEvidence(invocation, journal.Checkpoint!)
                 : File.Exists(ClientLaunchRequestPath(invocation)));
     var recoveryMarker = Path.Combine(invocation.DataRoot!, "config", "windows-install-recovery.json");
     if (last is null or "init" or "precheck" or "confirm")
@@ -845,7 +854,9 @@ static Task WriteClientLaunchRequestAsync(UpdateInvocation invocation, PayloadMa
         UpdatePackage.WriteAtomic(ClientLaunchFailurePath(invocation), new
         {
             format = 1, attemptId = invocation.AttemptId, version = invocation.Version,
-            buildId = payload.BuildId, status = "failed", error = error.Message,
+            buildId = payload.BuildId, manifestSha256 = payload.ManifestSha256,
+            installRoot = invocation.InstallRoot, dataRoot = invocation.DataRoot,
+            attemptRoot = invocation.AttemptRoot, status = "failed", error = error.Message,
             failedAt = DateTimeOffset.UtcNow
         });
     }
@@ -870,33 +881,57 @@ static Task WriteSkippedClientLaunchAsync(UpdateInvocation invocation, PayloadMa
 static string ClientLaunchFailurePath(UpdateInvocation invocation) =>
     Path.Combine(invocation.AttemptRoot!, "updater", "client-launch-failed.json");
 
-static bool HasClientLaunchReceipt(UpdateInvocation invocation, MaintenanceCheckpoint checkpoint)
+static JsonObject? ReadMatchingClientLaunchEvidence(UpdateInvocation invocation, MaintenanceCheckpoint checkpoint)
 {
-    var receipt = ReadInstallObject(ClientLaunchReceiptPath(invocation));
-    return receipt is not null &&
-        SameAttempt(receipt["attemptId"]?.GetValue<string>(), checkpoint.AttemptId) &&
-        receipt["version"]?.GetValue<string>() == invocation.Version &&
-        receipt["buildId"]?.GetValue<string>() == checkpoint.BuildId &&
-        receipt["clientLaunchStatus"]?.GetValue<string>() == "succeeded";
+    foreach (var path in new[] { ClientLaunchReceiptPath(invocation), ClientLaunchFailurePath(invocation) })
+    {
+        var evidence = ReadInstallObject(path);
+        if (evidence is null) continue;
+        if (!ClientLaunchEvidence.Matches(evidence, checkpoint, invocation.Version!)) continue;
+        return evidence;
+    }
+    return null;
 }
+
+static bool HasClientLaunchCompletionEvidence(UpdateInvocation invocation, MaintenanceCheckpoint checkpoint) =>
+    ReadMatchingClientLaunchEvidence(invocation, checkpoint) is not null;
 
 static Task VerifyClientLaunchReceiptAsync(UpdateInvocation invocation, MaintenanceCheckpoint checkpoint)
 {
-    if (!HasClientLaunchReceipt(invocation, checkpoint))
+    var evidence = ReadMatchingClientLaunchEvidence(invocation, checkpoint);
+    if (evidence is null)
     {
         UpdatePackage.WriteAtomic(ClientLaunchFailurePath(invocation), new
         {
             format = 1, attemptId = checkpoint.AttemptId, version = invocation.Version,
-            buildId = checkpoint.BuildId, status = "failed",
+            buildId = checkpoint.BuildId, manifestSha256 = checkpoint.ManifestSha256,
+            installRoot = checkpoint.InstallRoot, dataRoot = checkpoint.DataRoot,
+            attemptRoot = checkpoint.AttemptRoot, status = "failed",
             error = "未找到与本次安装匹配的客户端启动回执。", failedAt = DateTimeOffset.UtcNow
         });
         return Task.CompletedTask;
     }
-    UpdatePackage.WriteAtomic(Path.Combine(invocation.AttemptRoot!, "updater", "client-launch-verified.json"), new
+    var status = evidence["clientLaunchStatus"]?.GetValue<string>() ?? evidence["status"]?.GetValue<string>();
+    if (status == "succeeded")
     {
-        format = 1, attemptId = checkpoint.AttemptId, version = invocation.Version,
-        buildId = checkpoint.BuildId, verifiedAt = DateTimeOffset.UtcNow
-    });
+        UpdatePackage.WriteAtomic(Path.Combine(invocation.AttemptRoot!, "updater", "client-launch-verified.json"), new
+        {
+            format = 1, attemptId = checkpoint.AttemptId, version = invocation.Version,
+            buildId = checkpoint.BuildId, manifestSha256 = checkpoint.ManifestSha256,
+            verifiedAt = DateTimeOffset.UtcNow
+        });
+    }
+    else
+    {
+        UpdatePackage.WriteAtomic(ClientLaunchFailurePath(invocation), new
+        {
+            format = 1, attemptId = checkpoint.AttemptId, version = invocation.Version,
+            buildId = checkpoint.BuildId, manifestSha256 = checkpoint.ManifestSha256,
+            installRoot = checkpoint.InstallRoot, dataRoot = checkpoint.DataRoot,
+            attemptRoot = checkpoint.AttemptRoot, status = "failed",
+            error = evidence["error"]?.GetValue<string>() ?? "客户端启动失败。", failedAt = DateTimeOffset.UtcNow
+        });
+    }
     return Task.CompletedTask;
 }
 static MaintenancePlan CreateOfflineFullInstallPlan(UpdateInvocation invocation, Guid healthLeaseId, PayloadManifestIdentity payload, Action<bool> reportMetadataPending)
@@ -978,7 +1013,7 @@ static MaintenancePlan CreateOfflineFullInstallPlan(UpdateInvocation invocation,
                 journal.CurrentStage is "await-initialization" or "commit-application" &&
                 ReadInstallObject(InstallStatePath(invocation))?["phase"]?.GetValue<string>() == "initialization-verified") ||
             (invocation.FinalizeClientLaunch &&
-                journal.CurrentStage is "launch-clients" or "done" && HasClientLaunchReceipt(invocation, checkpoint)));
+                journal.CurrentStage is "launch-clients" or "done" && HasClientLaunchCompletionEvidence(invocation, checkpoint)));
 }
 
 static PayloadManifestIdentity ValidateOfflineFullInstallAttempt(UpdateInvocation invocation, LocalInstallHandoff handoff)

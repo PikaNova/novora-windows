@@ -282,6 +282,10 @@ try {
   $client.attemptId = $attemptId
   $client.version = $Version
   $client.buildId = $handoff.buildId
+  $client.manifestSha256 = $handoff.manifestSha256
+  $client.installRoot = $installPath
+  $client.dataRoot = $dataPath
+  $client.attemptRoot = $attemptPath
   $client.status = $result.status
   $client.exitCode = $code
   Write-InstallTrace ('event=client-launch status={0} target={1} centerWindow={2} trayProcess={3}' -f $client.clientLaunchStatus,$client.clientLaunchTarget,$client.centerWindowObserved,$client.trayProcessObserved)
@@ -290,11 +294,17 @@ try {
   Write-ProtectedHandoffFile (Join-Path $attemptParent 'last-client-launch.json') ($client | ConvertTo-Json -Compress) -Replace
   if ($clientLaunchPending) {
     $requestPath = Join-Path $attemptPath 'updater\client-launch-request.json'
-    if (-not (Test-Path -LiteralPath $requestPath -PathType Leaf)) { throw '缺少客户端启动交接请求，未完成安装终态。' }
-    $request = [IO.File]::ReadAllText($requestPath) | ConvertFrom-Json
-    if ($request.attemptId -ne $attemptId -or $request.version -ne $Version -or $request.buildId -ne $handoff.buildId -or
-        $request.installRoot -ine $installPath -or $request.dataRoot -ine $dataPath -or $request.attemptRoot -ine $attemptPath) {
-      throw '客户端启动交接请求与当前安装不匹配。'
+    if (Test-Path -LiteralPath $requestPath -PathType Leaf) {
+      $request = [IO.File]::ReadAllText($requestPath) | ConvertFrom-Json
+      if ($request.attemptId -ne $attemptId -or $request.version -ne $Version -or $request.buildId -ne $handoff.buildId -or
+          $request.manifestSha256 -ine $handoff.manifestSha256 -or $request.installRoot -ine $installPath -or
+          $request.dataRoot -ine $dataPath -or $request.attemptRoot -ine $attemptPath) {
+        throw '客户端启动交接请求与当前安装不匹配。'
+      }
+    } elseif ($client.clientLaunchStatus -ne 'failed') {
+      throw '缺少客户端启动交接请求，未完成安装终态。'
+    } else {
+      Write-InstallTrace 'event=client-launch-request-missing; finalizer will close the matched failure receipt'
     }
     $finalizerArguments = @('--finalize-client-launch', '--install-root', $installPath, '--data-root', $dataPath,
       '--attempt-dir', $attemptPath, '--version', $Version, '--install-kind', $InstallKind, '--attempt-id', $attemptId)
