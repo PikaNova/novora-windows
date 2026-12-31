@@ -26,13 +26,16 @@ public partial class MainWindow : Window
     private (long Length, DateTime LastWriteUtc)? logStamp;
     private string? initialPassword;
     private readonly DispatcherTimer progressTimer = new() { Interval = TimeSpan.FromMilliseconds(500) };
+    private readonly DispatcherTimer longTaskTimer = new() { Interval = TimeSpan.FromMilliseconds(250) };
     private readonly Stopwatch operationWatch = new();
+    private readonly Stopwatch longTaskWatch = new();
     private readonly Stopwatch itemWatch = new();
     private IProgress<OperationProgress> operationProgress = null!;
     private Func<Task>? retryAction;
     private string retryMessage = "", retryItem = "", activeItem = "";
     private bool progressFailed;
     private int itemTimeout;
+    private bool longTaskActive;
     private bool initializedAndReady;
     private bool inspectionPassed;
     private bool webViewReady;
@@ -62,6 +65,8 @@ public partial class MainWindow : Window
         operationState.Item = progress.Item;
         operationState.Indeterminate = progress.Total is null or <= 0;
         operationState.Progress = progress.Total is > 0 ? Math.Clamp(progress.Current / progress.Total.Value, 0, 1) : 0;
+        var detail = string.IsNullOrWhiteSpace(progress.Message) ? progress.Status : progress.Message;
+        UpdateLongTask(progress.Item, detail, progress.TimeoutSeconds > 0 ? progress.TimeoutSeconds : null, operationState.Indeterminate ? null : operationState.Progress);
         UpdateProgressClock();
     }
 
@@ -70,6 +75,58 @@ public partial class MainWindow : Window
         if (busy) operationState.Detail = $"本项已等待 {(int)itemWatch.Elapsed.TotalSeconds} 秒 · 总计 {(int)operationWatch.Elapsed.TotalSeconds} 秒" +
             (itemTimeout > 0 ? $" · 本项检查上限 {itemTimeout} 秒" : " · 请等待操作结束");
         else if (inspecting) operationState.Detail = "正在读取 Windows 实际状态 · 检查上限 45 秒";
+    }
+
+    private void BeginLongTask(string phase, string detail, int? timeoutSeconds = null)
+    {
+        longTaskActive = true;
+        longTaskWatch.Restart();
+        LongTaskPhaseText.Text = phase;
+        LongTaskDetailText.Text = detail;
+        LongTaskProgressBar.IsIndeterminate = true;
+        UpdateLongTaskClock(timeoutSeconds);
+        LongTaskOverlay.Visibility = Visibility.Visible;
+        longTaskTimer.Start();
+    }
+
+    private void UpdateLongTask(string phase, string detail, int? timeoutSeconds = null, double? progress = null)
+    {
+        if (!longTaskActive) return;
+        LongTaskPhaseText.Text = phase;
+        LongTaskDetailText.Text = detail;
+        if (progress is { } value)
+        {
+            LongTaskProgressBar.IsIndeterminate = false;
+            LongTaskProgressBar.Value = Math.Clamp(value * 100, 0, 100);
+        }
+        UpdateLongTaskClock(timeoutSeconds);
+    }
+
+    private void UpdateLongTaskClock(int? timeoutSeconds = null)
+    {
+        if (!longTaskActive) return;
+        var text = $"已等待 {(int)longTaskWatch.Elapsed.TotalSeconds} 秒";
+        if (timeoutSeconds is > 0) text += $" · 检查上限 {timeoutSeconds} 秒";
+        LongTaskElapsedText.Text = text;
+    }
+
+    private void EndLongTask()
+    {
+        longTaskActive = false;
+        longTaskTimer.Stop();
+        LongTaskOverlay.Visibility = Visibility.Collapsed;
+    }
+
+    private void ReportLongTaskProgress(OperationProgress progress)
+    {
+        var detail = string.IsNullOrWhiteSpace(progress.Message) ? progress.Status : progress.Message;
+        var fraction = progress.Total is > 0 ? (double)progress.Current / progress.Total.Value : (double?)null;
+        UpdateLongTask(progress.Item, detail, progress.TimeoutSeconds > 0 ? progress.TimeoutSeconds : null, fraction);
+        if (inspecting)
+        {
+            settingsState.InspectionSummary = $"{detail} · 已等待 {progress.ElapsedSeconds} 秒";
+            PublishOverviewState();
+        }
     }
 
     private void UpdatePassiveProgress()
@@ -106,6 +163,7 @@ public partial class MainWindow : Window
         updates.WebStateChanged += (_, _) => PublishOverviewState();
         updates.HostService = new UpdateHostService(CanInstallUpdateAsync);
         progressTimer.Tick += (_, _) => UpdateProgressClock();
+        longTaskTimer.Tick += (_, _) => UpdateLongTaskClock();
         Loaded += async (_, _) => { updates.Start(); ClampToWorkArea(); await InitializeOverviewWebViewAsync(); await LoadSettingsAsync(); ShowPage(page); await RefreshAsync(); timer.Start(); };
         timer.Tick += async (_, _) => { if (IsVisible && WindowState != WindowState.Minimized && !busy && !UpdateSessionController.OperationRunning) { Theme.Apply(Theme.SystemPrefersDark()); await RefreshAsync(); } };
         searchTimer.Tick += (_, _) => { searchTimer.Stop(); FilterLogs(); };
@@ -113,7 +171,7 @@ public partial class MainWindow : Window
         Closing += (_, e) => { if (busy && !((App)Application.Current).ApplicationUpdateExitRequested) { e.Cancel = true; SetMessage("操作正在执行，请等待结果后关闭。"); } };
         Closed += (_, _) =>
         {
-            timer.Stop(); searchTimer.Stop(); progressTimer.Stop();
+            timer.Stop(); searchTimer.Stop(); progressTimer.Stop(); longTaskTimer.Stop();
             updates.Dispose();
             lifetime.Cancel();
         };
@@ -525,6 +583,7 @@ public partial class MainWindow : Window
         if (UpdateSessionController.OperationRunning) { SetMessage("软件更新正在执行，请等待更新结束。"); return; }
         if (busy || inspecting) { SetMessage("请等待当前操作或系统检查完成。"); return; }
         busy = true;
+        BeginLongTask(item, "正在执行操作…");
         operationState.Busy = true;
         operationState.Item = item;
         operationState.Detail = "";
@@ -566,8 +625,10 @@ public partial class MainWindow : Window
         }
         finally
         {
-            progressTimer.Stop(); busy = false; operationState.Busy = false;
+            progressTimer.Stop();
+            busy = false; operationState.Busy = false;
             await RefreshAsync();
+            EndLongTask();
             UpdatePassiveProgress();
             PublishOverviewState();
         }
@@ -611,6 +672,7 @@ public partial class MainWindow : Window
     {
         if (loadingAbout) return;
         loadingAbout = true;
+        BeginLongTask("正在读取版本与系统信息", "正在读取 Windows、运行库和安装版本…");
         aboutStatus = "正在读取版本与系统信息…";
         try
         {
@@ -621,7 +683,7 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException) { }
         catch (Exception exception) { aboutStatus = "读取部分信息失败：" + exception.Message; }
-        finally { loadingAbout = false; }
+        finally { loadingAbout = false; EndLongTask(); }
     }
 
     private async Task InspectWindowsAsync(bool readBack)
@@ -630,6 +692,7 @@ public partial class MainWindow : Window
         if (UpdateSessionController.OperationRunning) { SetMessage("软件更新正在执行，请等待更新结束。"); return; }
         if (inspecting || busy || lifetime.IsCancellationRequested) return;
         inspecting = true;
+        BeginLongTask("正在检查 Windows 环境", "正在启动系统检查脚本…", 45);
         inspectionPassed = false;
         inspectionItems = Array.Empty<InspectionItem>();
         settingsState.InspectionCount = "";
@@ -639,9 +702,10 @@ public partial class MainWindow : Window
             settingsState.Reset();
         }
         settingsState.InspectionSummary = "正在检查运行文件、服务与系统配置，最多等待 45 秒…";
+        PublishOverviewState();
         try
         {
-            var state = await WindowsManagement.InspectAsync(lifetime.Token);
+            var state = await WindowsManagement.InspectAsync(lifetime.Token, new Progress<OperationProgress>(ReportLongTaskProgress));
             if (lifetime.IsCancellationRequested || currentPage != "setup") return;
             var inspection = InspectionResult.From(state);
             inspectionItems = inspection.Items.OrderBy(Severity).ToList();
@@ -670,7 +734,13 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException) { }
         catch (Exception exception) { settingsState.InspectionSummary = "检查未完成：" + exception.Message + " 请点击重新检查系统。"; }
-        finally { inspecting = false; UpdatePassiveProgress(); }
+        finally
+        {
+            inspecting = false;
+            EndLongTask();
+            UpdatePassiveProgress();
+            PublishOverviewState();
+        }
     }
 
     private static bool? StartMode(JsonElement state, string service) => state.GetProperty(service).GetProperty("startMode").GetString() switch { "Auto" => true, "Manual" or "Disabled" => false, _ => null };

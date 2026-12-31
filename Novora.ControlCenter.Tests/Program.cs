@@ -19,18 +19,23 @@ try
     Directory.CreateDirectory(Path.Combine(activeDirectory, "tray"));
     File.WriteAllText(Path.Combine(activeDirectory, "tray", "NovoraTray.exe"), "fixture");
     File.WriteAllText(Path.Combine(activeRoot, "active-version.json"), "{\"version\":\"2.8.4\",\"directory\":\"versions/2.8.4-build\"}");
-    Check(Runtime.ResolveActiveExecutable(activeRoot, Path.Combine("tray", "NovoraTray.exe")) == Path.Combine(activeDirectory, "tray", "NovoraTray.exe"), "Stable install root resolves tray in active version");
+    Directory.CreateDirectory(Path.Combine(activeRoot, "tray"));
+    File.WriteAllText(Path.Combine(activeRoot, "NovoraLauncher.exe"), "installed launcher");
+    File.WriteAllText(Path.Combine(activeRoot, "tray", "NovoraTray.exe"), "installed tray");
+    Check(Runtime.ResolveClientExecutable(activeRoot, "NovoraLauncher.exe") == Path.Combine(activeRoot, "NovoraLauncher.exe"), "Versioned application uses the installed root control center");
+    Check(Runtime.ResolveClientExecutable(activeRoot, Path.Combine("tray", "NovoraTray.exe")) == Path.Combine(activeRoot, "tray", "NovoraTray.exe"), "Versioned application uses the installed root tray");
+    File.Delete(Path.Combine(activeRoot, "tray", "NovoraTray.exe"));
+    try { Runtime.ResolveClientExecutable(activeRoot, Path.Combine("tray", "NovoraTray.exe")); throw new Exception("Missing installed tray accepted"); }
+    catch (FileNotFoundException) { Check(true, "Missing installed client is rejected even if a version directory contains a client"); }
     var flatRoot = Path.Combine(versionRoot, "flat");
     Directory.CreateDirectory(Path.Combine(flatRoot, "tray"));
     File.WriteAllText(Path.Combine(flatRoot, "tray", "NovoraTray.exe"), "fixture");
     File.WriteAllText(Path.Combine(flatRoot, "active-version.json"), "{\"version\":\"2.8.3\",\"directory\":\".\"}");
-    Check(Runtime.ResolveActiveExecutable(flatRoot, Path.Combine("tray", "NovoraTray.exe")) == Path.Combine(flatRoot, "tray", "NovoraTray.exe"), "Legacy flat pointer resolves root tray");
-    File.WriteAllText(Path.Combine(activeRoot, "active-version.json"), "{\"directory\":\"../outside\"}");
-    try { Runtime.ResolveActiveExecutable(activeRoot, Path.Combine("tray", "NovoraTray.exe")); throw new Exception("Traversal pointer accepted"); }
-    catch (InvalidDataException) { Check(true, "Traversal active directory rejected"); }
-    File.WriteAllText(Path.Combine(activeRoot, "active-version.json"), "{\"directory\":\"versions/2.8.4-build\"}");
-    try { Runtime.ResolveActiveExecutable(activeRoot, "tray/missing.exe"); throw new Exception("Missing executable accepted"); }
-    catch (FileNotFoundException) { Check(true, "Missing active executable rejected"); }
+    Check(Runtime.ResolveClientExecutable(flatRoot, Path.Combine("tray", "NovoraTray.exe")) == Path.Combine(flatRoot, "tray", "NovoraTray.exe"), "Legacy flat install resolves root tray");
+    try { Runtime.ResolveClientExecutable(activeRoot, "../outside.exe"); throw new Exception("Traversal client accepted"); }
+    catch (InvalidDataException) { Check(true, "Client path cannot escape install root"); }
+    try { Runtime.ResolveClientExecutable(activeRoot, "tray/missing.exe"); throw new Exception("Missing executable accepted"); }
+    catch (FileNotFoundException) { Check(true, "Missing installed executable rejected"); }
 }
 finally { if (Directory.Exists(versionRoot)) Directory.Delete(versionRoot, true); }
 Check(Runtime.ParsePort(new[] { "DATABASE_URL=private", "PORT='3111'" }) == 3111, "Configured port");

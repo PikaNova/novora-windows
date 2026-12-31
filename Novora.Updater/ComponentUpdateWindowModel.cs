@@ -1,4 +1,4 @@
-using System.Collections.ObjectModel;
+﻿using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 
@@ -126,6 +126,7 @@ public sealed class ComponentUpdateWindowState
 
 public sealed class ComponentUpdateWindowModel : INotifyPropertyChanged
 {
+    public OperationProgressDetails Details { get; } = new();
     private UpdateChannel channel;
     private ComponentUpdateRowModel? selectedComponent;
     private ComponentUpdateWindowState state = new();

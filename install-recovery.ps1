@@ -32,6 +32,14 @@ function Copy-NovoraProgramRootSnapshot([string]$Source, [string]$Destination, [
   $destinationRoot = [IO.Path]::GetFullPath($Destination).TrimEnd('\')
   if ($sourceRoot.Equals($destinationRoot, [StringComparison]::OrdinalIgnoreCase)) { throw '程序快照目录不能与安装目录相同。' }
   New-Item -ItemType Directory -Force -Path $destinationRoot | Out-Null
+  $copied = @{ Files = 0; Bytes = [Int64]0; Watch = [Diagnostics.Stopwatch]::StartNew() }
+  $reportCopy = {
+    if (-not $_.PSIsContainer) { $copied.Files++; $copied.Bytes += $_.Length }
+    if ($copied.Watch.ElapsedMilliseconds -ge 350) {
+      Write-NovoraProgress -Stage snapshot -Item '创建程序回退快照' -FilesCurrent $copied.Files -BytesCurrent $copied.Bytes
+      $copied.Watch.Restart()
+    }
+  }
   foreach ($entry in Get-ChildItem -LiteralPath $sourceRoot -Force) {
     if ($entry.Name -in @('.novora-staging', 'versions')) { continue }
     if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "程序目录包含链接，无法创建完整回退快照：$($entry.FullName)" }
@@ -44,12 +52,13 @@ function Copy-NovoraProgramRootSnapshot([string]$Source, [string]$Destination, [
       foreach ($runtimeEntry in Get-ChildItem -LiteralPath $entry.FullName -Force) {
         if ($runtimeEntry.Name -ieq 'postgres') { continue }
         if (($runtimeEntry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "程序目录包含链接，无法创建完整回退快照：$($runtimeEntry.FullName)" }
-        Copy-Item -LiteralPath $runtimeEntry.FullName -Destination (Join-Path $runtimeDestination $runtimeEntry.Name) -Recurse -Force
+        Copy-Item -LiteralPath $runtimeEntry.FullName -Destination (Join-Path $runtimeDestination $runtimeEntry.Name) -Recurse -Force -PassThru | ForEach-Object $reportCopy
       }
       continue
     }
-    Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $destinationRoot $entry.Name) -Recurse -Force
+    Copy-Item -LiteralPath $entry.FullName -Destination (Join-Path $destinationRoot $entry.Name) -Recurse -Force -PassThru | ForEach-Object $reportCopy
   }
+  Write-NovoraProgress -Stage snapshot -Item '程序回退快照已创建' -Status succeeded -FilesCurrent $copied.Files -BytesCurrent $copied.Bytes
 }
 
 function Clear-NovoraProgramRoot([string]$Root, [switch]$PreservePostgres) {

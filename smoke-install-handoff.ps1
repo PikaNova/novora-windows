@@ -156,8 +156,8 @@ $clientProbe = $launchAst.Find({
   $Version = '2.8.6'
   $build = '0123456789ab'
   $activeDir = "versions/$Version-$build"
-  $activeCenter = Join-Path $install "$activeDir/NovoraLauncher.exe"
-  $activeTray = Join-Path $install "$activeDir/tray/NovoraTray.exe"
+  $activeCenter = Join-Path $install 'NovoraLauncher.exe'
+  $activeTray = Join-Path $install 'tray/NovoraTray.exe'
   New-Item -ItemType Directory -Path (Split-Path -Parent $activeTray) -Force | Out-Null
   [IO.File]::WriteAllText($activeCenter, '')
   [IO.File]::WriteAllText($activeTray, '')
@@ -173,13 +173,13 @@ $clientProbe = $launchAst.Find({
   }
   function Test-DesktopClient([string]$Target, [int]$SessionId, [switch]$RequireWindow) {
     if ($SessionId -ne 1) { throw 'Wrong desktop session.' }
-    if ($Target -ieq [IO.Path]::GetFullPath($activeCenter) -and $RequireWindow) { return $true }
-    if ($Target -ieq [IO.Path]::GetFullPath($activeTray) -and -not $RequireWindow) { return $true }
+    if ([IO.Path]::GetFullPath($Target) -ieq [IO.Path]::GetFullPath($activeCenter) -and $RequireWindow) { return $true }
+    if ([IO.Path]::GetFullPath($Target) -ieq [IO.Path]::GetFullPath($activeTray) -and -not $RequireWindow) { return $true }
     throw 'Observed the wrong process or used the wrong window predicate.'
   }
   $launch = Start-PostInstallClients $install $attempt $build $false
   Assert ($launch.clientLaunchStatus -eq 'succeeded' -and $launch.centerWindowObserved -and $launch.trayProcessObserved -and
-    (($requests -join ',') -eq 'NovoraTray.exe:,NovoraLauncher.exe:--overview')) 'committed upgrade requests and observes the active control center and tray'
+    (($requests -join ',') -eq 'NovoraTray.exe:,NovoraLauncher.exe:--overview')) 'committed upgrade requests and observes the installed root control center and tray'
   $requests.Clear()
   $launch = Start-PostInstallClients $install $attempt $build $true
   Assert ($launch.clientLaunchStatus -eq 'succeeded' -and $launch.centerWindowObserved -and -not $launch.trayProcessObserved -and

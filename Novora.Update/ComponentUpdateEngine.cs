@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 
 namespace Novora.Update;
 
@@ -382,7 +382,19 @@ public sealed class ComponentUpdateEngine(
         return transaction;
     }
 
-    private void WriteJournal(ComponentUpdateTransaction transaction) => UpdatePackage.WriteAtomic(JournalPath, transaction);
+    private void WriteJournal(ComponentUpdateTransaction transaction)
+    {
+        UpdatePackage.WriteAtomic(JournalPath, transaction);
+        var label = transaction.Phase switch
+        {
+            "prepared" => "准备 Web/API 组件部署", "staging" => "解压组件载荷", "deploying" => "部署组件版本目录",
+            "database-backup-complete" => "数据库保护备份已完成", "migration-running" => "执行数据库迁移",
+            "migration-complete" => "数据库迁移已完成", "switching" => "切换活动组件版本",
+            "succeeded" => "组件事务已提交", "rolling-back" => "恢复原组件版本", "rolled-back" => "组件已回滚",
+            "repair-required" => "组件恢复未完成", _ => "组件事务：" + transaction.Phase
+        };
+        progress?.Report(new(label, PhaseId: transaction.Phase));
+    }
     private string Relative(string path) => Path.GetRelativePath(installRoot, path).Replace('\\', '/');
 
     private string ResolveRelative(string relative)

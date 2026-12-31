@@ -21,6 +21,13 @@ static async Task Reject(Func<Task> action, string name)
 }
 static Task Sync(Action action) { action(); return Task.CompletedTask; }
 
+if (args is ["--operation-progress"])
+{
+    await OperationProgressFixtures.RunAsync();
+    return;
+}
+await OperationProgressFixtures.RunAsync();
+
 if (args is ["--component-targets"])
 {
     await ComponentTargetFixtures.TestAsync();
@@ -217,6 +224,26 @@ var statusOptions = new FullInstallWindowOptions(Path.Combine(installContractAtt
 var pendingStatus = FullInstallProgressReader.ReadResult(statusOptions)!;
 Check(pendingStatus.IsTerminal && !pendingStatus.IsSuccess && !pendingStatus.IsFailure && pendingStatus.ResultText!.Contains("初始化向导"),
     "Full-install UI distinguishes awaiting initialization from both success and failure");
+foreach (var pausedStatus in new[] { "awaiting-initialization", "awaiting-client-launch" })
+{
+    OfflineInstallResult.Write(fullInstallInvocation, "full-install", false, pausedStatus, "verified");
+    var receiptPath = Path.Combine(installContractAttempt, "updater", "result.json");
+    using var receipt = JsonDocument.Parse(File.ReadAllBytes(receiptPath));
+    Check(receipt.RootElement.GetProperty("ok").GetBoolean() == false &&
+        receipt.RootElement.GetProperty("exitCode").GetInt32() == 10 &&
+        receipt.RootElement.GetProperty("status").GetString() == pausedStatus &&
+        receipt.RootElement.GetProperty("attemptId").GetString() == fullInstallAttemptId,
+        "Production receipt preserves exit code 10 and pending status: " + pausedStatus);
+    var snapshot = FullInstallProgressReader.ReadResult(statusOptions with { ResultPath = receiptPath })!;
+    Check(snapshot.IsTerminal && !snapshot.IsSuccess && !snapshot.IsFailure,
+        "Production paused receipt is neither success nor failure in UI: " + pausedStatus);
+}
+OfflineInstallResult.Write(fullInstallInvocation, "full-install", false, "succeeded", "verified");
+using (var committedReceipt = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(installContractAttempt, "updater", "result.json"))))
+    Check(committedReceipt.RootElement.GetProperty("ok").GetBoolean() &&
+        committedReceipt.RootElement.GetProperty("exitCode").GetInt32() == 0 &&
+        committedReceipt.RootElement.GetProperty("healthStatus").GetString() == "verified",
+        "Committed production receipt remains successful after client launch finalization");
 var manifestRoot = Path.Combine(Path.GetTempPath(), "novora-payload-manifest-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(Path.Combine(manifestRoot, "updater"));
 var manifestPayload = new Dictionary<string, byte[]> { ["payload-files.json"] = System.Text.Encoding.UTF8.GetBytes("[\"payload-files.json\",\"package.json\"]"), ["package.json"] = System.Text.Encoding.UTF8.GetBytes("{\"version\":\"2.8.6\"}") };
@@ -240,6 +267,26 @@ using (var releaseKey = RSA.Create(2048))
 var verifiedPayload = PayloadManifest.Validate(manifestRoot, manifestPayload.Keys.ToArray(), "2.8.6")!;
 Check(verifiedPayload.BuildId == "aaaaaaaaaaaa" && verifiedPayload.ManifestSha256.Length == 64,
     "Offline full-install authenticates payload contents before returning the application and full manifest identities");
+// The worker revalidates after confirm and when resuming/finalizing the same attempt.
+// These files are transaction output, not release payload.
+foreach (var runtimeFile in new[]
+{
+    "confirmation.json", "package-verification.json", "client-launch-request.json",
+    "client-launch-failed.json", "client-launch-verified.json"
+})
+{
+    UpdatePackage.WriteAtomic(Path.Combine(manifestRoot, "updater", runtimeFile), new
+    {
+        format = 1, attemptId = fullInstallAttemptId, version = "2.8.6",
+        buildId = verifiedPayload.BuildId, manifestSha256 = verifiedPayload.ManifestSha256
+    });
+    Check(PayloadManifest.Validate(manifestRoot, manifestPayload.Keys.ToArray(), "2.8.6") == verifiedPayload,
+        "Offline full-install revalidation accepts transaction output without changing payload identity: " + runtimeFile);
+}
+File.WriteAllText(Path.Combine(manifestRoot, "updater", "unlisted.json"), "{}");
+await Reject(() => Sync(() => PayloadManifest.Validate(manifestRoot, manifestPayload.Keys.ToArray())),
+    "Offline full-install still rejects unlisted updater files alongside allowed transaction output");
+File.Delete(Path.Combine(manifestRoot, "updater", "unlisted.json"));
 File.AppendAllText(Path.Combine(manifestRoot, "package.json"), " ");
 await Reject(() => Sync(() => PayloadManifest.Validate(manifestRoot, manifestPayload.Keys.ToArray())), "Offline full-install payload corruption is rejected by SHA256");
 File.WriteAllBytes(Path.Combine(manifestRoot, "package.json"), manifestPayload["package.json"]);

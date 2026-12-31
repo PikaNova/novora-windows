@@ -1,4 +1,4 @@
-using System.Net.Http.Headers;
+﻿using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -221,7 +221,7 @@ public sealed class UpdateClient : IDisposable
         if (File.Exists(destination))
         {
             progress.Report(new("正在校验已下载的" + label));
-            try { await verify(destination); progress.Report(new("下载缓存完整性校验通过", size, size)); return; }
+            try { await verify(destination); progress.Report(new("下载缓存完整性校验通过", size, size, PhaseId: "download-verified", Unit: "bytes")); return; }
             catch (InvalidDataException) { File.Delete(destination); }
         }
         var ordered = await OrderSourcesAsync(sources, size, label, progress, token);
@@ -295,12 +295,12 @@ public sealed class UpdateClient : IDisposable
         if (offset > size) { File.Delete(partial); offset = 0; }
         if (offset == size)
         {
-            progress.Report(new("正在校验已下载的" + label, offset, size, Source: source.Name));
+            progress.Report(new("正在校验已下载的" + label, offset, size, Source: source.Name, PhaseId: "downloading", Unit: "bytes"));
             try
             {
                 await verify(partial);
                 File.Move(partial, destination, true);
-                progress.Report(new("下载缓存完整性校验通过", size, size, Source: source.Name));
+                progress.Report(new("下载缓存完整性校验通过", size, size, Source: source.Name, PhaseId: "downloading", Unit: "bytes"));
                 return;
             }
             catch (InvalidDataException) { File.Delete(partial); offset = 0; }
@@ -326,7 +326,7 @@ public sealed class UpdateClient : IDisposable
                 var current = offset;
                 int count;
                 var report = System.Diagnostics.Stopwatch.StartNew();
-                progress.Report(new($"正在从 {source.Name} 下载{label}", current, size, Source: source.Name));
+                progress.Report(new($"正在从 {source.Name} 下载{label}", current, size, Source: source.Name, PhaseId: "downloading", Unit: "bytes"));
                 var started = System.Diagnostics.Stopwatch.StartNew();
                 while ((count = await input.ReadAsync(buffer, token)) > 0)
                 {
@@ -336,15 +336,15 @@ public sealed class UpdateClient : IDisposable
                     if (report.ElapsedMilliseconds >= 200)
                     {
                         var speed = (long)(Math.Max(0, current - offset) / Math.Max(0.001, started.Elapsed.TotalSeconds));
-                        progress.Report(new($"正在从 {source.Name} 下载{label}", current, size, Source: source.Name, BytesPerSecond: speed));
+                        progress.Report(new($"正在从 {source.Name} 下载{label}", current, size, Source: source.Name, BytesPerSecond: speed, PhaseId: "downloading", Unit: "bytes"));
                         report.Restart();
                     }
                 }
                 if (current != size) throw new IOException("下载连接提前结束，已保留进度，可继续下载。");
                 progress.Report(new($"正在从 {source.Name} 下载{label}", current, size, Source: source.Name,
-                    BytesPerSecond: (long)(Math.Max(0, current - offset) / Math.Max(0.001, started.Elapsed.TotalSeconds))));
+                    BytesPerSecond: (long)(Math.Max(0, current - offset) / Math.Max(0.001, started.Elapsed.TotalSeconds)), PhaseId: "downloading", Unit: "bytes"));
             }
-            progress.Report(new("正在校验" + label, size, size, Source: source.Name));
+            progress.Report(new("正在校验" + label, size, size, Source: source.Name, PhaseId: "downloading", Unit: "bytes"));
             await verify(partial);
             File.Move(partial, destination, true);
         }

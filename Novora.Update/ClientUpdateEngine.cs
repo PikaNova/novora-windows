@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 
 namespace Novora.Update;
 
@@ -58,7 +58,7 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
             }
             WriteState("switching", manifest.Version, current, "正在替换客户端文件", backup, parsedAttempt.ToString(),
                 files.Select(x => x.Relative).ToArray(), files.Where(x => x.Existed).Select(x => x.Relative).ToArray());
-            progress?.Report(new("正在替换客户端文件", 0, files.Count));
+            progress?.Report(new("正在替换客户端文件", 0, files.Count, PhaseId: "replacing", Unit: "files"));
             for (var index = 0; index < files.Count; index++)
             {
                 var (relative, target, _) = files[index];
@@ -68,7 +68,7 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
                 var temp = target + ".update-" + Guid.NewGuid().ToString("N");
                 File.Copy(file, temp, true);
                 File.Move(temp, target, true);
-                progress?.Report(new("正在替换客户端文件", index + 1, files.Count));
+                progress?.Report(new("正在替换客户端文件", index + 1, files.Count, PhaseId: "replacing", Unit: "files"));
             }
             if (UpdatePackage.ReadClientVersion(launcher) != manifest.Version)
                 throw new InvalidDataException("替换后的客户端版本与目标版本不一致。");

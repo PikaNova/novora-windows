@@ -272,6 +272,8 @@ try {
   }
   $receipt = $report | ConvertTo-Json -Depth 8 -Compress
   Write-NovoraAtomicUtf8File -Path $reportPath -Content $receipt -Exact
+  if ($report.status -in @('no-op', 'already-applied')) { Write-NovoraProgress -Stage migration -Item '无需执行新的数据库迁移' -Status skipped }
+  else { Write-NovoraProgress -Stage migration -Item '数据库迁移已完成' -Status succeeded }
   Write-Output $receipt
 } catch {
   $report.status = 'failed'

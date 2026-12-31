@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace Novora.Update;
@@ -126,7 +126,7 @@ public sealed class UpdateEngine(string root, IUpdatePlatform platform, IProgres
                 var current = stage == "succeeded" ? manifest.Version : previous.Version;
                 telemetry?.Queue(stage, current, manifest.Version, stage is "failed" or "rolled-back" ? "INSTALL_FAILED" : null, attemptId, updateSource);
             }
-            progress?.Report(new(detail));
+            progress?.Report(new(detail, PhaseId: phase));
         }
         var stopping = false;
         var createdVersion = false;
@@ -253,7 +253,7 @@ public sealed class UpdateEngine(string root, IUpdatePlatform platform, IProgres
                 FastPreviousFiles: previousManagedFiles.Length == 0 ? null : previousManagedFiles);
             UpdatePackage.WriteAtomic(StatePath, state);
             if (phase is "succeeded" or "failed" or "rolled-back" or "repair-required") RecordHistory(state);
-            progress?.Report(new(detail, AttemptId: attemptId));
+            progress?.Report(new(detail, AttemptId: attemptId, PhaseId: phase));
         }
 
         try
@@ -296,7 +296,7 @@ public sealed class UpdateEngine(string root, IUpdatePlatform platform, IProgres
                 EnsureWithinRoot(stalePath, root);
                 if (File.Exists(stalePath)) File.Delete(stalePath);
             }
-            ReplaceManagedFiles(managedFiles, application);
+            ReplaceManagedFiles(managedFiles, application, progress);
             if (manifest.Migrations is { Length: > 0 })
             {
                 State("migrating", "正在执行清单声明的向后兼容数据库迁移");
@@ -392,15 +392,18 @@ public sealed class UpdateEngine(string root, IUpdatePlatform platform, IProgres
             throw new IOException("应用磁盘空间不足以暂存更新并保留旧应用文件快照。");
     }
 
-    private void ReplaceManagedFiles(IEnumerable<string> files, string applicationRoot)
+    private void ReplaceManagedFiles(IEnumerable<string> files, string applicationRoot, IProgress<UpdateProgress>? progress)
     {
-        foreach (var relative in files)
+        var inventory = files.ToArray();
+        var completed = 0;
+        foreach (var relative in inventory)
         {
             var source = Path.GetFullPath(Path.Combine(applicationRoot, relative));
             var target = Path.GetFullPath(Path.Combine(root, relative));
             EnsureWithinRoot(source, applicationRoot); EnsureWithinRoot(target, root);
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             File.Copy(source, target, true);
+            progress?.Report(new("部署应用：" + relative, ++completed, inventory.Length, PhaseId: "replacing", Unit: "files"));
         }
     }
 

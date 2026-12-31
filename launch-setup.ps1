@@ -110,10 +110,30 @@ function Write-LocalInstallHandoff {
     manifestSha256 = $hash
     confirmedAt = [DateTimeOffset]::UtcNow.ToString('o')
     confirmationMode = if ($Silent) { 'silent' } else { 'interactive' }
+    confirmationSource = if ($Silent) { 'silent-policy' } else { 'setup-install-action' }
   }
   # Publish a complete record with its final ACL, without replacing a prior handoff.
   Write-ProtectedHandoffFile (Join-Path $BundlePath 'install-handoff.json') ($record | ConvertTo-Json -Compress)
   return $record
+}
+
+function Read-InstallResult([string]$AttemptPath, [string]$AttemptId, [int]$Code) {
+  $result = [IO.File]::ReadAllText((Join-Path $AttemptPath 'updater\result.json')) | ConvertFrom-Json
+  if ($result.attemptId -ne $AttemptId -or $result.version -ne $Version) {
+    throw '安装程序退出后未找到匹配的本次安装回执，暂存与恢复材料已保留。'
+  }
+  if ($Code -eq 10) {
+    if ($result.ok -isnot [bool] -or $result.ok -or $result.exitCode -ne 10) {
+      throw '安装程序的暂停回执与实际退出状态不一致。'
+    }
+    if ($result.status -cnotin @('awaiting-initialization', 'awaiting-client-launch')) {
+      throw '安装程序的暂停回执状态无效。'
+    }
+  } elseif ($Code -ne 0 -or $result.ok -isnot [bool] -or -not $result.ok -or
+      ($Mode -ne 'Repair' -and ($result.status -cnotin @('succeeded', 'metadata-pending', 'client-launch-failed') -or $result.exitCode -ne 0))) {
+    throw '安装程序退出后未找到有效的提交回执，暂存与恢复材料已保留。'
+  }
+  return $result
 }
 
 function Start-DesktopClient([string]$Target, [string]$Arguments, [string]$Link) {
@@ -154,11 +174,11 @@ function Start-PostInstallClients {
       ([string]$active.directory).Replace('\', '/') -cne $relative) {
     throw '活动版本不匹配，未自动启动客户端。'
   }
-  $versionPath = [IO.Path]::GetFullPath((Join-Path $InstallPath $relative))
-  $center = Join-Path $versionPath 'NovoraLauncher.exe'
-  $tray = Join-Path $versionPath 'tray\NovoraTray.exe'
+  # Desktop components are deployed and independently updated at the stable root.
+  $center = Join-Path $InstallPath 'NovoraLauncher.exe'
+  $tray = Join-Path $InstallPath 'tray\NovoraTray.exe'
   if (-not [IO.File]::Exists($center) -or (-not $AwaitingInitialization -and -not [IO.File]::Exists($tray))) {
-    throw '活动版本缺少客户端可执行文件。'
+    throw '安装目录缺少客户端可执行文件。'
   }
   # Put shell links outside the payload tree; initialization can revalidate it
   # while Setup is still confirming that the wizard opened.
@@ -249,35 +269,22 @@ try {
     }
     throw "完整安装事务失败（退出码 $code）。暂存与恢复材料已保留；请查看 ProgramData\Novora\logs 后重试。"
   }
-  $result = [IO.File]::ReadAllText((Join-Path $attemptPath 'updater\result.json')) | ConvertFrom-Json
-  if ($result.attemptId -ne $attemptId -or $result.version -ne $Version) {
-    throw '安装程序退出后未找到匹配的本次安装回执，暂存与恢复材料已保留。'
-  }
-  $clientLaunchPending = $false
-  if ($code -eq 10) {
-    if ($result.ok -isnot [bool] -or $result.exitCode -ne 10) {
-      throw '安装程序的暂停回执与实际退出状态不一致。'
-    }
-    if ($result.status -ceq 'awaiting-initialization') {
-      Write-InstallTrace 'event=awaiting-initialization; application commit not yet confirmed'
-    } elseif ($result.status -ceq 'awaiting-client-launch') {
-      $clientLaunchPending = $true
-      Write-InstallTrace 'event=awaiting-client-launch; setup owns the desktop-session launch handoff'
-    } else {
-      throw '安装程序的暂停回执状态无效。'
-    }
-  } elseif ($result.ok -isnot [bool] -or -not $result.ok -or
-      ($Mode -ne 'Repair' -and ($result.status -cnotin @('succeeded', 'metadata-pending') -or $result.exitCode -ne 0))) {
-    throw '安装程序退出后未找到有效的提交回执，暂存与恢复材料已保留。'
+  $result = Read-InstallResult $attemptPath $attemptId $code
+  $awaitingInitialization = $code -eq 10 -and $result.status -ceq 'awaiting-initialization'
+  $clientLaunchPending = $code -eq 10 -and $result.status -ceq 'awaiting-client-launch'
+  if ($awaitingInitialization) {
+    Write-InstallTrace 'event=awaiting-initialization; application commit not yet confirmed'
+  } elseif ($clientLaunchPending) {
+    Write-InstallTrace 'event=awaiting-client-launch; setup owns the desktop-session launch handoff'
   }
   $handoffCompletedCode = $code
   if ($Silent -or $Mode -eq 'Repair') { exit $handoffCompletedCode }
   $script:InstallPhase = 'start-ui'
   try {
-    $client = Start-PostInstallClients $installPath $attemptPath $handoff.buildId ($code -eq 10 -and $result.status -ceq 'awaiting-initialization')
+    $client = Start-PostInstallClients $installPath $attemptPath $handoff.buildId $awaitingInitialization
   } catch {
     Write-InstallTrace ('event=client-launch-error error={0}' -f $_.Exception.Message)
-    $client = [ordered]@{ clientLaunchStatus = 'failed'; clientLaunchTarget = if ($code -eq 10) { 'initialization-wizard' } else { 'control-center-and-tray' } }
+    $client = [ordered]@{ clientLaunchStatus = 'failed'; clientLaunchTarget = if ($awaitingInitialization) { 'initialization-wizard' } else { 'control-center-and-tray' } }
   }
   $client.attemptId = $attemptId
   $client.version = $Version
@@ -313,12 +320,12 @@ try {
     try { $finalizer.WaitForExit(); $finalizerCode = $finalizer.ExitCode }
     finally { $finalizer.Dispose() }
     if ($finalizerCode -ne 0) { throw "客户端启动回执未能提交安装终态（退出码 $finalizerCode）。" }
-    $result = [IO.File]::ReadAllText((Join-Path $attemptPath 'updater\result.json')) | ConvertFrom-Json
+    $result = Read-InstallResult $attemptPath $attemptId $finalizerCode
     $handoffCompletedCode = $finalizerCode
     Write-InstallTrace ('event=client-launch-finalized status={0}' -f $client.clientLaunchStatus)
   }
   if ($client.clientLaunchStatus -eq 'failed') {
-    $message = if ($code -eq 10) { '程序已部署，请从开始菜单打开 Novora 完成初始化。' }
+    $message = if ($awaitingInitialization) { '程序已部署，请从开始菜单打开 Novora 完成初始化。' }
       else { '安装已提交，但未能确认控制中心和托盘均已启动。请从开始菜单打开 Novora。' }
     Add-Type -AssemblyName PresentationFramework
     [System.Windows.MessageBox]::Show($message, 'Novora', 'OK', 'Warning') | Out-Null
@@ -326,7 +333,7 @@ try {
 } catch {
   if ($null -ne $handoffCompletedCode) {
     Write-InstallTrace ('event=post-install-warning error={0}' -f $_.Exception.Message)
-    if ($handoffCompletedCode -eq 10) {
+    if ($awaitingInitialization) {
       Write-Warning '程序已部署但尚未初始化；请从桌面或开始菜单打开 Novora 完成初始化。'
     } else { Write-Warning '安装已提交；请从桌面或开始菜单打开 Novora。' }
     exit $handoffCompletedCode

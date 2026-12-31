@@ -341,7 +341,7 @@ static async Task<string?> InstallReleaseComponentAsync(string root, string data
         return null;
     }
     var platform = new WindowsComponentUpdatePlatform(root, progress, data);
-    var engine = new WindowsComponentUpdateEngine(root, platform, platform);
+    var engine = new WindowsComponentUpdateEngine(root, platform, platform, progress);
     string? transactionId = null;
     var plan = new MaintenancePlan("windows-component-update-" + component, null,
     [ new MaintenanceStage("deploy-" + component, async token =>
@@ -370,7 +370,7 @@ static async Task<string?> InstallReleaseComponentAsync(string root, string data
 static async Task RecoverPendingComponentUpdateAsync(string root, string data, IProgress<UpdateProgress> progress)
 {
     var windowsPlatform = new WindowsComponentUpdatePlatform(root, progress, data);
-    await new WindowsComponentUpdateEngine(root, windowsPlatform, windowsPlatform).RecoverPendingAsync();
+    await new WindowsComponentUpdateEngine(root, windowsPlatform, windowsPlatform, progress).RecoverPendingAsync();
     var coordinator = new MaintenanceCoordinator(Path.Combine(data, "config", "maintenance-transaction.json"));
     var pending = coordinator.ReadJournal();
     if (!MaintenanceCoordinator.NeedsRecovery(pending)) return;
@@ -389,7 +389,7 @@ static async Task RecoverPendingComponentUpdateAsync(string root, string data, I
     if (pending.PlanId.StartsWith("windows-component-update-", StringComparison.Ordinal))
     {
         var platform = new WindowsComponentUpdatePlatform(root, progress, data);
-        var engine = new WindowsComponentUpdateEngine(root, platform, platform);
+        var engine = new WindowsComponentUpdateEngine(root, platform, platform, progress);
         var plan = new MaintenancePlan("windows-component-recovery", null,
             [ new MaintenanceStage("recover-windows-component", _ => engine.RecoverPendingAsync()) ],
             IsRecovery: true, RecoverablePlanIds: [pending.PlanId, "windows-component-recovery"]);
@@ -596,12 +596,9 @@ static void WriteOfflineResult(UpdateInvocation invocation, string operation, bo
     status ??= File.Exists(Path.Combine(invocation.AttemptRoot!, "updater", "client-launch-failed.json"))
         ? "client-launch-failed"
         : registrationPending ? "metadata-pending" : "succeeded";
-    var pendingInitialization = status == "awaiting-initialization";
-    UpdatePackage.WriteAtomic(Path.Combine(invocation.OfflineUninstall ? invocation.InstallRoot! : invocation.AttemptRoot!, "updater", "result.json"),
-        new { ok = !pendingInitialization, exitCode = pendingInitialization ? 10 : 0, status,
-            version = invocation.Version, operation, metadataPending = registrationPending,
-            healthStatus = pendingInitialization ? status : invocation.OfflineFullInstall ? ReadCommittedInstall(invocation)?["healthStatus"]?.GetValue<string>() : null,
-            time = DateTimeOffset.Now, attemptId = invocation.AttemptId });
+    OfflineInstallResult.Write(invocation, operation, registrationPending, status,
+        status != "awaiting-initialization" && invocation.OfflineFullInstall
+            ? ReadCommittedInstall(invocation)?["healthStatus"]?.GetValue<string>() : null);
 }
 
 static async Task RunOfflineUninstallAsync(UpdateInvocation invocation)
@@ -1000,7 +997,8 @@ static MaintenancePlan CreateOfflineFullInstallPlan(UpdateInvocation invocation,
     stages.Add(new MaintenanceStage("done",
         _ => invocation.FinalizeClientLaunch ? VerifyClientLaunchReceiptAsync(invocation, checkpoint) : Task.CompletedTask,
         NoRollback));
-    return new MaintenancePlan("full-install-" + invocation.InstallKind, invocation.Version, stages,
+    return new MaintenancePlan("full-install-" + invocation.InstallKind, invocation.Version,
+        InstallStageProgress.Observe(stages, Path.Combine(invocation.AttemptRoot!, "updater", "progress.json"), invocation.AttemptId!),
         IsApplicationCommitted: () => IsThisApplicationCommitted(invocation),
         Checkpoint: checkpoint,
         CanContinue: journal => HasFullInstallCheckpoint(invocation, journal),
@@ -1040,7 +1038,8 @@ static PayloadManifestIdentity ValidateOfflineFullInstallAttempt(UpdateInvocatio
     if (files.Count == 0) throw new InvalidDataException("完整安装文件清单为空。");
     var payload = PayloadManifest.Validate(attemptRoot, files, invocation.Version!,
         allowDatabaseMigration: invocation.OfflineRepair || invocation.InstallKind == "existing" &&
-            File.Exists(Path.Combine(invocation.DataRoot!, "postgres-data", "PG_VERSION")))
+            File.Exists(Path.Combine(invocation.DataRoot!, "postgres-data", "PG_VERSION")),
+        progress: InstallStageProgress.ValidationProgress(Path.Combine(attemptRoot, "updater", "progress.json"), invocation.AttemptId!))
         ?? throw new InvalidDataException("完整安装清单缺少构建身份。");
     handoff.VerifyPayload(payload);
     return payload;
@@ -1055,6 +1054,7 @@ static async Task RunOfflineFullInstallStageAsync(UpdateInvocation invocation, s
     if (!File.Exists(runner)) throw new InvalidDataException("完整安装包缺少 install-runner.ps1。");
     var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     var start = new ProcessStartInfo(powershell) { UseShellExecute = false, WorkingDirectory = attemptRoot };
+    InstallStageProgress.AddEnvironment(start);
     start.Environment["NOVORA_PROGRESS_FILE"] = Path.Combine(attemptRoot, "updater", "progress.json");
     start.Environment["NOVORA_ATTEMPT_ID"] = invocation.AttemptId!;
     start.Environment["NOVORA_ATTEMPT_DIR"] = attemptRoot;
@@ -1097,11 +1097,14 @@ sealed class FileProgress(string path, string? attemptId) : IProgress<UpdateProg
 {
     private readonly Stopwatch throttle = Stopwatch.StartNew();
     private string item = "";
+    private readonly Dictionary<string, string> checks = new();
     public void Report(UpdateProgress value)
     {
-        if (item == value.Item && throttle.ElapsedMilliseconds < 250 && value.Current != value.Total) return;
-        item = value.Item; throttle.Restart();
-        try { UpdatePackage.WriteAtomic(path, value with { AttemptId = attemptId }); }
+        if (value.CheckId is { Length: > 0 } id && value.CheckState is { Length: > 0 } state) checks[id] = state;
+        var key = (value.PhaseId ?? value.Item) + "|" + value.Status;
+        if (item == key && throttle.ElapsedMilliseconds < 250 && value.Current != value.Total) return;
+        item = key; throttle.Restart();
+        try { UpdatePackage.WriteAtomic(path, value with { AttemptId = attemptId, UpdatedAt = DateTimeOffset.UtcNow, Checks = checks }); }
         catch (IOException) { /* Progress display must not interrupt a transaction or rollback. */ }
     }
 }

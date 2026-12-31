@@ -15,8 +15,10 @@ internal static class WindowsManagement
     // passes and bounded service waits; the wrapper must outlast that worst case.
     private const int BackupTimeoutSeconds = 4200;
 
-    public static async Task<JsonElement> InspectAsync(CancellationToken token)
+    public static async Task<JsonElement> InspectAsync(CancellationToken token, IProgress<OperationProgress>? progress = null)
     {
+        const int totalStages = 7;
+        var watch = Stopwatch.StartNew();
         var script = Path.Combine(Runtime.Root, "inspect.ps1");
         if (!File.Exists(script)) throw new FileNotFoundException("缺少系统检查脚本，请使用完整发布目录。", script);
         using var process = new Process { StartInfo = new ProcessStartInfo("powershell.exe")
@@ -26,19 +28,36 @@ internal static class WindowsManagement
             ArgumentList = { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
                 $"[Console]::OutputEncoding = [Text.Encoding]::UTF8; & {Runtime.Quote(script)} -InstallRoot {Runtime.Quote(Runtime.Root)} -DataRoot {Runtime.Quote(Runtime.Data)}" }
         }};
+        progress?.Report(new OperationProgress("windows-inspection", "正在启动系统检查", "running", 0, totalStages,
+            0, 45, "正在启动检查脚本…"));
         process.Start();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         // Cold inspection pays one-time ScheduledTasks/NetSecurity module loads; on the
         // school dual-core machines that alone approaches the old 20-second deadline.
         timeout.CancelAfter(TimeSpan.FromSeconds(45));
         var output = process.StandardOutput.ReadToEndAsync(timeout.Token);
-        var error = process.StandardError.ReadToEndAsync(timeout.Token);
+        var diagnostics = new List<string>();
+        var error = ReadInspectionProgressAsync(process.StandardError, line =>
+        {
+            if (TryParseInspectionProgress(line, out var current, out var total, out var item, out var message))
+            {
+                progress?.Report(new OperationProgress("windows-inspection", item, "running", current, total,
+                    (int)watch.Elapsed.TotalSeconds, 45, message));
+            }
+            else if (!string.IsNullOrWhiteSpace(line))
+            {
+                diagnostics.Add(line);
+            }
+        }, timeout.Token);
         try
         {
             await process.WaitForExitAsync(timeout.Token);
             var text = await output;
-            var detail = await error;
+            await error;
+            var detail = string.Join(Environment.NewLine, diagnostics);
             if (process.ExitCode != 0) throw new InvalidOperationException("系统检查失败：" + detail);
+            progress?.Report(new OperationProgress("windows-inspection", "系统检查完成", "succeeded", totalStages, totalStages,
+                (int)watch.Elapsed.TotalSeconds, 45, "系统检查完成。"));
             using var document = JsonDocument.Parse(text);
             return document.RootElement.Clone();
         }
@@ -48,6 +67,25 @@ internal static class WindowsManagement
             if (!token.IsCancellationRequested) throw new TimeoutException("系统检查超过 45 秒，请重试。");
             throw;
         }
+    }
+
+    private static async Task ReadInspectionProgressAsync(StreamReader reader, Action<string> onLine, CancellationToken token)
+    {
+        while (await reader.ReadLineAsync(token).ConfigureAwait(false) is { } line)
+            onLine(line);
+    }
+
+    private static bool TryParseInspectionProgress(string line, out int current, out int total, out string item, out string message)
+    {
+        current = total = 0;
+        item = message = "";
+        const string prefix = "NOVORA_INSPECT_PROGRESS|";
+        if (!line.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        var parts = line[prefix.Length..].Split('|', 3);
+        if (parts.Length != 3 || !int.TryParse(parts[0], out current) || !int.TryParse(parts[1], out total)) return false;
+        item = parts[2];
+        message = parts[2];
+        return true;
     }
 
     public static async Task<SettingsResult> ApplyAsync(WindowsOptions options, CancellationToken token, IProgress<OperationProgress>? progress = null)

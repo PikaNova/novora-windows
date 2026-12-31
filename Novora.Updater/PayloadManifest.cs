@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -20,7 +20,7 @@ public static class PayloadManifest
             throw new InvalidDataException("完整安装清单发行签名无效。");
     }
 
-    public static PayloadManifestIdentity? Validate(string attemptRoot, IReadOnlyCollection<string> payloadFiles, string? targetVersion = null, bool allowDatabaseMigration = true)
+    public static PayloadManifestIdentity? Validate(string attemptRoot, IReadOnlyCollection<string> payloadFiles, string? targetVersion = null, bool allowDatabaseMigration = true, Action<string, int, int>? progress = null)
     {
         var root = Path.GetFullPath(attemptRoot).TrimEnd(Path.DirectorySeparatorChar);
         var manifestPath = Path.Combine(root, "payload-hashes.json");
@@ -74,6 +74,7 @@ public static class PayloadManifest
             using var stream = File.OpenRead(source);
             if (!Convert.ToHexString(SHA256.HashData(stream)).Equals(hash, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("完整安装 payload SHA256 不匹配：" + relative);
+            progress?.Invoke(relative, expected.Count, entries.GetArrayLength());
         }
         var listed = new HashSet<string>(payloadFiles.Select(Normalize), StringComparer.OrdinalIgnoreCase);
         if (!expected.SetEquals(listed) || !expected.Contains("payload-files.json"))
@@ -81,7 +82,17 @@ public static class PayloadManifest
         ValidateDatabaseMigration(document.RootElement, expected, root, allowDatabaseMigration);
 
         var actual = EnumerateFilesWithoutReparsePoints(root).Select(path => Normalize(Path.GetRelativePath(root, path))).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var allowedDynamic = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "payload-hashes.json", SignatureName, Normalize("updater\\progress.json"), Normalize("updater\\result.json") };
+        // Transaction output survives revalidation and same-attempt continuation.
+        // Only these exact paths are exempt from payload inventory; checkpoint/evidence
+        // readers still validate their attempt and build bindings before using them.
+        var allowedDynamic = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "payload-hashes.json", SignatureName,
+            Normalize("updater\\progress.json"), Normalize("updater\\result.json"),
+            Normalize("updater\\confirmation.json"), Normalize("updater\\package-verification.json"),
+            Normalize("updater\\client-launch-request.json"), Normalize("updater\\client-launch-failed.json"),
+            Normalize("updater\\client-launch-verified.json")
+        };
         actual.ExceptWith(expected);
         actual.ExceptWith(allowedDynamic);
         if (actual.Count != 0) throw new InvalidDataException("完整安装 attempt 包含未清单声明的文件：" + actual.First());

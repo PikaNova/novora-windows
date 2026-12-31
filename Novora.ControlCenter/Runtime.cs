@@ -42,29 +42,16 @@ internal static class Runtime
         return executableDirectory.TrimEnd(Path.DirectorySeparatorChar);
     }
 
-    internal static string ResolveActiveExecutable(string installRoot, string relativeExecutable)
+    internal static string ResolveClientExecutable(string installRoot, string relativeExecutable)
     {
+        // Desktop components stay at the stable root; active-version selects the server payload.
         var root = Path.GetFullPath(installRoot).TrimEnd(Path.DirectorySeparatorChar);
-        var pointer = Path.Combine(root, "active-version.json");
-        var directory = ".";
-        if (File.Exists(pointer))
-        {
-            using var document = JsonDocument.Parse(File.ReadAllText(pointer));
-            if (!document.RootElement.TryGetProperty("directory", out var value) || value.ValueKind != JsonValueKind.String)
-                throw new InvalidDataException("活动版本指针缺少有效目录。");
-            directory = value.GetString()!;
-        }
-        if (Path.IsPathRooted(directory) || directory.Split(new[] { '/', '\\' }, StringSplitOptions.None).Any(part => part == ".."))
-            throw new InvalidDataException("活动版本目录越界。");
-
-        var versionRoot = Path.GetFullPath(Path.Combine(root, directory));
-        if (!versionRoot.Equals(root, StringComparison.OrdinalIgnoreCase) &&
-            !versionRoot.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("活动版本目录越界。");
-        var executable = Path.GetFullPath(Path.Combine(versionRoot, relativeExecutable));
-        if (!executable.StartsWith(versionRoot.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("活动程序路径越界。");
-        if (!File.Exists(executable)) throw new FileNotFoundException("活动版本缺少启动程序。", executable);
+        if (Path.IsPathRooted(relativeExecutable) || relativeExecutable.Split(new[] { '/', '\\' }, StringSplitOptions.None).Any(part => part == ".."))
+            throw new InvalidDataException("客户端程序路径越界。");
+        var executable = Path.GetFullPath(Path.Combine(root, relativeExecutable));
+        if (!executable.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("客户端程序路径越界。");
+        if (!File.Exists(executable)) throw new FileNotFoundException("安装目录缺少客户端启动程序。", executable);
         return executable;
     }
 

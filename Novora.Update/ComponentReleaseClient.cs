@@ -1,4 +1,4 @@
-using System.Net.Http;
+﻿using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -206,7 +206,7 @@ public sealed class ComponentReleaseClient : IDisposable
                 if (total > artifact.Size) throw new InvalidDataException("组件 artifact 超过签名清单声明的大小。");
                 hash.AppendData(buffer, 0, read);
                 await output.WriteAsync(buffer.AsMemory(0, read), deadline.Token);
-                progress.Report(new UpdateProgress("下载组件", total, artifact.Size));
+                progress.Report(new UpdateProgress("下载组件", total, artifact.Size, PhaseId: "downloading", Unit: "bytes"));
             }
             await output.FlushAsync(deadline.Token);
             if (total != artifact.Size || !Convert.ToHexString(hash.GetHashAndReset()).Equals(artifact.Sha256, StringComparison.OrdinalIgnoreCase))

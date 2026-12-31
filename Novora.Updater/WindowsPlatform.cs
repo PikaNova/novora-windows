@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Text.Json;
 using Novora.Update;
 
@@ -207,12 +207,16 @@ public sealed class WindowsPlatform(string root, string data, IProgress<UpdatePr
         var port = portLine is not null && int.TryParse(portLine[5..].Trim().Trim('"', '\''), out var value) ? value : 3000;
         using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(3) };
         var watch = Stopwatch.StartNew();
+        var attempt = 0;
+        var lastResponse = "尚未收到响应";
         do
         {
-            progress.Report(new($"等待 {expectedVersion} 健康检查 · 已等待 {(int)watch.Elapsed.TotalSeconds} 秒 / 90 秒"));
+            progress.Report(new($"验证应用版本 {expectedVersion}", PhaseId: "health-check", TimeoutSeconds: 90,
+                HealthAttempt: ++attempt, HealthRemainingSeconds: Math.Max(0, 90 - (int)watch.Elapsed.TotalSeconds), LastResponse: lastResponse));
             try
             {
                 using var response = await http.GetAsync($"http://127.0.0.1:{port}/api/health", HttpCompletionOption.ResponseHeadersRead);
+                lastResponse = "HTTP " + (int)response.StatusCode;
                 if (response.IsSuccessStatusCode)
                 {
                     using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
@@ -222,13 +226,21 @@ public sealed class WindowsPlatform(string root, string data, IProgress<UpdatePr
                     if (count < buffer.Length)
                     {
                         using var json = JsonDocument.Parse(buffer.AsMemory(0, count));
-                        if (json.RootElement.GetProperty("ok").GetBoolean() && json.RootElement.GetProperty("version").GetString() == expectedVersion) return true;
+                        var actual = json.RootElement.GetProperty("version").GetString();
+                        if (json.RootElement.GetProperty("ok").GetBoolean() && actual == expectedVersion)
+                        {
+                            progress.Report(new("应用健康与版本检查通过", PhaseId: "health-check", Status: "succeeded", HealthAttempt: attempt,
+                                LastResponse: "HTTP 200 · 版本 " + actual, CheckId: "http-health", CheckState: "succeeded"));
+                            return true;
+                        }
+                        lastResponse = "应用未就绪或版本不匹配：" + actual;
                     }
                 }
             }
-            catch (Exception e) when (e is HttpRequestException or OperationCanceledException or JsonException or KeyNotFoundException or IOException) { }
+            catch (Exception e) when (e is HttpRequestException or OperationCanceledException or JsonException or KeyNotFoundException or IOException) { lastResponse = e.GetType().Name; }
             await Task.Delay(500);
         } while (watch.Elapsed < TimeSpan.FromSeconds(90));
+        progress.Report(new("应用健康检查超时", PhaseId: "health-check", Status: "failed", HealthAttempt: attempt, LastResponse: lastResponse, CheckId: "http-health", CheckState: "failed"));
         return false;
     }
 }

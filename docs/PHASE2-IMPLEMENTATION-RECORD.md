@@ -11,7 +11,13 @@
 5. `HEALTH_CHECK` 位于目标版本激活、服务路径更新和服务启动之后。覆盖安装健康失败进入原有恢复；新装由初始化向导验证目标 HTTP 版本、独立数据库和监听归属，写入 `initialization-verified` 后才允许提交。
 6. `finalize-metadata` 由 Host 写 HKLM ARP。`InstallRegistration` 写入的 `UninstallString` 和 `QuietUninstallString` 都显式指向稳定的 `updater\NovoraUpdater.exe --offline-uninstall`，并绑定安装根、数据根、桌面路径和启动路径。登记失败只保留持久 marker，不回滚已提交应用；同构建、同载荷、活动指针仍匹配时重跑只补登记。
 7. `launch-clients` 在交互模式写 `client-launch-request.json`，Setup 启动控制中心和托盘并写 `last-client-launch.json`。无论客户端启动成功或失败，Setup 都调用 `--finalize-client-launch`；Updater 成功写 `client-launch-verified.json`，失败写 `client-launch-failed.json`，已提交应用保持成功状态。
-8. 新装的初始化交接使用 `awaiting-initialization` 和退出码10；客户端交接使用 `awaiting-client-launch`。两者都保留 attempt 与 journal，禁止把中断或缺少证据的历史事务当成新的安装。
+8. 新装的初始化交接使用 `awaiting-initialization` 和退出码10；客户端交接使用 `awaiting-client-launch`。两者回执都为 `ok=false`、`exitCode=10`，都保留 attempt 与 journal，禁止把中断或缺少证据的历史事务当成新的安装。
+
+## 当前客户端布局
+
+完整安装目前仅把服务端应用和 ServiceHost 发布到 `versions/<version>-<buildId>`；控制中心、依赖、Web UI 和托盘仍部署到稳定安装根目录，独立客户端更新也使用该路径。Setup 启动与控制中心自身启动均读取根目录客户端，Setup 仍在启动前核对活动版本和 build ID。根目录客户端缺失时报错，不回退到其它版本。
+
+架构 §10 的客户端整体版本目录化尚未实现；本次启动修复与现有部署保持一致，不把这一缺口记为已完成。后续迁移需要同时处理客户端依赖、完整安装、独立更新和 build 身份。
 
 ## 失败与恢复
 

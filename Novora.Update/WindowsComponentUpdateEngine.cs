@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -56,13 +56,15 @@ public sealed class WindowsComponentUpdateEngine
     private readonly IWindowsComponentUpdatePlatform platform;
     private readonly IUpdaterReplacementHandoff? updaterHandoff;
     private readonly string journalDirectory;
+    private readonly IProgress<UpdateProgress>? progress;
 
     public WindowsComponentUpdateEngine(string installRoot, IWindowsComponentUpdatePlatform platform,
-        IUpdaterReplacementHandoff? updaterHandoff = null)
+        IUpdaterReplacementHandoff? updaterHandoff = null, IProgress<UpdateProgress>? progress = null)
     {
         this.installRoot = Path.GetFullPath(installRoot);
         this.platform = platform ?? throw new ArgumentNullException(nameof(platform));
         this.updaterHandoff = updaterHandoff;
+        this.progress = progress;
         journalDirectory = Path.Combine(this.installRoot, "updater", "windows-component-transactions");
     }
 
@@ -154,7 +156,7 @@ public sealed class WindowsComponentUpdateEngine
             }
 
             journal = SetPhase(journalPath, journal, "deploying");
-            await DeployFilesAsync(target, stagedRoot, manifest.Files, manifest.RemovedFiles, token);
+            await DeployFilesAsync(target, stagedRoot, manifest.Files, manifest.RemovedFiles, token, progress);
             if (component == "service-host" && serviceWasRunning)
             {
                 journal = SetPhase(journalPath, journal, "starting-service");
@@ -495,8 +497,9 @@ public sealed class WindowsComponentUpdateEngine
     }
 
     private static async Task DeployFilesAsync(string targetRoot, string stagedRoot,
-        WindowsComponentPayloadFile[] files, string[]? removedFiles, CancellationToken token)
+        WindowsComponentPayloadFile[] files, string[]? removedFiles, CancellationToken token, IProgress<UpdateProgress>? progress = null)
     {
+        var completed = 0;
         foreach (var file in files)
         {
             token.ThrowIfCancellationRequested();
@@ -513,6 +516,7 @@ public sealed class WindowsComponentUpdateEngine
                 else File.Move(temporary, target);
             }
             finally { if (File.Exists(temporary)) File.Delete(temporary); }
+            progress?.Report(new("部署组件：" + file.Path, ++completed, files.Length, PhaseId: "deploying", Unit: "files"));
         }
         foreach (var relativePath in removedFiles ?? [])
         {
@@ -737,9 +741,16 @@ public sealed class WindowsComponentUpdateEngine
             throw new InvalidDataException("Windows 管理组件名称无效。");
     }
 
-    private static WindowsComponentUpdateJournal SetPhase(string path, WindowsComponentUpdateJournal journal, string phase)
+    private WindowsComponentUpdateJournal SetPhase(string path, WindowsComponentUpdateJournal journal, string phase)
     {
         journal = journal with { Phase = phase, UpdatedAt = DateTimeOffset.UtcNow };
+        var label = phase switch
+        {
+            "stopping-service" => "等待组件服务停止", "waiting-for-exit" => "等待旧版界面退出",
+            "snapshotting" => "创建组件回退快照", "pending-helper-replacement" => "等待独立助手替换 Updater",
+            "deploying" => "部署组件文件", "starting-service" => "启动并检查组件服务", _ => "组件事务：" + phase
+        };
+        progress?.Report(new(label, PhaseId: phase));
         WriteJournal(path, journal);
         return journal;
     }

@@ -29,6 +29,23 @@
             </StackPanel>
         </Border>
 
+        <Border x:Name="LongTaskOverlay" Panel.ZIndex="90" Visibility="Collapsed"
+                HorizontalAlignment="Center" VerticalAlignment="Top" Width="520" Margin="0,18,0,0"
+                Padding="18,14" Background="{DynamicResource CardBackground}"
+                BorderBrush="{DynamicResource CardBorder}" BorderThickness="1"
+                CornerRadius="8" AutomationProperties.Name="正在执行长时间操作">
+            <StackPanel>
+                <TextBlock x:Name="LongTaskPhaseText" Text="正在处理"
+                           Foreground="{DynamicResource TextPrimary}" FontSize="15" FontWeight="SemiBold" />
+                <TextBlock x:Name="LongTaskDetailText" Text="请稍候…"
+                           Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" Margin="0,6,0,0" />
+                <ProgressBar x:Name="LongTaskProgressBar" Height="3" IsIndeterminate="True"
+                             BorderThickness="0" Margin="0,12,0,0" />
+                <TextBlock x:Name="LongTaskElapsedText" Text="已等待 0 秒"
+                           Foreground="{DynamicResource TextTertiary}" FontSize="12" Margin="0,8,0,0" />
+            </StackPanel>
+        </Border>
+
         <Border x:Name="StartupOverlay" Panel.ZIndex="100" Background="{DynamicResource WindowBackground}">
             <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
                 <ProgressBar Width="180" Height="3" IsIndeterminate="True" BorderThickness="0" />

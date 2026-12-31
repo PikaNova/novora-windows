@@ -226,18 +226,34 @@ function Write-NovoraProgress {
   param([string]$Stage, [string]$Item, [string]$Status = 'running', [int]$Current = 0,
     $Total = $null, [int]$ElapsedSeconds = 0, [int]$TimeoutSeconds = 0, [string]$Message = '',
     [Int64]$BytesCurrent = 0, [Int64]$BytesTotal = 0, [int]$FilesCurrent = 0, [int]$FilesTotal = 0,
-    [int]$HealthAttempt = 0, [int]$HealthRemainingSeconds = 0, [string]$LastResponse = '')
+    [int]$HealthAttempt = 0, [int]$HealthRemainingSeconds = 0, [string]$LastResponse = '', [string]$Unit = 'items', [string]$CheckId = '', [string]$CheckState = '')
+  $checks = @{}
+  if ($env:NOVORA_PROGRESS_FILE -and (Test-Path -LiteralPath $env:NOVORA_PROGRESS_FILE -PathType Leaf)) {
+    try {
+      $previous = [IO.File]::ReadAllText($env:NOVORA_PROGRESS_FILE) | ConvertFrom-Json
+      if ($previous.PSObject.Properties['attemptId'] -and $previous.attemptId -eq $env:NOVORA_ATTEMPT_ID -and $previous.PSObject.Properties['checks']) {
+        foreach ($entry in $previous.checks.PSObject.Properties) { $checks[$entry.Name] = [string]$entry.Value }
+      }
+    } catch { }
+  }
+  if ($CheckId -and $CheckState) { $checks[$CheckId] = $CheckState }
   $script:NovoraStage = $Stage
   $script:NovoraItem = $Item
   if ($HealthAttempt -gt 0) { $script:NovoraHealthAttempt = $HealthAttempt }
   if ($LastResponse) { $script:NovoraLastHealthResponse = Protect-NovoraMessage $LastResponse }
   $Message = Protect-NovoraMessage $Message
-  $event = [ordered]@{ stage = $Stage; item = $Item; status = $Status; current = $Current; total = $Total;
+  $event = [ordered]@{ updatedAt = (Get-Date).ToUniversalTime().ToString('o');
+    phaseId = $env:NOVORA_PHASE_ID; phaseStartedAt = $env:NOVORA_PHASE_STARTED_AT;
+    unit = $Unit; checkId = $CheckId; checkState = $CheckState; checks = $checks;
+    stage = $Stage; item = $Item; status = $Status; current = $Current; total = $Total;
     bytesCurrent = $BytesCurrent; bytesTotal = $BytesTotal; filesCurrent = $FilesCurrent; filesTotal = $FilesTotal;
     elapsedSeconds = $ElapsedSeconds; healthAttempt = $script:NovoraHealthAttempt;
     healthRemainingSeconds = if ($HealthRemainingSeconds -gt 0) { $HealthRemainingSeconds } elseif ($Stage -eq 'health' -and $script:NovoraHealthWatch) { [Math]::Max(0, $script:NovoraHealthRemainingSeconds - [int]$script:NovoraHealthWatch.Elapsed.TotalSeconds) } else { $script:NovoraHealthRemainingSeconds };
     lastResponse = $script:NovoraLastHealthResponse;
     timeoutSeconds = $TimeoutSeconds; message = $Message }
+  if ($env:NOVORA_ATTEMPT_ID) { $event.attemptId = $env:NOVORA_ATTEMPT_ID }
+  if ($env:NOVORA_PLAN_STAGES) { $event.planStages = @($env:NOVORA_PLAN_STAGES | ConvertFrom-Json) }
+  if ($env:NOVORA_SKIPPED_STAGES) { $event.skippedStages = @($env:NOVORA_SKIPPED_STAGES | ConvertFrom-Json) }
   $json = $event | ConvertTo-Json -Compress
   Write-Host "NOVORA_PROGRESS:$json"
   if ($env:NOVORA_PROGRESS_FILE) {
@@ -497,6 +513,8 @@ function Invoke-NovoraNative {
       if ($progressFile) {
         $bytes = if (Test-Path -LiteralPath $progressFile -PathType Leaf) { (Get-Item -LiteralPath $progressFile).Length } else { 0 }
         Write-NovoraProgress -Stage $script:NovoraStage -Item $script:NovoraItem -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds) -TimeoutSeconds $TimeoutSeconds -BytesCurrent $bytes
+      } else {
+        Write-NovoraProgress -Stage $script:NovoraStage -Item $script:NovoraItem -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds) -TimeoutSeconds $TimeoutSeconds -Message ("等待 " + [IO.Path]::GetFileName($FilePath) + ' 返回')
       }
     }
     $child.Refresh()
@@ -685,10 +703,10 @@ function Wait-NovoraService {
     }
     $normalizedStatus = $lastStatus -replace '\s', ''
     $normalizedTarget = $State -replace '\s', ''
-    Write-NovoraProgress -Stage $Stage -Item $Item -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds) -TimeoutSeconds $MaxTimeoutSeconds -Message ("$Name : $lastStatus")
+    Write-NovoraProgress -Stage $Stage -Item $Item -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds) -TimeoutSeconds $MaxTimeoutSeconds -Message ("$Name : $lastStatus") -CheckId ("$Name-$State") -CheckState $lastStatus
     if ($normalizedStatus -eq $normalizedTarget -and ($Name -ne 'NovoraPostgreSQL' -or $normalizedTarget -ne 'Stopped' -or (Test-NovoraPostgresQuiescent $registration))) {
       Write-NovoraServiceWaitLog "$Name reached $State after $([int]$watch.Elapsed.TotalSeconds)s; $lastDetail"
-      Write-NovoraProgress -Stage $Stage -Item $Item -Status succeeded -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds) -TimeoutSeconds $MaxTimeoutSeconds -Message ("$Name : $lastStatus")
+      Write-NovoraProgress -Stage $Stage -Item $Item -Status succeeded -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds) -TimeoutSeconds $MaxTimeoutSeconds -Message ("$Name : $lastStatus") -CheckId ("$Name-$State") -CheckState succeeded
       return
     }
     $elapsed = $watch.Elapsed.TotalSeconds
@@ -914,7 +932,7 @@ function Wait-NovoraHealth {
           $lastResponse = "服务版本不匹配：期望 $ExpectedVersion，实际 $reportedVersion"
         } else {
           $lastResponse = if ($ExpectedVersion) { "HTTP 健康检查通过（版本 $actualVersion）" } else { 'HTTP 健康检查通过' }
-          Write-NovoraProgress -Stage 'health' -Item 'Novora HTTP 健康检查通过' -Status succeeded -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds) -TimeoutSeconds $TimeoutSeconds -HealthAttempt $attempt -HealthRemainingSeconds $remainingOverall -LastResponse $lastResponse
+          Write-NovoraProgress -Stage 'health' -Item 'Novora HTTP 健康检查通过' -Status succeeded -CheckId http-health -CheckState succeeded -ElapsedSeconds ([int]$watch.Elapsed.TotalSeconds) -TimeoutSeconds $TimeoutSeconds -HealthAttempt $attempt -HealthRemainingSeconds $remainingOverall -LastResponse $lastResponse
           return
         }
       } else { $lastResponse = '服务已响应，但健康状态未通过' }
@@ -1036,6 +1054,7 @@ function Start-NovoraInitializedServices {
       $detail = Protect-NovoraMessage ($verified.Output.Replace($database.Password, '[凭据已隐藏]'))
       throw "Novora 数据库连接验证失败（退出码 $($verified.ExitCode)）：$detail"
     }
+    Write-NovoraProgress -Stage database -Item '数据库连接与身份验证通过' -Status succeeded -CheckId database-connection -CheckState succeeded
   } finally {
     $env:PGPASSWORD = $previousPassword
     $env:PGCONNECT_TIMEOUT = $previousTimeout

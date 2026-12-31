@@ -190,6 +190,7 @@ try {
       $state.databaseBackupPath = [IO.Path]::GetFullPath($protectionBackup.FullName)
       $state.databaseBackupEvidencePath = $state.databaseBackupPath + '.db-meta.json'
     }
+    if (-not $shouldBackupDatabase) { Write-NovoraProgress -Stage backup -Item '没有需保护的数据库，跳过备份' -Status skipped }
     $databaseProtected = $shouldBackupDatabase -and $hasExistingCluster
     $state.recoveryPhase = 'database-protected'
     $state.databaseProtected = $databaseProtected

@@ -26,21 +26,21 @@ public partial class App : Application
         TaskScheduler.UnobservedTaskException += (_, args) => ControlCenterLog.Error("unobserved task exception", args.Exception);
         try
         {
-            var activeLauncher = Runtime.ResolveActiveExecutable(Runtime.Root, "NovoraLauncher.exe");
+            var installedLauncher = Runtime.ResolveClientExecutable(Runtime.Root, "NovoraLauncher.exe");
             var runningLauncher = Path.GetFullPath(Environment.ProcessPath ?? AppContext.BaseDirectory);
-            if (!runningLauncher.Equals(activeLauncher, StringComparison.OrdinalIgnoreCase))
+            if (!runningLauncher.Equals(installedLauncher, StringComparison.OrdinalIgnoreCase))
             {
-                var start = new ProcessStartInfo(activeLauncher) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(activeLauncher)! };
+                var start = new ProcessStartInfo(installedLauncher) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(installedLauncher)! };
                 foreach (var argument in e.Args) start.ArgumentList.Add(argument);
                 Process.Start(start);
-                ControlCenterLog.Info("stable launcher redirected to the active version");
+                ControlCenterLog.Info("launcher redirected to the installed desktop client");
                 Shutdown();
                 return;
             }
 
             if (e.Args.Contains("--tray-host", StringComparer.OrdinalIgnoreCase))
             {
-                var tray = Runtime.ResolveActiveExecutable(Runtime.Root, Path.Combine("tray", "NovoraTray.exe"));
+                var tray = Runtime.ResolveClientExecutable(Runtime.Root, Path.Combine("tray", "NovoraTray.exe"));
                 Process.Start(new ProcessStartInfo(tray) { UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(tray)! });
                 ControlCenterLog.Info("tray host launched");
                 Shutdown();

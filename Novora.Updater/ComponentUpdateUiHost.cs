@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -87,7 +87,7 @@ public static class ComponentUpdateUiHost
             Window.LaterRequested += (_, _) => { ExitCode = 0; };
             Window.CloseRequested += (_, _) => { if (worker is { HasExited: false }) worker.Kill(true); };
             Window.Loaded += async (_, _) => await CheckAsync();
-            timer.Tick += (_, _) => ReadWorkerProgress();
+            timer.Tick += (_, _) => { model.Details.Apply(null, DateTimeOffset.UtcNow); ReadWorkerProgress(); };
         }
 
         public ComponentUpdateWindow Window { get; }
@@ -212,6 +212,9 @@ public static class ComponentUpdateUiHost
                 return;
             }
             busy = true;
+            activeAttemptId = null;
+            model.Details.Reset();
+            timer.Start();
             var controlCenterCommitted = false;
             var controlCenterAttempted = false;
             var packageDirectory = Path.Combine(cache, component, release.Manifest.Version);
@@ -223,8 +226,7 @@ public static class ComponentUpdateUiHost
                 {
                     using var client = new ComponentReleaseClient();
                     model.SetState(new ComponentUpdateWindowState { Stage = "正在下载", StageDetail = "下载签名清单指定的组件包。" });
-                    await client.DownloadAsync(release, artifact, new InlineProgress(progress =>
-                        model.SetState(new ComponentUpdateWindowState { Stage = progress.Item, StageDetail = $"{progress.Current:N0} / {progress.Total:N0} 字节", ProgressPercent = progress.Total is > 0 ? progress.Current * 100d / progress.Total.Value : 0, IsIndeterminate = progress.Total is null })), CancellationToken.None);
+                    await client.DownloadAsync(release, artifact, new InlineProgress(ReportDownload), CancellationToken.None);
                 }
                 string? packageRoot = null;
                 if (component is "web" or "api" or "web-api")
@@ -237,8 +239,7 @@ public static class ComponentUpdateUiHost
                     using (var client = new ComponentReleaseClient())
                     {
                         model.SetState(new ComponentUpdateWindowState { Stage = "正在准备组合更新", StageDetail = "先下载签名控制中心包，再开始分步部署。" });
-                        await client.DownloadAsync(pairedControlCenter, controlCenterArtifact, new InlineProgress(progress =>
-                            model.SetState(new ComponentUpdateWindowState { Stage = progress.Item, StageDetail = $"控制中心 {progress.Current:N0} / {progress.Total:N0} 字节", ProgressPercent = progress.Total is > 0 ? progress.Current * 100d / progress.Total.Value : 0, IsIndeterminate = progress.Total is null })), CancellationToken.None);
+                        await client.DownloadAsync(pairedControlCenter, controlCenterArtifact, new InlineProgress(ReportDownload), CancellationToken.None);
                     }
                     WriteCompositeJournal(new WebApiControlCenterCompositeJournal(Guid.NewGuid().ToString("N"), "web-api", pairedControlCenter.Manifest.Version,
                         release.Manifest.Version, "control-center-pending", null, DateTimeOffset.UtcNow));
@@ -332,7 +333,7 @@ public static class ComponentUpdateUiHost
                     ? new ComponentUpdateWindowState { Stage = "组合更新部分完成", StageDetail = $"控制中心已更新；Web/API 未完成：{error.Message}。可重新检查并重试 Web/API。", IsIndeterminate = false, RecoveryResult = restartFailure is null ? "已提交的控制中心版本保留，Web/API 事务按自身恢复结果处理。" : "控制中心已更新但未能重新启动：" + restartFailure }
                     : new ComponentUpdateWindowState { Stage = "更新失败或已回退", StageDetail = restartFailure is null ? error.Message : error.Message + "；恢复启动控制中心也失败：" + restartFailure, IsIndeterminate = false, RecoveryResult = "请查看 updater/result.json 与维护日志。" });
             }
-            finally { timer.Stop(); busy = false; }
+            finally { timer.Stop(); model.Details.Apply(null, DateTimeOffset.UtcNow, true); busy = false; }
         }
 
         private async Task<string> ImportPackageAsync(string component, string artifact, string destinationRoot, UpdateTrust trust)
@@ -346,6 +347,7 @@ public static class ComponentUpdateUiHost
                 "api" => current["api"]!,
                 _ => current["web-api"]!
             };
+            model.SetState(new ComponentUpdateWindowState { Stage = "正在校验组件包", StageDetail = "验证签名并读取组件载荷。" });
             using var archive = ZipFile.OpenRead(artifact);
             if (archive.Entries.Count != 3 || archive.Entries.Any(entry => entry.FullName is not ("release-manifest.json" or "release-manifest.sig" or "payload.zip")))
                 throw new InvalidDataException("组件 artifact 必须是标准 .nvu 包。" );
@@ -480,6 +482,15 @@ public static class ComponentUpdateUiHost
             return result;
         }
 
+        private void ReportDownload(UpdateProgress progress)
+        {
+            var sample = new OperationProgressSample(progress.PhaseId ?? "downloading", progress.Item, "running", DateTimeOffset.UtcNow, null,
+                progress.Current, progress.Total, "bytes", progress.Current, progress.Total, BytesPerSecond: progress.BytesPerSecond);
+            model.Details.Apply(sample, DateTimeOffset.UtcNow);
+            model.SetState(new ComponentUpdateWindowState { Stage = progress.Item, StageDetail = "正在下载签名清单指定的组件包。",
+                ProgressPercent = sample.Percent ?? 0, IsIndeterminate = sample.Percent is null });
+        }
+
         private void ReadWorkerProgress()
         {
             try
@@ -489,9 +500,10 @@ public static class ComponentUpdateUiHost
                 using var document = JsonDocument.Parse(File.ReadAllText(path));
                 if (!document.RootElement.TryGetProperty("attemptId", out var attempt) || attempt.ValueKind != JsonValueKind.String ||
                     !string.Equals(attempt.GetString(), activeAttemptId, StringComparison.OrdinalIgnoreCase)) return;
-                var item = document.RootElement.TryGetProperty("item", out var value) ? value.GetString() : null;
-                if (!string.IsNullOrWhiteSpace(item))
-                    model.SetState(new ComponentUpdateWindowState { Stage = "正在部署", StageDetail = item, IsIndeterminate = true });
+                var sample = OperationProgressSample.Read(document.RootElement, File.GetLastWriteTimeUtc(path));
+                model.Details.Apply(sample, DateTimeOffset.UtcNow);
+                model.SetState(new ComponentUpdateWindowState { Stage = "正在部署", StageDetail = OperationProgressDetails.Clean(sample.Action),
+                    IsIndeterminate = sample.Percent is null, ProgressPercent = sample.Percent ?? 0 });
             }
             catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException) { }
         }

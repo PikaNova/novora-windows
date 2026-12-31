@@ -1,4 +1,4 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Diagnostics;
 using System.Text.Json;
 using System.Windows;
@@ -11,6 +11,7 @@ namespace Novora.Updater;
 // own the maintenance transaction and remains alive if the control center exits.
 public partial class ClientUpdateWindow : Window
 {
+    private readonly OperationProgressDetails details = new();
     private readonly string root;
     private readonly string[] workerArguments;
     private readonly bool applicationMode;
@@ -33,6 +34,7 @@ public partial class ClientUpdateWindow : Window
         this.workerArguments = workerArguments;
         this.applicationMode = applicationMode;
         InitializeComponent();
+        ProgressDetails.DataContext = details;
         Title = applicationMode ? "Novora 应用更新" : "Novora 客户端更新";
         Heading.Text = applicationMode ? "正在准备 Novora 应用更新" : "正在准备客户端更新";
         requestedTheme = Environment.GetEnvironmentVariable("NOVORA_UI_THEME");
@@ -174,16 +176,15 @@ public partial class ClientUpdateWindow : Window
         {
             var path = Path.Combine(root, "updater", "progress.json");
             if (!File.Exists(path) || File.GetLastWriteTimeUtc(path) < workerStartedAt.UtcDateTime) return;
-            var value = JsonSerializer.Deserialize<UpdateProgress>(UpdatePackage.ReadBounded(path, 16 * 1024), UpdatePackage.Json);
-            if (value is null || value.AttemptId != attemptId.ToString("D")) return;
-            Heading.Text = value.Item;
-            Status.Text = value.Total is > 0 ? $"处理中 · {value.Current} / {value.Total}" : "处理中 · 请稍候";
-            Progress.IsIndeterminate = value.Total is not > 0;
-            if (value.Total is > 0)
-            {
-                Progress.Maximum = value.Total.Value;
-                Progress.Value = Math.Clamp(value.Current, 0, value.Total.Value);
-            }
+            using var document = JsonDocument.Parse(UpdatePackage.ReadBounded(path, 16 * 1024));
+            if (!document.RootElement.TryGetProperty("attemptId", out var id) || id.GetString() != attemptId.ToString("D")) return;
+            var sample = OperationProgressSample.Read(document.RootElement, File.GetLastWriteTimeUtc(path));
+            details.Apply(sample, DateTimeOffset.UtcNow);
+            Heading.Text = OperationProgressDetails.Clean(sample.Action);
+            Status.Text = sample.Percent is { } percent ? $"本步骤 {percent:0}%" : "正在处理 · 总量暂不可用";
+            Progress.IsIndeterminate = sample.Percent is null;
+            Progress.Maximum = 100;
+            Progress.Value = sample.Percent ?? 0;
             Detail.Text = applicationMode
                 ? "控制中心和托盘会在更新期间退出；Novora 业务服务短暂停止后恢复，PostgreSQL 保持运行。"
                 : "控制中心和托盘会在替换前退出；Novora 业务服务和 PostgreSQL 保持运行。";
@@ -261,6 +262,7 @@ public partial class ClientUpdateWindow : Window
     private void Finish(int exitCode, string title, string message, string tone)
     {
         finished = true;
+        details.Apply(null, DateTimeOffset.UtcNow, true);
         ExitCode = exitCode;
         Heading.Text = title;
         Status.Text = tone switch { "success" => "已完成", "warning" => "已回退或取消", _ => "需要处理" };

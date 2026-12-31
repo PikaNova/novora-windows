@@ -1,6 +1,7 @@
-<Window x:Class="Novora.Updater.ComponentUpdateWindow"
+﻿<Window x:Class="Novora.Updater.ComponentUpdateWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:Novora.Updater"
         Title="Novora 更新" Width="1120" Height="820" MinWidth="900" MinHeight="660"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="True" ResizeMode="CanResize"
         Background="{DynamicResource WindowBackground}" Foreground="{DynamicResource TextPrimary}">
@@ -163,6 +164,7 @@
                             <ProgressBar Value="{Binding State.ProgressPercent}" Minimum="0" Maximum="100"
                                          IsIndeterminate="{Binding State.IsIndeterminate}" Height="9" Margin="0,13,0,9" />
                             <TextBlock Text="{Binding State.StageDetail}" Style="{StaticResource BodyText}" />
+                            <local:ProgressDetailsView DataContext="{Binding Details}" />
                             <Border Background="{DynamicResource SoftBackground}" CornerRadius="5" Padding="11"
                                     Margin="0,12,0,0" >
                                 <StackPanel>

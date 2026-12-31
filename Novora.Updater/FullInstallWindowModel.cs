@@ -1,4 +1,4 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 
@@ -7,10 +7,12 @@ namespace Novora.Updater;
 public enum FullInstallStage
 {
     PrepareAndClose,
+    StopWrites,
     ProtectData,
     ReplaceProgram,
     RestoreDataAndServices,
-    VerifyAndStart
+    VerifyAndStart,
+    CommitAndLaunch
 }
 
 public enum FullInstallStageState
@@ -65,20 +67,24 @@ public sealed class FullInstallWindowModel : INotifyPropertyChanged
 {
     private readonly List<FullInstallStageModel> stages =
     [
-        new(FullInstallStage.PrepareAndClose, "准备与关闭旧版"),
+        new(FullInstallStage.PrepareAndClose, "准备与校验"),
+        new(FullInstallStage.StopWrites, "停止写入"),
         new(FullInstallStage.ProtectData, "保护数据"),
-        new(FullInstallStage.ReplaceProgram, "替换程序"),
-        new(FullInstallStage.RestoreDataAndServices, "恢复数据与服务"),
-        new(FullInstallStage.VerifyAndStart, "验证并启动")
+        new(FullInstallStage.ReplaceProgram, "部署与自检"),
+        new(FullInstallStage.RestoreDataAndServices, "迁移与激活"),
+        new(FullInstallStage.VerifyAndStart, "启动与验证"),
+        new(FullInstallStage.CommitAndLaunch, "提交与启动界面")
     ];
 
-    private int currentStageIndex;
+    public OperationProgressDetails Details { get; } = new();
+    private IReadOnlyList<InstallStepView> steps = [];
+    public IReadOnlyList<InstallStepView> Steps { get => steps; private set => SetField(ref steps, value); }
     private string targetVersion = "等待读取";
     private string currentAction = "正在等待安装事务开始";
-    private string currentStageText = "准备与关闭旧版";
+    private string currentStageText = "准备与校验";
     private string statusText = "安装进行中";
     private string elapsedText = "已用时 0 秒";
-    private string stepsSummary = "已完成 0 · 当前 1 · 待办 4";
+    private string stepsSummary = "等待实际安装计划";
     private string resultText = "";
     private string failureStage = "";
     private string failureReason = "";
@@ -104,7 +110,7 @@ public sealed class FullInstallWindowModel : INotifyPropertyChanged
     public string RollbackStatus { get => rollbackStatus; private set => SetField(ref rollbackStatus, value); }
     public bool HasPercent { get => hasPercent; private set => SetField(ref hasPercent, value); }
     public double ProgressValue { get => progressValue; private set => SetField(ref progressValue, value); }
-    public string PercentText => HasPercent ? $"{ProgressValue:0}%" : "";
+    public string PercentText => HasPercent ? $"本步骤 {ProgressValue:0}%" : "";
     public bool IsIndeterminate => !HasPercent && !IsTerminal;
     public bool IsTerminal { get => isTerminal; private set => SetField(ref isTerminal, value); }
     public bool IsSuccess { get => isSuccess; private set => SetField(ref isSuccess, value); }
@@ -115,19 +121,23 @@ public sealed class FullInstallWindowModel : INotifyPropertyChanged
     {
         if (!string.IsNullOrWhiteSpace(targetVersion)) TargetVersion = targetVersion;
         if (!string.IsNullOrWhiteSpace(defaultLogPath)) LogPath = defaultLogPath;
-        ApplyStageStates(0, FullInstallStageState.Current);
+        stages[0].SetState(FullInstallStageState.Current);
     }
 
     public void Apply(FullInstallProgressSnapshot snapshot)
     {
         if (!string.IsNullOrWhiteSpace(snapshot.TargetVersion)) TargetVersion = snapshot.TargetVersion!;
-        if (!string.IsNullOrWhiteSpace(snapshot.Action)) CurrentAction = snapshot.Action!;
+        if (!string.IsNullOrWhiteSpace(snapshot.Action)) CurrentAction = OperationProgressDetails.Clean(snapshot.Action!);
         CurrentStageText = snapshot.StageLabel;
         StatusText = snapshot.Status == "awaiting-initialization" ? "等待初始化"
+            : snapshot.Status == "awaiting-client-launch" ? "等待启动界面"
+            : snapshot.Status == "client-launch-failed" ? "应用已提交，界面启动失败"
+            : snapshot.Status == "rolled-back" ? "安装未完成，已回滚"
+            : snapshot.Status == "rollback-failed" ? "自动恢复未完成"
             : snapshot.IsSuccess ? (snapshot.MetadataPending ? "安装完成，登记待重试" : "安装完成")
             : snapshot.IsFailure ? "安装未完成" : "安装进行中";
         ElapsedText = FormatElapsed(snapshot.Elapsed);
-        HasPercent = snapshot.Percent is not null;
+        HasPercent = snapshot.Percent is not null && !snapshot.IsTerminal;
         ProgressValue = snapshot.Percent ?? 0;
         OnPropertyChanged(nameof(PercentText));
         ResultText = snapshot.ResultText ?? "";
@@ -141,22 +151,19 @@ public sealed class FullInstallWindowModel : INotifyPropertyChanged
         OnPropertyChanged(nameof(IsIndeterminate));
         OnPropertyChanged(nameof(ShowResult));
 
-        currentStageIndex = (int)snapshot.Stage;
-        ApplyStageStates(currentStageIndex, snapshot.IsFailure ? FullInstallStageState.Failed : snapshot.IsSuccess ? FullInstallStageState.Completed : FullInstallStageState.Current);
-        var completed = stages.Count(stage => stage.State == FullInstallStageState.Completed);
-        var pending = stages.Count - completed - (IsTerminal ? 0 : 1);
-        StepsSummary = IsTerminal && IsSuccess
-            ? $"已完成 {stages.Count} · 当前 0 · 待办 0"
-            : $"已完成 {Math.Max(0, completed)} · 当前 {(IsTerminal ? 0 : currentStageIndex + 1)} · 待办 {Math.Max(0, pending)}";
-    }
-
-    private void ApplyStageStates(int current, FullInstallStageState currentState)
-    {
-        for (var index = 0; index < stages.Count; index++)
+        Details.Apply(snapshot.Sample, DateTimeOffset.UtcNow, snapshot.IsTerminal);
+        Steps = snapshot.Steps ?? [];
+        foreach (var group in stages)
         {
-            var state = index < current ? FullInstallStageState.Completed : index == current ? currentState : FullInstallStageState.Pending;
-            stages[index].SetState(state);
+            var members = Steps.Where(step => InstallStageCatalog.Group(step.Id) == group.Stage).ToArray();
+            var state = members.Any(step => step.StateText == "失败") ? FullInstallStageState.Failed
+                : members.Length > 0 && members.All(step => step.StateText is "已完成" or "已跳过") ? FullInstallStageState.Completed
+                : group.Stage == snapshot.Stage && !snapshot.IsTerminal ? FullInstallStageState.Current
+                : group.Stage == snapshot.Stage && snapshot.IsFailure ? FullInstallStageState.Failed : FullInstallStageState.Pending;
+            group.SetState(state);
         }
+        StepsSummary = Steps.Count == 0 ? "等待事务阶段记录"
+            : $"已完成 {Steps.Count(s => s.StateText == "已完成")} · 跳过 {Steps.Count(s => s.StateText == "已跳过")} · 共 {Steps.Count} 步";
     }
 
     private static string FormatElapsed(TimeSpan elapsed)
@@ -252,7 +259,9 @@ public sealed record FullInstallProgressSnapshot(
     string? FailureReason,
     string? LogPath,
     string? RollbackStatus,
-    bool MetadataPending = false);
+    bool MetadataPending = false,
+    OperationProgressSample? Sample = null,
+    IReadOnlyList<InstallStepView>? Steps = null);
 
 public static class FullInstallProgressReader
 {
@@ -261,13 +270,29 @@ public static class FullInstallProgressReader
         ArgumentNullException.ThrowIfNull(options);
         var progress = ReadObject(options.ProgressPath, startedAt.UtcDateTime, options.AttemptId);
         var result = ReadObject(options.ResultPath, startedAt.UtcDateTime, options.AttemptId);
+        var journal = ReadJournal(options.JournalPath, options.AttemptId);
+        var phaseId = GetString(progress, "phaseId");
+        var journalPhase = GetString(journal, "CurrentStage");
         var rawStage = GetString(progress, "stage") ?? "";
         var action = GetString(progress, "item") ?? GetString(progress, "message");
-        var stage = MapStage(rawStage, action, null);
+        var stage = phaseId is { Length: > 0 } ? InstallStageCatalog.Group(phaseId)
+            : journalPhase is { Length: > 0 } ? InstallStageCatalog.Group(journalPhase) : MapStage(rawStage, action, null);
+        var sample = progress is { } p ? OperationProgressSample.Read(p, File.GetLastWriteTimeUtc(options.ProgressPath)) : null;
+        var plan = ReadArray(progress, "planStages");
+        var completed = ReadArray(journal, "CompletedStages");
+        var skipped = ReadArray(progress, "skippedStages");
+        var failed = GetString(journal, "FailedStage");
+        var steps = plan.Select(id => new InstallStepView(id, InstallStageCatalog.Label(id),
+            id == failed ? "失败" : skipped.Contains(id) ? "已跳过" : completed.Contains(id) ? "已完成"
+            : id == journalPhase ? "进行中" : "待处理")).ToArray();
+        if (GetString(journal, "Status") is "RollingBack" or "RolledBack" or "RecoveryRequired")
+        {
+            action = GetString(journal, "Status") switch { "RollingBack" => "正在恢复原程序与服务", "RolledBack" => "已回滚原程序与服务", _ => "恢复未完成，请保留恢复记录" };
+            if (sample is not null) sample = sample with { Action = action, Current = 0, Total = null, Bytes = 0, BytesTotal = null, Files = 0, FilesTotal = null, Status = "recovery" };
+        }
         var status = GetString(result, "status") ?? GetString(progress, "status") ?? "running";
-        var percent = ReadPercent(progress);
-        var elapsedSeconds = GetInt64(progress, "elapsedSeconds");
-        var elapsed = elapsedSeconds is >= 0 ? TimeSpan.FromSeconds(elapsedSeconds.Value) : DateTimeOffset.UtcNow - startedAt;
+        var percent = sample?.Percent;
+        var elapsed = DateTimeOffset.UtcNow - startedAt;
         var resultOk = GetBool(result, "ok");
         var isSuccess = resultOk == true;
         var awaitingInitialization = status == "awaiting-initialization";
@@ -276,18 +301,26 @@ public static class FullInstallProgressReader
         var terminal = isSuccess || isFailure || awaitingInitialization || awaitingClientLaunch;
         var targetVersion = GetString(result, "version") ?? options.TargetVersion;
         var failureReason = GetString(result, "error") ?? (status == "failed" ? GetString(progress, "message") : null);
-        var rollback = GetRollbackStatus(result);
+        var rollback = GetString(journal, "Status") switch
+        {
+            "RolledBack" => "已恢复原程序与服务。",
+            "RecoveryRequired" => "自动恢复未完成；请保留恢复记录并查看日志。",
+            "RollingBack" => "正在恢复原程序与服务。", _ => GetRollbackStatus(result)
+        };
+        if (isFailure && GetString(journal, "Status") == "RolledBack") status = "rolled-back";
+        if (isFailure && GetString(journal, "Status") == "RecoveryRequired") status = "rollback-failed";
         var metadataPending = GetBool(result, "metadataPending") == true;
         var resultText = isSuccess ? DescribeSuccess(result, targetVersion) : awaitingInitialization ? DescribeInitialization() : awaitingClientLaunch ? "程序已提交，正在启动控制中心和托盘。" : null;
-        if (isSuccess || awaitingInitialization || awaitingClientLaunch) stage = FullInstallStage.VerifyAndStart;
+        if (isSuccess || awaitingClientLaunch) stage = FullInstallStage.CommitAndLaunch;
+        if (awaitingInitialization) stage = FullInstallStage.VerifyAndStart;
         if (awaitingInitialization) action = "完成初始化后验证服务与数据库";
         if (awaitingClientLaunch) action = "安装器正在启动控制中心和托盘";
 
         return new FullInstallProgressSnapshot(
             stage, StageLabel(stage), action, targetVersion, status,
             elapsed < TimeSpan.Zero ? TimeSpan.Zero : elapsed, percent, terminal, isSuccess, isFailure,
-            resultText, isFailure ? StageLabel(MapFailureStage(failureReason)) : null,
-            failureReason, options.LogPath, rollback, metadataPending);
+            resultText, isFailure ? failed is { Length: > 0 } ? InstallStageCatalog.Label(failed) : StageLabel(MapFailureStage(failureReason)) : null,
+            failureReason, options.LogPath, rollback, metadataPending, sample, steps);
     }
 
     public static FullInstallProgressSnapshot? ReadResult(FullInstallWindowOptions options)
@@ -312,7 +345,7 @@ public static class FullInstallProgressReader
     private static string DescribeInitialization() => "程序已部署。请在 Novora 初始化向导完成配置；服务与数据库验证通过后才会完成安装。";
     private static string DescribeSuccess(JsonElement? result, string? version)
     {
-        var details = GetString(result, "healthStatus") switch
+        var details = GetString(result, "status") == "client-launch-failed" ? "应用已提交，但控制中心或托盘启动失败；请查看安装交接日志。" : GetString(result, "healthStatus") switch
         {
             "deferred-initialization" => "请完成初始化以验证服务和数据库。",
             "deferred-stopped" => "服务保持原停止状态；运行健康待启动后验证。",
@@ -322,24 +355,6 @@ public static class FullInstallProgressReader
             details += "应用和卸载登记待下次运行安装器重试。";
         return $"Novora {version ?? "新版"} 已完成安装。{details}";
     }
-
-    private static double? ReadPercent(JsonElement? progress)
-    {
-        if (progress is null) return null;
-        var value = progress.Value;
-        var current = GetInt64(value, "current") ?? 0;
-        var total = GetInt64(value, "total") ?? 0;
-        var bytesCurrent = GetInt64(value, "bytesCurrent") ?? 0;
-        var bytesTotal = GetInt64(value, "bytesTotal") ?? 0;
-        var filesCurrent = GetInt64(value, "filesCurrent") ?? 0;
-        var filesTotal = GetInt64(value, "filesTotal") ?? 0;
-        if (bytesTotal > 0) return ToPercent(bytesCurrent, bytesTotal);
-        if (filesTotal > 0) return ToPercent(filesCurrent, filesTotal);
-        if (total > 0) return ToPercent(current, total);
-        return null;
-    }
-
-    private static double ToPercent(long current, long total) => Math.Clamp(current * 100d / total, 0, 100);
 
     private static FullInstallStage MapStage(string rawStage, string? action, string? journalPhase)
     {
@@ -356,11 +371,13 @@ public static class FullInstallProgressReader
 
     private static string StageLabel(FullInstallStage stage) => stage switch
     {
-        FullInstallStage.PrepareAndClose => "准备与关闭旧版",
+        FullInstallStage.PrepareAndClose => "准备与校验",
+        FullInstallStage.StopWrites => "停止写入",
+        FullInstallStage.CommitAndLaunch => "提交与启动界面",
         FullInstallStage.ProtectData => "保护数据",
-        FullInstallStage.ReplaceProgram => "替换程序",
-        FullInstallStage.RestoreDataAndServices => "恢复数据与服务",
-        _ => "验证并启动"
+        FullInstallStage.ReplaceProgram => "部署与自检",
+        FullInstallStage.RestoreDataAndServices => "迁移与激活",
+        _ => "启动与验证"
     };
 
     private static FullInstallStage MapFailureStage(string? error)
@@ -379,6 +396,22 @@ public static class FullInstallProgressReader
         if (state == "rollback-failed") return "自动恢复未完成；请保留恢复记录并查看日志。";
         var status = GetString(result, "rollbackStatus");
         return string.IsNullOrWhiteSpace(status) ? "结果文件未记录回滚状态。" : status;
+    }
+    private static string[] ReadArray(JsonElement? element, string name) =>
+        element is { } e && e.TryGetProperty(name, out var array) && array.ValueKind == JsonValueKind.Array
+            ? array.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()!).ToArray() : [];
+
+    private static JsonElement? ReadJournal(string? path, string? attemptId)
+    {
+        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(attemptId) || !File.Exists(path)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(path));
+            if (!doc.RootElement.TryGetProperty("Checkpoint", out var checkpoint) ||
+                !string.Equals(GetString(checkpoint, "AttemptId"), attemptId, StringComparison.OrdinalIgnoreCase)) return null;
+            return doc.RootElement.Clone();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { return null; }
     }
     private static JsonElement? ReadObject(string? path, DateTime? notBefore, string? attemptId)
     {
@@ -402,7 +435,7 @@ public static class FullInstallProgressReader
 
     private static long? GetInt64(JsonElement? element, string name)
     {
-        if (element is null || !element.Value.TryGetProperty(name, out var value)) return null;
+        if (element is null || !element.Value.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.Number) return null;
         return value.TryGetInt64(out var number) ? number : null;
     }
 

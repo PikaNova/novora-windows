@@ -1,4 +1,4 @@
-using System.IO.Compression;
+﻿using System.IO.Compression;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -15,7 +15,10 @@ public sealed record GitHubMirror(string Name, string Template);
 public sealed record UpdateTrust(string Repository, string PublicKeyPem, string? AuthorBaseUrl = null,
     IReadOnlyList<GitHubMirror>? GithubMirrors = null);
 public sealed record UpdateProgress(string Item, long Current = 0, long? Total = null, string? AttemptId = null,
-    string? Source = null, long? BytesPerSecond = null);
+    string? Source = null, long? BytesPerSecond = null, string? PhaseId = null, string Unit = "items",
+    DateTimeOffset? UpdatedAt = null, string Status = "running", int TimeoutSeconds = 0,
+    int HealthAttempt = 0, int HealthRemainingSeconds = 0, string? LastResponse = null,
+    string? CheckId = null, string? CheckState = null, IReadOnlyDictionary<string, string>? Checks = null);
 public sealed record ComponentRequirement(string Component, string MinimumVersion, string? MaximumVersion = null);
 
 public static class UpdatePackage
@@ -353,7 +356,7 @@ public static class UpdatePackage
                 if (written != entry.Length) throw new InvalidDataException("解压文件不完整。");
             }
             current += entry.Length;
-            progress?.Report(new("正在解压应用文件", current, total));
+            progress?.Report(new("正在解压应用文件", current, total, PhaseId: "extracting", Unit: "bytes"));
         }
         var requiredFiles = payloadType switch
         {

@@ -3,6 +3,11 @@ param([string]$InstallRoot = "$env:ProgramFiles\Novora", [string]$DataRoot = "$e
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'operation-progress.ps1')
 $warnings = @()
+function Write-InspectionProgress([int]$Current, [int]$Total, [string]$Message) {
+  try { [Console]::Error.WriteLine("NOVORA_INSPECT_PROGRESS|$Current|$Total|$Message") } catch { }
+}
+$inspectionTotal = 7
+Write-InspectionProgress 0 $inspectionTotal '正在启动检查脚本'
 function Read-ServiceConfig([string]$Name) {
   try {
     $item = Get-CimInstance Win32_Service -Filter "Name='$Name'" -ErrorAction Stop
@@ -26,6 +31,7 @@ function Read-ServiceConfig([string]$Name) {
     return @{ state = $item.State; startMode = $item.StartMode; pid = $item.ProcessId; recovery = $recovery }
   } catch { return @{ state = '无法读取'; startMode = 'Unknown'; pid = 0; recovery = '未知' } }
 }
+Write-InspectionProgress 1 $inspectionTotal '正在读取 Windows 服务状态'
 $firewall = '未知'
 $lanAccess = $null
 $rules = $null
@@ -46,8 +52,10 @@ if ($null -ne $rules) {
     }) -join [Environment]::NewLine
   }
 }
+Write-InspectionProgress 2 $inspectionTotal '正在读取防火墙规则'
 $state = $null
 try { $state = Get-Content -LiteralPath (Join-Path $DataRoot 'config\windows-initialized.json') -Raw | ConvertFrom-Json } catch { }
+Write-InspectionProgress 3 $inspectionTotal '正在读取初始化记录'
 $backupSchedule = '未知'
 $backupDaily = $null
 $task = $null
@@ -60,6 +68,7 @@ if ($null -ne $task) {
   $backupDaily = [bool]($task -and $task.State -ne 'Disabled')
   $backupSchedule = if ($task) { "$($task.State) · $($task.Triggers.StartBoundary -join ', ')" } else { '未配置' }
 }
+Write-InspectionProgress 4 $inspectionTotal '正在读取自动备份计划'
 $applicationRoot = $InstallRoot
 $activePath = Join-Path $InstallRoot 'active-version.json'
 if (Test-Path -LiteralPath $activePath -PathType Leaf) {
@@ -74,9 +83,11 @@ if (Test-Path -LiteralPath $activePath -PathType Leaf) {
     }
   } catch { $warnings += '活动版本目录无法读取，请检查 active-version.json。' }
 }
+Write-InspectionProgress 5 $inspectionTotal '正在定位活动版本与运行时'
 $postgresRoot = Get-NovoraPostgresRoot $InstallRoot
+# The service host is part of the active version payload. Keep legacy root installs working when no active pointer exists.
 $files = @(
-  @{ name = 'NovoraServiceHost.exe'; path = (Join-Path $InstallRoot 'NovoraServiceHost.exe'); required = $true },
+  @{ name = 'NovoraServiceHost.exe'; path = (Join-Path $applicationRoot 'NovoraServiceHost.exe'); required = $true },
   @{ name = 'runtime\node.exe'; path = (Join-Path $InstallRoot 'runtime\node.exe'); required = $true },
   @{ name = 'runtime\postgres\bin\initdb.exe'; path = (Join-Path $postgresRoot 'bin\initdb.exe'); required = $true },
   @{ name = 'runtime\postgres\bin\pg_ctl.exe'; path = (Join-Path $postgresRoot 'bin\pg_ctl.exe'); required = $true },
@@ -91,6 +102,7 @@ $files = @(
   @{ name = 'backup.ps1'; path = (Join-Path $InstallRoot 'backup.ps1'); required = $true },
   @{ name = 'tray\NovoraTray.exe'; path = (Join-Path $InstallRoot 'tray\NovoraTray.exe'); required = $false }
 )
+Write-InspectionProgress 6 $inspectionTotal '正在检查运行文件并整理结果'
 [ordered]@{
   service = (Read-ServiceConfig 'Novora')
   database = (Read-ServiceConfig 'NovoraPostgreSQL')
