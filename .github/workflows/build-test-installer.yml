@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: Novora-future branch, tag or commit to package
+        description: PikaNova/Novora branch, tag or commit to package
         required: true
         default: main
         type: string
@@ -26,22 +26,12 @@ jobs:
       - name: Check out Windows repository
         uses: actions/checkout@v4
 
-      - name: Require source checkout token
-        shell: pwsh
-        env:
-          SOURCE_TOKEN: ${{ secrets.NOVORA_SOURCE_TOKEN }}
-        run: |
-          if ([string]::IsNullOrWhiteSpace($env:SOURCE_TOKEN)) {
-            throw 'Missing NOVORA_SOURCE_TOKEN. Add a fine-grained PAT with Contents: Read on PikaNova/Novora-future under Settings > Secrets and variables > Actions.'
-          }
-
       - name: Check out Novora source
         uses: actions/checkout@v4
         with:
-          repository: PikaNova/Novora-future
+          repository: PikaNova/Novora
           ref: ${{ inputs.source_ref }}
           path: novora-source
-          token: ${{ secrets.NOVORA_SOURCE_TOKEN }}
 
       - uses: actions/setup-node@v4
         with:

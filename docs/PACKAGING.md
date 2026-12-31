@@ -16,7 +16,7 @@
 还需要一份 Novora 主项目源码 checkout：
 
 - 本地：`G:/Documents/Codex/Novora-Develop/Novora-development/novora-main-latest`
-- 或任意 `PikaNova/Novora`、`PikaNova/Novora-future` 的 release/tag checkout
+- 或任意 `PikaNova/Novora` 的 release/tag checkout；私有 `Novora-future` 仅用于本地构建，不能作为免费签名申请的公开构建来源
 
 该 checkout 必须包含 `package.json` 与 `package-lock.json`；`dist/`、`server-build/` 由构建过程生成。
 
@@ -48,7 +48,7 @@ $env:NOVORA_SOURCE_ROOT = 'G:/Documents/Codex/Novora-Develop/Novora-development/
 
 ### GitHub 测试包
 
-在 [Windows 仓库 Actions](https://github.com/PikaNova/novora-windows/actions/workflows/build-test-installer.yml) 手动运行 **Build Windows test installer**。工作流分支选包含本轮 Windows 改动的远端分支；`source_ref` 填另一个仓库 `PikaNova/Novora-future` 的业务源码分支、标签或提交。下载生成的 `novora-windows-test-*` artifact，保留同包的 `build-info.json` 以对应源码提交。工作流依赖 `windows-release` environment 中的只读源码凭据 `NOVORA_SOURCE_TOKEN` 和在线更新签名密钥 `NOVORA_UPDATE_SIGNING_KEY_PEM`。runner 仅从该密钥派生公钥并注入 `updater/trust.json`，私钥不写入 payload 或 artifact；缺少密钥或格式错误时构建失败。该工作流不传完整安装载荷签名参数、不创建 Release；产物仅供隔离 VM 测试。
+在 [Windows 仓库 Actions](https://github.com/PikaNova/novora-windows/actions/workflows/build-test-installer.yml) 手动运行 **Build Windows test installer**。工作流分支选包含本轮 Windows 改动的远端分支；`source_ref` 填公开仓库 `PikaNova/Novora` 的业务源码分支、标签或提交。下载生成的 `novora-windows-test-*` artifact，保留同包的 `build-info.json` 以对应源码提交。工作流只依赖 `windows-release` environment 中的在线更新签名密钥 `NOVORA_UPDATE_SIGNING_KEY_PEM`；公开源码不需要只读源码凭据。runner 仅从该密钥派生公钥并注入 `updater/trust.json`，私钥不写入 payload 或 artifact；缺少密钥或格式错误时构建失败。该工作流不传完整安装载荷签名参数、不创建 Release；产物仅供隔离 VM 测试。
 
 正式签名构建只在可信发行环境进行。载荷签名覆盖产品、版本、应用 build ID 和完整文件清单；它不等于 Setup EXE 的 Authenticode 签名。正式发行须单独验证 Setup 的签名与发布者证书，在线更新公钥信任配置与完整安装载荷签名分开配置；测试 workflow 当前不使用完整安装载荷签名私钥。
 
