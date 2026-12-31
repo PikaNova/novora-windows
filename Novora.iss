@@ -20,6 +20,9 @@
 #ifndef SetupLauncherHash
   #error build.ps1 must pass the staged launcher SHA256
 #endif
+#ifndef InstallerPayloadArchive
+  #define InstallerPayloadArchive "..\..\artifacts\windows\installer-payload.zip"
+#endif
 
 [Setup]
 AppId={{4B9F8E0C-7A58-4F2D-BF62-4E9E7F5E8C12}
@@ -55,7 +58,10 @@ Source: "stop-running-clients.ps1"; Flags: dontcopy
 Source: "prepare-attempt-directory.ps1"; Flags: dontcopy
 Source: "require-runtime-restart.ps1"; Flags: dontcopy
 ; Full installer payloads are always staged and applied by NovoraUpdater.
-Source: "{#PayloadDir}\*"; DestDir: "{code:GetAttemptRoot}"; Flags: recursesubdirs ignoreversion
+Source: "{#InstallerPayloadArchive}"; DestDir: "{code:GetAttemptRoot}"; Flags: ignoreversion; Check: IsUpgradeInstall
+Source: "{#PayloadDir}\updater\NovoraUpdater.exe"; DestDir: "{code:GetAttemptRoot}\updater"; Flags: ignoreversion; Check: IsUpgradeInstall
+; Fresh installs and repair copy the complete payload directly. Existing installs expand one archive in the visible updater.
+Source: "{#PayloadDir}\*"; DestDir: "{code:GetAttemptRoot}"; Flags: recursesubdirs ignoreversion; Check: IsDirectPayloadInstall
 
 [Icons]
 Name: "{userdesktop}\Novora"; Filename: "{app}\NovoraLauncher.exe"; WorkingDir: "{app}"; IconFilename: "{app}\favicon.ico"; Check: IsFreshInstall
@@ -100,6 +106,16 @@ end;
 function IsExistingInstall: Boolean;
 begin
   Result := ExistingInstall;
+end;
+
+function IsUpgradeInstall: Boolean;
+begin
+  Result := ExistingInstall and not RepairMode;
+end;
+
+function IsDirectPayloadInstall: Boolean;
+begin
+  Result := not ExistingInstall or RepairMode;
 end;
 
 function IsFreshInstall: Boolean;

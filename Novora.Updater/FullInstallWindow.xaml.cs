@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Security.Principal;
 using System.Windows;
 using System.Windows.Threading;
@@ -13,6 +14,10 @@ public partial class FullInstallWindow : Window
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private readonly DateTimeOffset startedAt;
     private bool finished;
+    private bool extractingPayload;
+    private int payloadFilesCompleted;
+    private int payloadFilesTotal;
+    private string currentPhase = "启动安装";
     private string? requestedTheme;
 
     public int ExitCode { get; private set; } = 1;
@@ -61,6 +66,20 @@ public partial class FullInstallWindow : Window
     {
         try
         {
+            if (options.InstallKind == "existing" && File.Exists(Path.Combine(options.AttemptRoot!, "installer-payload.zip")))
+            {
+                currentPhase = "展开新版载荷";
+                extractingPayload = true;
+                var extractionProgress = new Progress<PayloadExtractionProgress>(progress =>
+                {
+                    payloadFilesCompleted = progress.Current;
+                    payloadFilesTotal = progress.Total;
+                });
+                try { await Task.Run(() => ExtractPayloadArchive(options.AttemptRoot!, extractionProgress)); }
+                finally { extractingPayload = false; }
+            }
+
+            currentPhase = "启动管理员事务";
             var workerPath = Path.Combine(options.AttemptRoot!, "updater", "NovoraUpdater.exe");
             if (!File.Exists(workerPath)) throw new FileNotFoundException("暂存安装包缺少管理员安装程序。", workerPath);
             using var identity = WindowsIdentity.GetCurrent();
@@ -103,12 +122,71 @@ public partial class FullInstallWindow : Window
         }
         catch (Exception error)
         {
-            Fail("启动安装", error.Message, "安装未执行或未能确认结果。", 1);
+            Fail(currentPhase, error.Message, "安装未执行或未能确认结果。", 1);
         }
+    }
+
+    private sealed record PayloadExtractionProgress(int Current, int Total, string EntryName);
+
+    private static void ExtractPayloadArchive(string attemptRoot, IProgress<PayloadExtractionProgress> progress)
+    {
+        var root = Path.GetFullPath(attemptRoot);
+        var archivePath = Path.Combine(root, "installer-payload.zip");
+        if (!File.Exists(archivePath)) throw new FileNotFoundException("安装暂存目录缺少新版载荷归档。", archivePath);
+        using var archive = ZipFile.OpenRead(archivePath);
+        var files = archive.Entries.Where(entry => !string.IsNullOrEmpty(entry.Name)).ToArray();
+        if (files.Length == 0) throw new InvalidDataException("新版安装载荷为空。");
+        var rootPrefix = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var completed = 0;
+        progress.Report(new PayloadExtractionProgress(0, files.Length, ""));
+        foreach (var entry in archive.Entries)
+        {
+            var relative = entry.FullName.Replace('\\', '/');
+            var segments = relative.TrimEnd('/').Split('/');
+            if (relative.Length == 0 || relative.StartsWith("/", StringComparison.Ordinal) || Path.IsPathRooted(relative) ||
+                segments.Any(segment => segment is "" or "." or ".." || segment.Contains(':')) ||
+                (entry.ExternalAttributes & (int)FileAttributes.ReparsePoint) != 0 ||
+                ((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
+                throw new InvalidDataException("新版载荷包含无效或越界路径，未开始移除旧版本。");
+            relative = relative.Replace('/', Path.DirectorySeparatorChar);
+            var destination = Path.GetFullPath(Path.Combine(root, relative));
+            if (!destination.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase) || !seen.Add(relative))
+                throw new InvalidDataException("新版载荷包含重复或越界文件，未开始移除旧版本。");
+            if (entry.FullName.EndsWith("/", StringComparison.Ordinal))
+            {
+                Directory.CreateDirectory(destination);
+                continue;
+            }
+            var parent = Path.GetDirectoryName(destination)!;
+            Directory.CreateDirectory(parent);
+            for (var current = parent; current.StartsWith(root, StringComparison.OrdinalIgnoreCase) &&
+                !current.Equals(root, StringComparison.OrdinalIgnoreCase); current = Path.GetDirectoryName(current)!)
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidDataException("新版载荷目标目录包含重解析点，未开始移除旧版本。");
+            using var source = entry.Open();
+            using var target = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None);
+            source.CopyTo(target);
+            progress.Report(new PayloadExtractionProgress(++completed, files.Length, relative));
+        }
+        if (completed != files.Length) throw new InvalidDataException("新版载荷解包不完整，未开始移除旧版本。");
+        File.Delete(archivePath);
+        if (File.Exists(archivePath)) throw new IOException("新版载荷归档无法清理，未开始移除旧版本。");
     }
 
     private void ReadProgress()
     {
+        if (extractingPayload)
+        {
+            var action = payloadFilesTotal > 0
+                ? $"正在展开新版载荷（{payloadFilesCompleted}/{payloadFilesTotal}）"
+                : "正在读取新版安装载荷";
+            var percent = payloadFilesTotal > 0 ? payloadFilesCompleted * 100d / payloadFilesTotal : (double?)null;
+            model.Apply(new FullInstallProgressSnapshot(FullInstallStage.ReplaceProgram, "替换程序", action,
+                options.TargetVersion, "running", DateTimeOffset.UtcNow - startedAt, percent, false, false, false,
+                null, null, null, options.LogPath, null));
+            return;
+        }
         var snapshot = FullInstallProgressReader.Read(options, startedAt);
         model.Apply(snapshot);
     }
