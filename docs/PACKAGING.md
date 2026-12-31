@@ -50,6 +50,11 @@ $env:NOVORA_SOURCE_ROOT = 'G:/Documents/Codex/Novora-Develop/Novora-development/
 
 在 [Windows 仓库 Actions](https://github.com/PikaNova/novora-windows/actions/workflows/build-test-installer.yml) 手动运行 **Build Windows test installer**。工作流分支选包含本轮 Windows 改动的远端分支；先在 `source_repository` 选择公开的 `PikaNova/Novora` 或私有的 `PikaNova/Novora-future`，再在 `source_ref` 填对应的业务源码分支、标签或提交。下载生成的 `novora-windows-test-*` artifact，保留同包的 `build-info.json` 以对应源码提交。选择公开源码时只依赖 `windows-release` environment 中的在线更新签名密钥 `NOVORA_UPDATE_SIGNING_KEY_PEM`；选择私有 `Novora-future` 时还需要隐藏的只读源码凭据 `NOVORA_SOURCE_TOKEN`。runner 仅从该密钥派生公钥并注入 `updater/trust.json`，私钥不写入 payload 或 artifact；缺少密钥或格式错误时构建失败。该工作流不传完整安装载荷签名参数、不创建 Release；产物仅供隔离 VM 测试。
 
+### GitHub 正式安装包候选构建
+
+在 Windows 仓库 Actions 中手动运行 **Build Windows release installer**，`source_ref` 填公开仓库 `PikaNova/Novora` 的稳定分支、标签或提交。该流程只从公开仓库取业务源码，不使用本地 `Novora-future` checkout；它会生成完整 `Novora-Setup-<version>.exe` 和 `release-status.json`，并上传 30 天的 release candidate artifact。
+
+签名密钥尚未配置时流程不会失败：它会继续生成可供隔离 Windows 实机验收的 `unsigned-candidate`，同时明确记录在线更新信任、完整安装载荷签名和 Setup Authenticode 的状态。可选的 `windows-release` environment secrets 为 `NOVORA_UPDATE_SIGNING_KEY_PEM` 和 `NOVORA_FULL_INSTALL_SIGNING_KEY_PEM`；配置后重新运行同一 `source_ref` 即可生成对应的签名载荷候选。该流程暂不自动创建公开 Release，避免未完成发布者签名的安装包被误标为正式版。
 正式签名构建只在可信发行环境进行。载荷签名覆盖产品、版本、应用 build ID 和完整文件清单；它不等于 Setup EXE 的 Authenticode 签名。正式发行须单独验证 Setup 的签名与发布者证书，在线更新公钥信任配置与完整安装载荷签名分开配置；测试 workflow 当前不使用完整安装载荷签名私钥。
 
 `build.ps1` 依次完成：

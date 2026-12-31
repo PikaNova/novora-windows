@@ -1,0 +1,202 @@
+name: Build Windows release installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: Public PikaNova/Novora branch, tag or commit to package
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-installer
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Windows installer from PikaNova/Novora@${{ inputs.source_ref }}
+    runs-on: windows-latest
+    environment: windows-release
+    timeout-minutes: 90
+    steps:
+      - name: Check out Windows repository
+        uses: actions/checkout@v4
+
+      - name: Check out public Novora source
+        uses: actions/checkout@v4
+        with:
+          repository: PikaNova/Novora
+          ref: ${{ inputs.source_ref }}
+          path: novora-source
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: novora-source/package-lock.json
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            throw 'Inno Setup 6 compiler was not installed.'
+          }
+
+      - name: Cache pinned runtimes
+        uses: actions/cache@v4
+        with:
+          path: |
+            artifacts/windows/*.zip
+            artifacts/windows/*.exe
+          key: novora-windows-runtimes-node24.18.0-pg16.10
+
+      - name: Read public source version
+        id: version
+        shell: pwsh
+        run: |
+          $version = (Get-Content novora-source/package.json -Raw | ConvertFrom-Json).version
+          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid Novora version: $version" }
+          if (-not (Test-Path -LiteralPath "novora-source/docs/CHANGELOG-$version.md")) {
+            throw "Missing release notes: docs/CHANGELOG-$version.md"
+          }
+          $commit = (git -C novora-source rev-parse --short=12 HEAD).Trim()
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+          Write-Host "Building public Novora $version ($commit) from ${{ inputs.source_ref }}"
+
+      - name: Verify Windows update engine
+        shell: pwsh
+        run: dotnet run --project Novora.Update.Tests -c Release
+
+      - name: Build complete Windows installer
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.NOVORA_UPDATE_SIGNING_KEY_PEM }}
+          FULL_INSTALL_SIGNING_KEY: ${{ secrets.NOVORA_FULL_INSTALL_SIGNING_KEY_PEM }}
+        run: |
+          $source = (Resolve-Path novora-source).Path
+          $output = (Resolve-Path .).Path + '\artifacts\windows'
+          $trustFile = Join-Path $env:RUNNER_TEMP 'novora-updater-trust.json'
+          $fullInstallKeyFile = Join-Path $env:RUNNER_TEMP 'novora-full-install-signing.pem'
+          $hasUpdateKey = -not [string]::IsNullOrWhiteSpace($env:UPDATE_SIGNING_KEY)
+          $hasFullInstallKey = -not [string]::IsNullOrWhiteSpace($env:FULL_INSTALL_SIGNING_KEY)
+          $rsa = $null
+
+          try {
+            if ($hasUpdateKey) {
+              $rsa = [System.Security.Cryptography.RSA]::Create()
+              $signingKey = $env:UPDATE_SIGNING_KEY.Trim()
+              $signingKey = $signingKey.Replace('\r\n', "`n").Replace('\n', "`n").Replace('\r', "`n")
+              $pemMatch = [regex]::Match(
+                $signingKey,
+                '-----BEGIN (?<label>[A-Z0-9 ]+)-----\s*(?<body>.*?)\s*-----END \k<label>-----',
+                [System.Text.RegularExpressions.RegexOptions]::Singleline
+              )
+              if (-not $pemMatch.Success) {
+                throw 'NOVORA_UPDATE_SIGNING_KEY_PEM must contain one complete PEM block with matching BEGIN and END lines.'
+              }
+              $keyBody = $pemMatch.Groups['body'].Value -replace '\s', ''
+              if ($keyBody -notmatch '^[A-Za-z0-9+/]+={0,2}$') {
+                throw 'NOVORA_UPDATE_SIGNING_KEY_PEM has an invalid PEM key body.'
+              }
+              $pemLines = [System.Collections.Generic.List[string]]::new()
+              for ($offset = 0; $offset -lt $keyBody.Length; $offset += 64) {
+                $length = [Math]::Min(64, $keyBody.Length - $offset)
+                $pemLines.Add($keyBody.Substring($offset, $length))
+              }
+              $signingKey = "-----BEGIN $($pemMatch.Groups['label'].Value)-----`n$($pemLines -join "`n")`n-----END $($pemMatch.Groups['label'].Value)-----"
+              try {
+                $rsa.ImportFromPem($signingKey)
+              } catch {
+                throw 'NOVORA_UPDATE_SIGNING_KEY_PEM contains a PEM block that cannot be imported.'
+              }
+              $publicKey = $rsa.ExportSubjectPublicKeyInfoPem()
+              $trust = [ordered]@{
+                repository = 'PikaNova/Novora'
+                authorBaseUrl = 'https://update.novorahub.top/'
+                publicKeyPem = $publicKey
+              }
+              [IO.File]::WriteAllText($trustFile, ($trust | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+            } else {
+              Write-Warning 'NOVORA_UPDATE_SIGNING_KEY_PEM is not configured; the installer will have online updates disabled.'
+            }
+
+            if ($hasFullInstallKey) {
+              [IO.File]::WriteAllText($fullInstallKeyFile, $env:FULL_INSTALL_SIGNING_KEY, [Text.UTF8Encoding]::new($false))
+            } else {
+              Write-Warning 'NOVORA_FULL_INSTALL_SIGNING_KEY_PEM is not configured; building an unsigned full-install candidate.'
+            }
+
+            $buildArgs = @('-SourceRoot', $source, '-OutputRoot', $output)
+            if ($hasUpdateKey) { $buildArgs += @('-UpdateTrustFile', $trustFile) }
+            if ($hasFullInstallKey) { $buildArgs += @('-FullInstallSigningKeyFile', $fullInstallKeyFile) }
+            & .\build.ps1 @buildArgs
+            if ($LASTEXITCODE -ne 0) { throw "Windows installer build failed with exit code $LASTEXITCODE." }
+          } finally {
+            if ($rsa) { $rsa.Dispose() }
+            if (Test-Path -LiteralPath $trustFile) { Remove-Item -LiteralPath $trustFile -Force }
+            if (Test-Path -LiteralPath $fullInstallKeyFile) { Remove-Item -LiteralPath $fullInstallKeyFile -Force }
+            $env:UPDATE_SIGNING_KEY = ''
+            $env:FULL_INSTALL_SIGNING_KEY = ''
+          }
+
+      - name: Validate and record release candidate
+        id: candidate
+        shell: pwsh
+        run: |
+          $stage = Join-Path (Get-Location) 'artifacts\windows\stage'
+          $installer = Get-ChildItem -LiteralPath (Join-Path (Get-Location) 'artifacts\windows\installer') -Filter 'Novora-Setup-*.exe' -File | Select-Object -First 1
+          if (-not $installer) { throw 'The complete Windows installer was not produced.' }
+          $buildInfo = Join-Path $stage 'build-info.json'
+          $manifest = Join-Path $stage 'payload-hashes.json'
+          if (-not (Test-Path -LiteralPath $buildInfo)) { throw 'build-info.json was not produced.' }
+          if (-not (Test-Path -LiteralPath $manifest)) { throw 'payload-hashes.json was not produced.' }
+          $payloadSignature = Test-Path -LiteralPath (Join-Path $stage 'payload-hashes.sig')
+          $updateTrust = Test-Path -LiteralPath (Join-Path $stage 'updater\trust.json')
+          $status = [ordered]@{
+            repository = 'PikaNova/Novora'
+            sourceRef = '${{ inputs.source_ref }}'
+            sourceCommit = '${{ steps.version.outputs.commit }}'
+            version = '${{ steps.version.outputs.version }}'
+            installer = $installer.Name
+            installerBytes = $installer.Length
+            onlineUpdateTrust = if ($updateTrust) { 'configured' } else { 'not-configured' }
+            fullInstallPayloadSignature = if ($payloadSignature) { 'configured' } else { 'not-configured' }
+            setupAuthenticode = 'not-run'
+            releaseUse = if ($payloadSignature -and $updateTrust) { 'signed-payload-candidate' } else { 'unsigned-candidate' }
+            generatedAtUtc = [DateTime]::UtcNow.ToString('o')
+          }
+          $statusPath = Join-Path (Get-Location) 'artifacts\windows\release-status.json'
+          $status | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $statusPath -Encoding utf8
+          $status | ConvertTo-Json -Depth 4
+          "signing=$($status.releaseUse)" >> $env:GITHUB_OUTPUT
+
+      - name: Show build info and release status
+        shell: pwsh
+        run: |
+          Get-Content artifacts/windows/stage/build-info.json
+          Get-Content artifacts/windows/release-status.json
+
+      - name: Upload Windows release candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: novora-windows-release-${{ steps.version.outputs.version }}-${{ steps.version.outputs.commit }}-${{ steps.candidate.outputs.signing }}
+          path: |
+            artifacts/windows/installer/*.exe
+            artifacts/windows/stage/build-info.json
+            artifacts/windows/stage/payload-files.json
+            artifacts/windows/stage/payload-hashes.json
+            artifacts/windows/stage/payload-hashes.sig
+            artifacts/windows/stage/updater/trust.json
+            artifacts/windows/release-status.json
+          if-no-files-found: error
+          retention-days: 30
