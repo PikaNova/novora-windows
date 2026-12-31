@@ -61,8 +61,13 @@ try {
   $run | ForEach-Object { Write-Output $_ }
   $windowText = [IO.File]::ReadAllText($windowSource)
   $setupText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'launch-setup.ps1'))
+  $buildText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'build.ps1'))
+  $innoText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Novora.iss'))
   Assert ($setupText.Contains('if ($clientLaunchPending) {') ) 'client launch finalizer runs after both successful and failed client startup'
   Assert ($setupText.Contains('client-launch-finalized status={0}') ) 'client launch finalizer records the observed startup status'
   Assert ($windowText -match 'if \(!finished\)\s*\{\s*e\.Cancel = true;\s*WindowState = WindowState\.Minimized;') 'window close is prevented and minimized until terminal worker result'
+  Assert ($buildText -match '\$payloadArchive = Join-Path \$OutputRoot' -and $buildText -match 'ZipArchiveMode]::Create' -and $buildText -match 'InstallerPayloadArchive') 'build creates the existing-install payload archive and passes it to Inno'
+  Assert ($innoText -match 'InstallerPayloadArchive' -and $innoText -match 'Check: IsUpgradeInstall' -and $innoText -match 'Check: IsDirectPayloadInstall') 'Inno selects the archive for upgrades and direct payload copy for fresh installs/repair'
+  Assert ($windowText -match 'ExtractPayloadArchive' -and $windowText -match 'ZipFile.OpenRead' -and $windowText -match 'payloadFilesCompleted' -and $windowText -match 'FileMode.Create') 'visible full-install window expands the archive with file progress before starting the worker'
   Write-Output 'INNO FULL UPGRADE SMOKE PASS (isolated recovery fixtures; SCM, process, database, health and result mocked)'
 } finally { Write-Output "Retained isolated fixtures: $root" }
