@@ -3,8 +3,16 @@ name: Build Windows test installer
 on:
   workflow_dispatch:
     inputs:
+      source_repository:
+        description: Source repository to package
+        required: true
+        default: PikaNova/Novora
+        type: choice
+        options:
+          - PikaNova/Novora
+          - PikaNova/Novora-future
       source_ref:
-        description: PikaNova/Novora branch, tag or commit to package
+        description: Branch, tag or commit to package
         required: true
         default: main
         type: string
@@ -18,7 +26,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build installer from ${{ inputs.source_ref }}
+    name: Build installer from ${{ inputs.source_repository }}@${{ inputs.source_ref }}
     runs-on: windows-latest
     environment: windows-release
     timeout-minutes: 60
@@ -26,12 +34,41 @@ jobs:
       - name: Check out Windows repository
         uses: actions/checkout@v4
 
-      - name: Check out Novora source
+      - name: Validate source repository selection
+        shell: pwsh
+        env:
+          SOURCE_REPOSITORY: ${{ inputs.source_repository }}
+        run: |
+          if ($env:SOURCE_REPOSITORY -notin @('PikaNova/Novora', 'PikaNova/Novora-future')) {
+            throw "Unsupported source repository: $env:SOURCE_REPOSITORY"
+          }
+
+      - name: Require future source checkout token
+        if: inputs.source_repository == 'PikaNova/Novora-future'
+        shell: pwsh
+        env:
+          SOURCE_TOKEN: ${{ secrets.NOVORA_SOURCE_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SOURCE_TOKEN)) {
+            throw 'Missing NOVORA_SOURCE_TOKEN. Add a fine-grained PAT with Contents: Read on PikaNova/Novora-future under Settings > Secrets and variables > Actions.'
+          }
+
+      - name: Check out public Novora source
+        if: inputs.source_repository == 'PikaNova/Novora'
         uses: actions/checkout@v4
         with:
           repository: PikaNova/Novora
           ref: ${{ inputs.source_ref }}
           path: novora-source
+
+      - name: Check out future Novora source
+        if: inputs.source_repository == 'PikaNova/Novora-future'
+        uses: actions/checkout@v4
+        with:
+          repository: PikaNova/Novora-future
+          ref: ${{ inputs.source_ref }}
+          path: novora-source
+          token: ${{ secrets.NOVORA_SOURCE_TOKEN }}
 
       - uses: actions/setup-node@v4
         with:
