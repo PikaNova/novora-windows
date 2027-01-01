@@ -146,30 +146,39 @@ try {
   $parentAcl = Acl-FromSddl 'O:BAD:P(A;OICIIO;GA;;;CO)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x116;;;BU)'
   $fixtureCreated = [NovoraStagingDirectories]::Create($fixture, $parentAcl.GetSecurityDescriptorBinaryForm())
   Require $fixtureCreated 'Fixture already exists.'
-  # A null SECURITY_ATTRIBUTES pointer asks Windows to inherit the parent ACL.
-  # Do not apply a protected ACL snapshot: Windows turns its inherited entries
-  # into explicit grants, which no longer represents the legacy input policy.
+  # Fixture-only raw assignment preserves the captured INHERITED_ACE flags.
+  # SetSecurityInfo normalizes those into explicit grants on protected DACLs,
+  # so it cannot initialize this legacy input. Production still uses its normal
+  # pinned, propagating SetSecurityInfo path for the actual migration.
   Add-Type -TypeDefinition @"
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 public static class NovoraLegacyAclFixture {
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool CreateDirectory(string path, IntPtr security);
-    public static void Create(string path) {
-        if (!CreateDirectory(path, IntPtr.Zero)) throw new Win32Exception();
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool SetKernelObjectSecurity(SafeFileHandle handle, uint info, byte[] descriptor);
+    public static void Set(SafeFileHandle handle, byte[] descriptor) {
+        if (!SetKernelObjectSecurity(handle, 0x80000005, descriptor)) throw new Win32Exception();
     }
 }
 "@
-  [NovoraLegacyAclFixture]::Create($data)
+  function Set-FixtureSnapshot([string]$Path, [string]$Sddl) {
+    $pin = [NovoraStagingDirectories]::Open($Path, $true)
+    try { [NovoraLegacyAclFixture]::Set($pin, (Acl-FromSddl $Sddl).GetSecurityDescriptorBinaryForm()) }
+    finally { $pin.Dispose() }
+  }
+  Require ([NovoraStagingDirectories]::Create($data, $stagingAcl.GetSecurityDescriptorBinaryForm())) 'Legacy data fixture already exists.'
+  Set-FixtureSnapshot $data $legacySddl
   $rootBefore = Get-Acl -LiteralPath $data
   Write-Host ('Live legacy root path: ' + $data + ' ACL: ' + $rootBefore.Sddl)
-  Require ($rootBefore.GetOwner($sidType).Value -in @($admins, $currentUser) -and
+  Require ($rootBefore.GetOwner($sidType).Value -eq $currentUser -and
     @((Get-DirectoryRules $rootBefore) | Where-Object { $_.IsInherited -and $_.IdentityReference.Value -eq $users -and
       $_.FileSystemRights -eq $rights::Write -and $_.InheritanceFlags -eq 'ContainerInherit' }).Count -eq 1) ('The fixture did not create the observed legacy root: ' + $rootBefore.Sddl)
 
   $config = Join-Path $data 'config'
-  [NovoraLegacyAclFixture]::Create($config)
+  Require ([NovoraStagingDirectories]::Create($config, $stagingAcl.GetSecurityDescriptorBinaryForm())) 'Legacy config fixture already exists.'
+  Set-FixtureSnapshot $config $configSddl
   $childBefore = Get-Acl -LiteralPath $config
   Write-Host ('Live legacy config ACL: ' + $childBefore.Sddl)
   Set-Content -LiteralPath (Join-Path $config 'keep.txt') -Value 'keep'
