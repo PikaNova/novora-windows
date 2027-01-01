@@ -146,17 +146,31 @@ try {
   $parentAcl = Acl-FromSddl 'O:BAD:P(A;OICIIO;GA;;;CO)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x116;;;BU)'
   $fixtureCreated = [NovoraStagingDirectories]::Create($fixture, $parentAcl.GetSecurityDescriptorBinaryForm())
   Require $fixtureCreated 'Fixture already exists.'
-  # Use Windows inheritance, as in the reported BA-owned VM directory. An
-  # owner-only native security descriptor has an empty DACL, not inherited access.
-  New-Item -ItemType Directory -Path $data | Out-Null
+  # Apply captured ACL entries through a pinned handle. This makes the legacy
+  # fixture deterministic across runner creation defaults; the production entry
+  # still performs every owner/rule/reparse check against real filesystem ACLs.
+  function Set-FixtureSnapshot([string]$Path, [string]$Sddl) {
+    $snapshot = Acl-FromSddl $Sddl
+    $raw = [Security.AccessControl.RawSecurityDescriptor]::new($snapshot.GetSecurityDescriptorBinaryForm(), 0)
+    $ownerBytes = New-Object byte[] $raw.Owner.BinaryLength
+    $daclBytes = New-Object byte[] $raw.DiscretionaryAcl.BinaryLength
+    $raw.Owner.GetBinaryForm($ownerBytes, 0)
+    $raw.DiscretionaryAcl.GetBinaryForm($daclBytes, 0)
+    $pin = [NovoraStagingDirectories]::Open($Path, $true)
+    try { [NovoraStagingDirectories]::SetProtectedAcl($pin, $ownerBytes, $daclBytes) }
+    finally { $pin.Dispose() }
+  }
+  Require ([NovoraStagingDirectories]::Create($data, $stagingAcl.GetSecurityDescriptorBinaryForm())) 'Legacy data fixture already exists.'
+  Set-FixtureSnapshot $data $legacySddl
   $rootBefore = Get-Acl -LiteralPath $data
   Write-Host ('Live legacy root ACL: ' + $rootBefore.Sddl)
-  Require ($rootBefore.GetOwner($sidType).Value -in @($admins, $currentUser) -and
+  Require ($rootBefore.GetOwner($sidType).Value -eq $currentUser -and
     @((Get-DirectoryRules $rootBefore) | Where-Object { $_.IsInherited -and $_.IdentityReference.Value -eq $users -and
       $_.FileSystemRights -eq $rights::Write -and $_.InheritanceFlags -eq 'ContainerInherit' }).Count -eq 1) ('The fixture did not create the observed legacy root: ' + $rootBefore.Sddl)
 
   $config = Join-Path $data 'config'
-  New-Item -ItemType Directory -Path $config | Out-Null
+  Require ([NovoraStagingDirectories]::Create($config, $stagingAcl.GetSecurityDescriptorBinaryForm())) 'Legacy config fixture already exists.'
+  Set-FixtureSnapshot $config $configSddl
   $childBefore = Get-Acl -LiteralPath $config
   Write-Host ('Live legacy config ACL: ' + $childBefore.Sddl)
   Set-Content -LiteralPath (Join-Path $config 'keep.txt') -Value 'keep'
