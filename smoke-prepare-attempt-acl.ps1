@@ -31,15 +31,25 @@ function Acl-FromSddl([string]$Sddl) {
   return $acl
 }
 
-# ACL persistence can reorder/deduplicate ACEs and recompute inheritance flags.
-# Compare owner and authorization/propagation entries, not SDDL bookkeeping.
-# The captured fixture has allow ACEs only; ordering has no access effect here.
+# The captured fixture contains allow entries with no NoPropagateInherit.
+# Windows can materialize redundant inherited ACEs during ACL persistence, so
+# compare the union of rights per identity and application scope, plus owner.
 function Fixture-AccessSignature($Acl) {
+  $grants = @{}
+  foreach ($rule in (Get-DirectoryRules $Acl)) {
+    Require ($rule.AccessControlType -eq 'Allow' -and
+      -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::NoPropagateInherit)) 'Unexpected fixture ACL policy.'
+    $scopes = @()
+    if (-not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { $scopes += 'self' }
+    if ($rule.InheritanceFlags -band [Security.AccessControl.InheritanceFlags]::ContainerInherit) { $scopes += 'directories' }
+    if ($rule.InheritanceFlags -band [Security.AccessControl.InheritanceFlags]::ObjectInherit) { $scopes += 'files' }
+    foreach ($scope in $scopes) {
+      $key = $rule.IdentityReference.Value + '|' + $scope
+      $grants[$key] = [int]$grants[$key] -bor [int]$rule.FileSystemRights
+    }
+  }
   $entries = @($Acl.GetOwner($sidType).Value)
-  $entries += @(Get-DirectoryRules $Acl | ForEach-Object {
-    '{0}|{1}|{2}|{3}|{4}' -f $_.IdentityReference.Value, [int]$_.FileSystemRights,
-      $_.InheritanceFlags, $_.PropagationFlags, $_.AccessControlType
-  } | Sort-Object -Unique)
+  $entries += @($grants.Keys | Sort-Object | ForEach-Object { $_ + '|' + $grants[$_] })
   return $entries -join "`n"
 }
 
