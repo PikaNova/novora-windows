@@ -6,15 +6,22 @@
 
 ## 当前结论
 
-阶段 3 的可信恢复、并发身份和统一卸载已实现并完成本地定向验证；Actions 打包工作流已补齐。此前完整候选包已由 Actions 构建并上传；本轮改为单一完整载荷释放，新的 Actions 构建和体积结果见下节。目标 Windows VM 验收尚未执行，因此阶段 3 仍未全部验收。第三项为“统一卸载事务，完成保留数据／完整删除及失败恢复”。完整安装包只通过 GitHub Actions 构建。
+阶段 3 的可信恢复、并发身份和统一卸载已实现并完成本地定向验证；Actions 打包工作流已补齐。此前完整候选包已由 Actions 构建并上传；本轮改为单一完整载荷释放，新的 Actions 构建和体积结果见下节。目标 Windows VM 已开始测试，并暴露下节旧 config 权限问题；修复候选待原 VM 复测，完整矩阵仍未验收，因此阶段 3 尚未全部验收。第三项为“统一卸载事务，完成保留数据／完整删除及失败恢复”。完整安装包只通过 GitHub Actions 构建。
 
-## 2027-01-01 VM 权限阻断修复（新候选构建中）
+## 2027-01-01 VM 权限阻断修复（当前候选）
 
-VM 的 `config` ACL 包含继承的 Users `DCLCRPCR`（0x116，目录 Write）授权；它在 `MaintenanceRecoveryTask.Register` 验证 journal 父目录时被拒绝。attempt 和 bundle 权限正常。旧准备脚本仅收紧数据根，未迁移已存在的 config，隔离事务测试也未覆盖此真实继承组合。
+VM 的 `config` ACL 包含继承的 Users `DCLCRPCR`（0x116，目录 Write）授权；它在 `MaintenanceRecoveryTask.Register` 验证 journal 父目录时被拒绝。attempt 和 bundle 权限正常。旧准备脚本仅收紧数据根，未迁移已存在的 config，隔离事务测试也未覆盖此真实继承组合。阻断发生在首个维护阶段之前，因此这次没有生成 `maintenance.log`。
 
-准备脚本现使用同一已识别的旧权限迁移策略处理 data/config 两个目录，通过同对象句柄固定后操作并重新校验；保留对子目录的授权及既有文件内容/ACL。共享权限校验保持不变，只补具体失败路径。`smoke-prepare-attempt-acl.ps1` 增加 VM 原始描述符、幂等和保留规则检查；两个 Actions 增加隔离提升权限文件系统 fixture，并由真实 C# 恢复校验器检查迁移后的 config/journal，不注册真实恢复任务。本机 PS5.1 描述符/互操作检查、打包 smoke 和恢复定向测试通过；提升权限 fixture 和新完整包结果待 Actions 回填，不把旧候选成功当作此次 VM 问题已验收。
+准备脚本现使用同一已识别的旧权限迁移策略处理 data/config 两个目录，通过同对象句柄固定后操作并重新校验；保留对子目录的授权、既有文件内容及文件和无关业务目录的有效权限。Windows 可能重算继承元数据或合并等价 ACE，不保证 SDDL 字符串不变。共享权限校验保持不变，只补具体失败路径；陌生写授权、不可信所有者和重解析点仍拒绝。
 
-## 2027-01-01 完整包体积修复（当前候选）
+- 本机 PS5.1 精确 VM 描述符迁移、幂等和拒绝检查、打包 smoke、恢复定向测试通过。两个 Actions 已加入 `smoke-prepare-attempt-acl.ps1 -Live`，在提升权限的临时目录中创建旧 ACL，再通过独立 PS5.1 进程执行生产准备入口；不操作真实安装、服务或恢复任务。
+- CI 检查现有配置内容及有效权限、无关业务目录有效权限和子目录授权保留；真实 C# `MaintenancePathSecurity.ValidateDirectoryTree(config)` 与 `ValidateFile(journal)` 通过，并保留不可信 Updates 等拒绝场景。启用 Live fixture 后修正了其旧权限初始化、等价 ACE 比较和 PS5.1 预期失败退出码捕获；生产安全判定未放宽。
+- [Actions 53159383974](https://github.com/PikaNova/novora-windows/actions/runs/53159383974) **success**；Windows 源码 `5d9da9bed099bde112500d067fc552f801d2bac4`，实现提交 `3b638511b477b683c69d1c353e2c87029dbddfc4`。更新/恢复/卸载/客户端及旧 ACL 门禁、完整安装器编译、stage 校验和两附件上传全部通过。
+- 固定公开应用源码 `PikaNova/Novora@d516bbb29d38a15e25733a91faa96a18ca109775`，版本 `2.8.5`，buildId `3adbd348a784`。EXE **635,028,928 bytes（605.61 MiB）**；[安装 artifact](https://github.com/PikaNova/novora-windows/actions/runs/53159383974/artifacts/18409617673) 仅含安装 EXE，635,029,086 bytes；[构建诊断 artifact](https://github.com/PikaNova/novora-windows/actions/runs/53159383974/artifacts/18410615510) 562,432 bytes。
+- `onlineUpdateTrust=configured`、`fullInstallPayloadSignature=not-configured`、`setupAuthenticode=not-run`、`releaseUse=unsigned-candidate`。未创建 Release/tag。用户应退出旧失败安装窗口后，在同一 VM 使用本候选复测覆盖升级；不手改 ACL、不删除 attempt 或恢复记录，不跨 manifest 强行接管旧 checkpoint。VM 实际安装结果仍待反馈。
+- 本地构建证据：`artifacts/config-acl-actions-success.log`、`artifacts/config-acl-actions-watch-delivery.log`、`artifacts/config-acl-diagnostics/`。下节保留前一瘦身候选的体积对比；旧候选存在本节 config 兼容缺陷，复测使用本节新包。
+
+## 2027-01-01 完整包体积修复（前一候选对比）
 
 - 移除 EXE 同时嵌入完整 ZIP 与散文件的重复表示。新装、覆盖升级、修复和静默路径在交接前收到相同完整 stage，保留所有离线依赖和原安装/恢复事务。
 - 修复旧覆盖升级规则缺少 `launch-setup.ps1` 与 manifest 的入口库存问题。`smoke-inno-payload-layout.ps1` 按实际 [Files] 规则构造目录，六条路径执行真实 launch-setup pre-worker 代码；只将受保护文件写入换为隔离文件适配器，不执行安装 worker。
