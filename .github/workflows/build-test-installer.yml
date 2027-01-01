@@ -95,9 +95,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            artifacts/windows/*.zip
-            artifacts/windows/*.exe
-          key: novora-windows-runtimes-node24.18.0-pg16.10
+            artifacts/windows/node-v24.18.0-win-x64.zip
+            artifacts/windows/postgresql-16.10-1-windows-x64-binaries.zip
+            artifacts/windows/vc_redist.x64.exe
+            artifacts/windows/webview2-runtime-installer.exe
+          key: novora-windows-runtimes-node24.18.0-pg16.10-v2
 
       - name: Read source version
         id: version
@@ -122,6 +124,8 @@ jobs:
           }
           dotnet run --project Novora.ControlCenter.Tests -c Release
           if ($LASTEXITCODE -ne 0) { throw 'Desktop entry checks failed.' }
+          ./smoke-installer-packaging.ps1
+          ./smoke-inno-full-upgrade.ps1
 
       - name: Build test installer with optional signing
         shell: pwsh
@@ -199,23 +203,70 @@ jobs:
             $env:FULL_INSTALL_SIGNING_KEY = ''
           }
 
+      - name: Validate and record test candidate
+        shell: pwsh
+        env:
+          SOURCE_COMMIT: ${{ steps.version.outputs.commit }}
+          SOURCE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $stage = Join-Path (Get-Location) 'artifacts\windows\stage'
+          $installer = Get-ChildItem -LiteralPath (Join-Path (Get-Location) 'artifacts\windows\installer') -Filter 'Novora-Setup-*.exe' -File | Select-Object -First 1
+          if (-not $installer) { throw 'The complete Windows installer was not produced.' }
+          $buildInfo = Join-Path $stage 'build-info.json'
+          $manifest = Join-Path $stage 'payload-hashes.json'
+          if (-not (Test-Path -LiteralPath $buildInfo)) { throw 'build-info.json was not produced.' }
+          if (-not (Test-Path -LiteralPath $manifest)) { throw 'payload-hashes.json was not produced.' }
+          $payloadSignature = Test-Path -LiteralPath (Join-Path $stage 'payload-hashes.sig')
+          $updateTrust = Test-Path -LiteralPath (Join-Path $stage 'updater\trust.json')
+          $status = [ordered]@{
+            repository = $env:SOURCE_REPOSITORY
+            sourceRef = $env:SOURCE_REF
+            sourceCommit = $env:SOURCE_COMMIT
+            version = $env:SOURCE_VERSION
+            installer = $installer.Name
+            installerBytes = $installer.Length
+            onlineUpdateTrust = if ($updateTrust) { 'configured' } else { 'not-configured' }
+            fullInstallPayloadSignature = if ($payloadSignature) { 'configured' } else { 'not-configured' }
+            setupAuthenticode = 'not-run'
+            releaseUse = if ($payloadSignature -and $updateTrust) { 'signed-payload-candidate' } else { 'unsigned-candidate' }
+            generatedAtUtc = [DateTime]::UtcNow.ToString('o')
+          }
+          $statusPath = Join-Path (Get-Location) 'artifacts\windows\release-status.json'
+          $status | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $statusPath -Encoding utf8
+          $status | ConvertTo-Json -Depth 4
+
       - name: Validate phase 3 payload
         shell: pwsh
-        run: ./validate-installer-payload.ps1 -StageRoot artifacts/windows/stage -PayloadArchive artifacts/windows/installer-payload.zip
+        run: ./validate-installer-payload.ps1 -StageRoot artifacts/windows/stage
 
-      - name: Show build info
+      - name: Show build info, release status and size report
         shell: pwsh
-        run: Get-Content artifacts/windows/stage/build-info.json
+        run: |
+          Get-Content artifacts/windows/stage/build-info.json
+          Get-Content artifacts/windows/release-status.json
+          Get-Content artifacts/windows/installer-size-report.md | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
 
       - name: Upload test installer
         uses: actions/upload-artifact@v4
         with:
           name: novora-windows-test-${{ steps.version.outputs.version }}-${{ steps.version.outputs.commit }}
+          path: artifacts/windows/installer/*.exe
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload test diagnostics
+        uses: actions/upload-artifact@v4
+        with:
+          name: novora-windows-test-${{ steps.version.outputs.version }}-${{ steps.version.outputs.commit }}-diagnostics
           path: |
-            artifacts/windows/installer/*.exe
-            artifacts/windows/installer-payload.zip
             artifacts/windows/stage/build-info.json
             artifacts/windows/stage/payload-files.json
             artifacts/windows/stage/payload-hashes.json
+            artifacts/windows/stage/payload-hashes.sig
+            artifacts/windows/stage/updater/trust.json
+            artifacts/windows/release-status.json
+            artifacts/windows/installer-size-report.json
+            artifacts/windows/installer-size-report.md
           if-no-files-found: error
           retention-days: 14

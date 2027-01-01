@@ -58,9 +58,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            artifacts/windows/*.zip
-            artifacts/windows/*.exe
-          key: novora-windows-runtimes-node24.18.0-pg16.10
+            artifacts/windows/node-v24.18.0-win-x64.zip
+            artifacts/windows/postgresql-16.10-1-windows-x64-binaries.zip
+            artifacts/windows/vc_redist.x64.exe
+            artifacts/windows/webview2-runtime-installer.exe
+          key: novora-windows-runtimes-node24.18.0-pg16.10-v2
 
       - name: Read public source version
         id: version
@@ -88,6 +90,8 @@ jobs:
           }
           dotnet run --project Novora.ControlCenter.Tests -c Release
           if ($LASTEXITCODE -ne 0) { throw 'Desktop entry checks failed.' }
+          ./smoke-installer-packaging.ps1
+          ./smoke-inno-full-upgrade.ps1
 
       - name: Build complete Windows installer
         shell: pwsh
@@ -201,26 +205,36 @@ jobs:
 
       - name: Validate phase 3 payload
         shell: pwsh
-        run: ./validate-installer-payload.ps1 -StageRoot artifacts/windows/stage -PayloadArchive artifacts/windows/installer-payload.zip
+        run: ./validate-installer-payload.ps1 -StageRoot artifacts/windows/stage
 
-      - name: Show build info and release status
+      - name: Show build info, release status and size report
         shell: pwsh
         run: |
           Get-Content artifacts/windows/stage/build-info.json
           Get-Content artifacts/windows/release-status.json
+          Get-Content artifacts/windows/installer-size-report.md | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
 
-      - name: Upload Windows release candidate
+      - name: Upload Windows release installer
         uses: actions/upload-artifact@v4
         with:
           name: novora-windows-release-${{ steps.version.outputs.version }}-${{ steps.version.outputs.commit }}-${{ steps.candidate.outputs.signing }}
+          path: artifacts/windows/installer/*.exe
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Windows release diagnostics
+        uses: actions/upload-artifact@v4
+        with:
+          name: novora-windows-release-${{ steps.version.outputs.version }}-${{ steps.version.outputs.commit }}-${{ steps.candidate.outputs.signing }}-diagnostics
           path: |
-            artifacts/windows/installer/*.exe
-            artifacts/windows/installer-payload.zip
             artifacts/windows/stage/build-info.json
             artifacts/windows/stage/payload-files.json
             artifacts/windows/stage/payload-hashes.json
             artifacts/windows/stage/payload-hashes.sig
             artifacts/windows/stage/updater/trust.json
             artifacts/windows/release-status.json
+            artifacts/windows/installer-size-report.json
+            artifacts/windows/installer-size-report.md
           if-no-files-found: error
           retention-days: 30

@@ -66,6 +66,8 @@ public partial class FullInstallWindow : Window
     {
         try
         {
+            // Compatibility only: new installers stage all files through Inno before handoff.
+            // Retain extraction for attempts created by older installers.
             if (options.InstallKind == "existing" && File.Exists(Path.Combine(options.AttemptRoot!, "installer-payload.zip")))
             {
                 currentPhase = "展开新版载荷";

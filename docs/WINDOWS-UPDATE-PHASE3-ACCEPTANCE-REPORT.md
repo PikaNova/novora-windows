@@ -6,7 +6,15 @@
 
 ## 当前结论
 
-阶段 3 的可信恢复、并发身份和统一卸载已实现并完成本地定向验证；Actions 打包工作流已补齐。完整候选包已由 Actions 构建并上传，载荷与升级 archive 校验通过；目标 Windows VM 验收尚未执行，因此阶段 3 仍未全部验收。第三项为“统一卸载事务，完成保留数据／完整删除及失败恢复”。完整安装包只通过 GitHub Actions 构建。
+阶段 3 的可信恢复、并发身份和统一卸载已实现并完成本地定向验证；Actions 打包工作流已补齐。此前完整候选包已由 Actions 构建并上传；本轮改为单一完整载荷释放，新的 Actions 构建和体积结果见下节。目标 Windows VM 验收尚未执行，因此阶段 3 仍未全部验收。第三项为“统一卸载事务，完成保留数据／完整删除及失败恢复”。完整安装包只通过 GitHub Actions 构建。
+
+## 2027-01-01 完整包体积修复（当前候选）
+
+- 移除 EXE 同时嵌入完整 ZIP 与散文件的重复表示。新装、覆盖升级、修复和静默路径在交接前收到相同完整 stage，保留所有离线依赖和原安装/恢复事务。
+- 修复旧覆盖升级规则缺少 `launch-setup.ps1` 与 manifest 的入口库存问题。`smoke-inno-payload-layout.ps1` 按实际 [Files] 规则构造目录，六条路径执行真实 launch-setup pre-worker 代码；只将受保护文件写入换为隔离文件适配器，不执行安装 worker。
+- 安装/构建诊断 artifacts 分开，新增 JSON/Markdown 分项体积报告。线上 client/server/component ZIP 不变，旧 ZIP attempt 消费逻辑保留。
+- 本轮本地 `smoke-installer-packaging.ps1` 和 `smoke-inno-full-upgrade.ps1` 通过，后者包含六路径库存/交接检查及原安装/恢复 fixture。体积报告的六分类 fixture、排序、求和及 stage 内容不变检查通过；未在本地完整打包。
+- 新包体积与 Actions 结果待本轮构建回填。比较基线为下面旧候选 EXE **1,410,784,971 bytes**，同一公开应用源码 `d516bbb29d38a15e25733a91faa96a18ca109775`；目标缩小至少 40%。以下历史通过证据不代替本轮新包与 VM 验收。
 
 ## 2027-01-01 补齐后的本地证据
 

@@ -331,32 +331,15 @@ if ($FullInstallSigningKeyFile) {
   Write-Warning '完整安装载荷未使用发行密钥签名；产物仅供开发测试。'
 }
 
-# Existing-install upgrades transfer one archive into ProgramData first. The visible
-# updater expands it while reporting file progress; fresh installs still use direct Inno copy.
-$payloadArchive = Join-Path $OutputRoot 'installer-payload.zip'
-if (Test-Path -LiteralPath $payloadArchive) { Remove-Item -LiteralPath $payloadArchive -Force }
-Add-Type -AssemblyName System.IO.Compression
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$payloadFilesToArchive = @(Get-ChildItem -LiteralPath $stage -File -Recurse)
-$archiveStream = [IO.File]::Open($payloadArchive, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-try {
-  $archive = [IO.Compression.ZipArchive]::new($archiveStream, [IO.Compression.ZipArchiveMode]::Create, $true)
-  try {
-    foreach ($file in $payloadFilesToArchive) {
-      $relativePath = $file.FullName.Substring($stage.TrimEnd('\').Length + 1).Replace('\', '/')
-      $entry = $archive.CreateEntry($relativePath, [IO.Compression.CompressionLevel]::Optimal)
-      $inputStream = [IO.File]::OpenRead($file.FullName)
-      try {
-        $outputStream = $entry.Open()
-        try { $inputStream.CopyTo($outputStream) } finally { $outputStream.Dispose() }
-      } finally { $inputStream.Dispose() }
-    }
-  } finally { $archive.Dispose() }
-} finally { $archiveStream.Dispose() }
-Write-Host "Existing-install payload archive staged at $payloadArchive"
+# Old output roots may still contain the retired archive. Leave it untouched; it is
+# neither an installer input nor an uploaded/cached build artifact.
+if (Test-Path -LiteralPath (Join-Path $OutputRoot 'installer-payload.zip')) {
+  Write-Warning 'Ignoring stale installer-payload.zip from an earlier build; no archive is generated or consumed.'
+}
 Write-Host "Windows payload staged at $stage"
 Write-Host "Bundled Node.js $NodeVersion and PostgreSQL $PostgresVersion are included in the payload."
 
+$installerPath = $null
 $compiler = Get-Command iscc.exe -ErrorAction SilentlyContinue
 if (-not $compiler) {
   $knownCompilerPaths = @(
@@ -373,8 +356,13 @@ if ($compiler) {
   $manifestHash = (Get-FileHash -LiteralPath $hashManifestPath -Algorithm SHA256).Hash
   $updaterHash = (Get-FileHash -LiteralPath (Join-Path $stage 'updater\NovoraUpdater.exe') -Algorithm SHA256).Hash
   $launcherHash = (Get-FileHash -LiteralPath (Join-Path $stage 'launch-setup.ps1') -Algorithm SHA256).Hash
-  & $compilerCommand (Join-Path $scriptRoot "Novora.iss") "/DPayloadDir=$stage" "/DInstallerOutputDir=$installerOutput" "/DInstallerPayloadArchive=$payloadArchive" "/DAppVersion=$releaseVersion" "/DPayloadManifestHash=$manifestHash" "/DUpdaterHash=$updaterHash" "/DSetupLauncherHash=$launcherHash"
+  & $compilerCommand (Join-Path $scriptRoot "Novora.iss") "/DPayloadDir=$stage" "/DInstallerOutputDir=$installerOutput" "/DAppVersion=$releaseVersion" "/DPayloadManifestHash=$manifestHash" "/DUpdaterHash=$updaterHash" "/DSetupLauncherHash=$launcherHash"
   if ($LASTEXITCODE -ne 0) { throw "Inno Setup compile failed with exit code $LASTEXITCODE." }
+  $installerPath = Join-Path $installerOutput "Novora-Setup-$releaseVersion.exe"
 } else {
   Write-Warning "Payload staged; Inno Setup 6 compiler ISCC.exe was not found."
 }
+
+# Reports are diagnostics only: write outside stage after manifests/signatures and
+# compilation, so they cannot change the payload inventory or application buildId.
+& (Join-Path $scriptRoot 'write-installer-size-report.ps1') -StageRoot $stage -OutputRoot $OutputRoot -InstallerPath $installerPath

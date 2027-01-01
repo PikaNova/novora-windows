@@ -1,8 +1,7 @@
 ﻿#requires -Version 7.0
 [CmdletBinding()]
 param(
-  [Parameter(Mandatory=$true)][string]$StageRoot,
-  [string]$PayloadArchive
+  [Parameter(Mandatory=$true)][string]$StageRoot
 )
 $ErrorActionPreference = 'Stop'
 $stage = (Resolve-Path -LiteralPath $StageRoot).Path
@@ -40,21 +39,14 @@ if ($integrity.version -cne $version -or $integrity.buildId -cne $buildId) {
 }
 Write-Host "Phase 3 payload contract passed: $version-$buildId (stable root tools excluded from application identity)."
 
-# Existing-install upgrades only receive the archive before the updater expands it.
-# Verify the stable tools and their manifests survive that transport unchanged.
-if ($PayloadArchive) {
-  $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $PayloadArchive).Path)
-  try {
-    foreach ($name in @('NovoraRecovery.exe', 'NovoraUninstall.exe', 'NovoraLauncher.exe', 'desktop/NovoraLauncher.exe', 'desktop/tray/NovoraTray.exe', 'payload-files.json', 'payload-hashes.json')) {
-      $entries = @($archive.Entries | Where-Object { $_.FullName.Replace('\', '/') -ieq $name })
-      if ($entries.Count -ne 1) { throw "Upgrade archive must contain exactly one root entry: $name" }
-      $stream = $entries[0].Open()
-      $sha = [Security.Cryptography.SHA256]::Create()
-      try { $archiveHash = [Convert]::ToHexString($sha.ComputeHash($stream)) }
-      finally { $sha.Dispose(); $stream.Dispose() }
-      $stageHash = if ($hashByPath.ContainsKey($name)) { $hashByPath[$name] } else { (Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256).Hash }
-      if ($archiveHash -ne $stageHash) { throw "Upgrade archive differs from staged payload: $name" }
-    }
-  } finally { $archive.Dispose() }
-  Write-Host 'Upgrade archive contract passed: stable root tools and manifests are available after extraction.'
+# Every setup mode receives the same complete stage before launch-setup runs.
+foreach ($name in @('launch-setup.ps1', 'updater\NovoraUpdater.exe', 'payload-files.json', 'payload-hashes.json')) {
+  if (-not (Test-Path -LiteralPath (Join-Path $stage $name) -PathType Leaf)) {
+    throw "Missing staged handoff entry: $name"
+  }
+}
+foreach ($name in @('launch-setup.ps1', 'updater\NovoraUpdater.exe')) {
+  if ($payload -notcontains $name -or $hashByPath[$name] -ne (Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256).Hash) {
+    throw "Staged handoff entry missing from or inconsistent with integrity manifest: $name"
+  }
 }

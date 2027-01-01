@@ -48,11 +48,11 @@ $env:NOVORA_SOURCE_ROOT = 'G:/Documents/Codex/Novora-Develop/Novora-development/
 
 ### GitHub 测试包
 
-在 [Windows 仓库 Actions](https://github.com/PikaNova/novora-windows/actions/workflows/build-test-installer.yml) 手动运行 **Build Windows test installer**。工作流分支选包含本轮 Windows 改动的远端分支；先在 `source_repository` 选择公开的 `PikaNova/Novora` 或私有的 `PikaNova/Novora-future`，再在 `source_ref` 填对应的业务源码分支、标签或提交。下载生成的 `novora-windows-test-*` artifact，保留同包的 `build-info.json` 以对应源码提交。选择私有 `Novora-future` 时需要隐藏的只读源码凭据 `NOVORA_SOURCE_TOKEN`。`windows-release` environment 中的在线更新签名密钥 `NOVORA_UPDATE_SIGNING_KEY_PEM` 可选；有密钥时 runner 仅派生公钥并注入 `updater/trust.json`，私钥不写入 payload 或 artifact。未配置密钥时继续生成禁用在线更新的 unsigned candidate；已配置但格式错误时构建失败。该工作流不传完整安装载荷签名参数、不创建 Release；产物仅供隔离 VM 测试。
+在 [Windows 仓库 Actions](https://github.com/PikaNova/novora-windows/actions/workflows/build-test-installer.yml) 手动运行 **Build Windows test installer**。工作流分支选包含本轮 Windows 改动的远端分支；先在 `source_repository` 选择公开的 `PikaNova/Novora` 或私有的 `PikaNova/Novora-future`，再在 `source_ref` 填对应的业务源码分支、标签或提交。下载安装 artifact（仅含 EXE）；另行保留同次构建的 diagnostics artifact，其中 `build-info.json` 对应源码提交。选择私有 `Novora-future` 时需要隐藏的只读源码凭据 `NOVORA_SOURCE_TOKEN`。`windows-release` environment 中的在线更新签名密钥 `NOVORA_UPDATE_SIGNING_KEY_PEM` 可选；有密钥时 runner 仅派生公钥并注入 `updater/trust.json`，私钥不写入 payload 或 artifact。未配置密钥时继续生成禁用在线更新的 unsigned candidate；已配置但格式错误时构建失败。测试工作流不使用完整安装载荷签名私钥、不创建 Release；产物仅供隔离 VM 测试。
 
 ### GitHub 正式安装包候选构建
 
-在 Windows 仓库 Actions 中手动运行 **Build Windows release installer**，`source_ref` 填公开仓库 `PikaNova/Novora` 的稳定分支、标签或提交。该流程只从公开仓库取业务源码，不使用本地 `Novora-future` checkout；它会生成完整 `Novora-Setup-<version>.exe` 和 `release-status.json`，并上传 30 天的 release candidate artifact。
+在 Windows 仓库 Actions 中手动运行 **Build Windows release installer**，`source_ref` 填公开仓库 `PikaNova/Novora` 的稳定分支、标签或提交。该流程只从公开仓库取业务源码，不使用本地 `Novora-future` checkout；它会生成完整 `Novora-Setup-<version>.exe` 和 `release-status.json`，并分别上传保留 30 天的安装 artifact 和构建诊断 artifact。安装 artifact 仅含 EXE，诊断 artifact 含 build-info、清单/可选签名、公钥信任材料、release-status 和体积报告；不含私钥和第二份完整载荷 ZIP。
 
 签名密钥尚未配置时流程不会失败：它会继续生成可供隔离 Windows 实机验收的 `unsigned-candidate`，同时明确记录在线更新信任、完整安装载荷签名和 Setup Authenticode 的状态。可选的 `windows-release` environment secrets 为 `NOVORA_UPDATE_SIGNING_KEY_PEM` 和 `NOVORA_FULL_INSTALL_SIGNING_KEY_PEM`；配置后重新运行同一 `source_ref` 即可生成对应的签名载荷候选。该流程暂不自动创建公开 Release，避免未完成发布者签名的安装包被误标为正式版。
 正式签名构建只在可信发行环境进行。载荷签名覆盖产品、版本、应用 build ID 和完整文件清单；它不等于 Setup EXE 的 Authenticode 签名。正式发行须单独验证 Setup 的签名与发布者证书，在线更新公钥信任配置与完整安装载荷签名分开配置；测试 workflow 当前不使用完整安装载荷签名私钥。
@@ -62,12 +62,13 @@ $env:NOVORA_SOURCE_ROOT = 'G:/Documents/Codex/Novora-Develop/Novora-development/
 1. 从 `-SourceRoot` 读取 `package.json` 版本，校验 `major.minor.patch`。
 2. 在该源码目录执行 `npm ci`、`npm run build`、`npm run serve:build`。
 3. 创建 `artifacts/windows/stage`，复制 `dist/`、`server-build/`、`package.json`、`package-lock.json`，并安装生产依赖。
-4. 发布 `Novora.ServiceHost`、`Novora.Tray`、`Novora.ControlCenter`（输出到 `desktop/`，主程序名 `NovoraLauncher.exe`）、`Novora.Updater`，以及 single-file/self-contained 的稳定 `NovoraRecovery.exe` 和 `NovoraUninstall.exe`。稳定工具进入受管清单、完整安装 payload 和升级 archive，但不参与版本化应用的 buildId 文件集合。
+4. 发布 `Novora.ServiceHost`、`Novora.Tray`、`Novora.ControlCenter`（输出到 `desktop/`，主程序名 `NovoraLauncher.exe`）、`Novora.Updater`，以及 single-file/self-contained 的稳定 `NovoraRecovery.exe` 和 `NovoraUninstall.exe`。稳定工具进入受管清单、唯一完整安装 payload，但不参与版本化应用的 buildId 文件集合。
 5. 下载并解压固定版本的 Node.js、PostgreSQL 运行库与 VC++ Redistributable。
 6. 复制安装/初始化/备份/恢复/维修脚本与图标。
 7. 把版本号写入暂存 `operation-progress.ps1` 的两个标记（产品版本、PostgreSQL 版本），并保持 UTF-8 BOM；标记数量不为 1 会直接失败。
 8. 生成 `build-info.json`、`payload-files.json` 和逐文件 `payload-hashes.json`；提供发行密钥时另写 `payload-hashes.sig`。
-9. 调用 Inno Setup，传入 stage、产物目录、应用版本及 manifest、Updater、交接脚本摘要。
+9. 调用 Inno Setup，传入 stage、产物目录、应用版本及 manifest、Updater、交接脚本摘要；不再生成或嵌入 `installer-payload.zip`。
+10. 在输出根目录生成 `installer-size-report.json` / `.md`，记录 EXE 与 stage 字节数，以及应用、PostgreSQL、WebView2、桌面依赖、维护工具等分项和最大文件。分项是未压缩大小，不当作各项对压缩 EXE 的贡献；报告不进入 stage，不改变清单或 buildId。
 
 ## 3. 产物位置
 
@@ -84,6 +85,8 @@ artifacts/windows/
     runtime/node.exe  postgres/  vc_redist.x64.exe
   installer/
     Novora-Setup-<version>.exe    # 学校电脑上的完整安装包
+  installer-size-report.json     # EXE/stage 总量、分项和最大文件
+  installer-size-report.md       # 可读报告，Actions summary 同步展示
   node-v*-win-x64.zip             # 下载缓存，可复用
   postgresql-*-windows-x64-binaries.zip
   vc_redist.x64.exe
@@ -95,7 +98,7 @@ artifacts/windows/
 
 完整包将控制中心、WebView2/.NET 依赖、Web 资源和托盘整体放在 `desktop/`。部署端把它们纳入构建身份并安装到 `versions/<version>-<buildId>/desktop/`，实际运行客户端不再在安装根原地覆盖。
 
-快捷方式、登录启动及任务栏跳转统一指向 `NovoraLauncher.exe`；该 single-file/self-contained 入口按 `active-version.json` 启动实际控制中心，`--tray-host` 启动同一客户端目录下的托盘。保留根目录入口兼容旧桌面、登录和任务栏快捷方式；不新增 bin 入口。实际客户端和稳定入口必须一起进入完整包与升级 archive。
+快捷方式、登录启动及任务栏跳转统一指向 `NovoraLauncher.exe`；该 single-file/self-contained 入口按 `active-version.json` 启动实际控制中心，`--tray-host` 启动同一客户端目录下的托盘。保留根目录入口兼容旧桌面、登录和任务栏快捷方式；不新增 bin 入口。实际客户端和稳定入口必须一起进入完整载荷；新装、升级和修复接收同一套文件。
 
 活动指针的可选 `clientDirectory` 与应用目录分开。例如：
 
@@ -109,13 +112,13 @@ artifacts/windows/
 
 ## 安装与部署流程
 
-Inno 先做新装只读预检和运行库检查，再把程序载荷释放到受保护的 `%ProgramData%\Novora\Updates\attempt-*`。运行库报告需重启时，Setup 在释放载荷前退出，管理员重启后手动重跑同一个包；不注册自动续跑。正常情况下 Setup 在 `ssPostInstall` 校验交接文件后等待 Updater，通过子进程退出码和同 attempt、同版本的成功回执确认结果。交互窗口与 worker 复用 Setup 的提权，使用与载荷分开的本次专用 .NET 解包目录；静默模式不打开 WPF，事务失败时保留恢复材料。
+Inno 先做新装只读预检和运行库检查，再由 Inno 将唯一一份完整载荷释放到受保护的 `%ProgramData%\Novora\Updates\attempt-*`。新装、覆盖升级、修复和静默模式使用同一释放规则，确保交接前已有 `launch-setup.ps1`、Updater 和完整清单。释放时保持 Inno 进度可见，之后切换到原 Updater 事务进度；静默和修复不依赖可视窗口解包。旧 attempt 的 ZIP 消费逻辑仅保留兼容，新包不生成这种归档。client/server/component 在线更新 ZIP 格式不变。运行库报告需重启时，Setup 在释放载荷前退出，管理员重启后手动重跑同一个包；不注册自动续跑。正常情况下 Setup 在 `ssPostInstall` 校验交接文件后等待 Updater，通过子进程退出码和同 attempt、同版本的成功回执确认结果。交互窗口与 worker 复用 Setup 的提权，使用与载荷分开的本次专用 .NET 解包目录；静默模式不打开 WPF，事务失败时保留恢复材料。
 
 覆盖安装冻结 Novora 业务写入，为现有 PostgreSQL 创建保护备份。版本部署不会改动 PostgreSQL 的运行时或服务路径。静态自检通过后先执行清单声明的[兼容迁移](PHASE2-DATABASE-PROTECTION.md)或 no-op，再切换指针、更新 Novora 服务路径并验证目标健康。服务禁用或数据库不可用会阻断，不改变启动策略。新装退出 10，必须从初始化向导验证服务和数据库后才提交并写 ARP。运行同一包可按原 attempt 的持久证据续跑，证据不足时先安全回滚。详细入口见[阶段 2 实现记录](PHASE2-IMPLEMENTATION-RECORD.md)。
 
 提交后登记失败不会回滚已提交程序；同一构建与载荷且活动指针仍匹配时，重跑完整包只补登记。ARP 的卸载命令指向安装根下稳定的 `NovoraUninstall.exe`；新包使用 `Uninstallable=no`，不再生成 Inno 卸载器。稳定入口持锁准备外部执行副本并发布 pending locator，再交给同一个 Coordinator 完成系统入口、受管程序和所选数据的清理。默认保留数据，完整删除须显式选择；中断后从保留的外部 attempt 重试，沿用原选择。旧版同步 Inno 入口只能兼容交接，启动器退出不代表卸载完成，最终结果以外部 `updater/result.json` 为准。具体阶段、待验收差异及复现命令见 [阶段进度](WINDOWS-UPDATE-PHASE-PROGRESS.md) 和 [测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)。
 
-阶段 3 的恢复任务在首次维护阶段之前准备；恢复失败会停止自动重试。当前候选的本地证据、外部卸载重试及 VM 待验矩阵见[阶段 3 验收记录](WINDOWS-UPDATE-PHASE3-ACCEPTANCE-REPORT.md)。本轮交付只修改源码和执行隔离检查；完整包必须通过上述 Actions 生成，再执行 Windows VM 验收。
+阶段 3 的恢复任务在首次维护阶段之前准备；恢复失败会停止自动重试。当前候选的本地证据、外部卸载重试及 VM 待验矩阵见[阶段 3 验收记录](WINDOWS-UPDATE-PHASE3-ACCEPTANCE-REPORT.md)。完整包必须通过上述 Actions 生成，再执行 Windows VM 验收；本地隔离检查不代替覆盖升级和断电恢复验收。
 
 ## Windows 诊断包
 

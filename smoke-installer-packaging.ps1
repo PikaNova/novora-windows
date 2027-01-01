@@ -35,7 +35,7 @@ function Get-WorkflowScripts([string]$Text) {
 $buildAst = Read-Ast (Join-Path $repo 'build.ps1')
 $deployAst = Read-Ast (Join-Path $repo 'deploy-staged-payload.ps1')
 Read-Ast (Join-Path $repo 'validate-installer-payload.ps1') | Out-Null
-$manifestBlock = Get-Fragment $buildAst '$payloadFiles =' 'Write-Host "Existing-install payload archive'
+$manifestBlock = Get-Fragment $buildAst '$payloadFiles =' 'if ($FullInstallSigningKeyFile)'
 $consumerBlock = Get-Fragment $deployAst '$names =' '$versionDirectory ='
 $recoveryAst = Read-Ast (Join-Path $repo 'install-recovery.ps1')
 $resolver = $recoveryAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Resolve-NovoraPayloadFile' }, $true)
@@ -62,6 +62,8 @@ try {
     'NovoraRecovery.exe' = 'MZrecovery fixture'
     'NovoraUninstall.exe' = 'MZuninstall fixture'
     'runtime\node.exe' = 'MZruntime fixture'
+    'launch-setup.ps1' = 'handoff fixture'
+    'updater\NovoraUpdater.exe' = 'MZupdater fixture'
     'NovoraLauncher.exe' = 'MZshim fixture'
     'desktop\NovoraLauncher.exe' = 'MZdesktop fixture'
     'desktop\tray\NovoraTray.exe' = 'MZtray fixture'
@@ -72,7 +74,7 @@ try {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path) | Out-Null
     [IO.File]::WriteAllText($path, $entry.Value)
   }
-  # Execute the real manifest/archive producer and the real deployment identity consumer.
+  # Execute the real manifest producer and the real deployment identity consumer.
   . $manifestBlock
   $builtId = $buildId
   $manifestPath = Join-Path $stage 'payload-files.json'
@@ -83,10 +85,7 @@ try {
   foreach ($name in @('NovoraRecovery.exe', 'NovoraUninstall.exe')) {
     Assert-Contract ($applicationNames -notcontains $name) "Stable tool entered versioned application: $name"
   }
-  & (Join-Path $repo 'validate-installer-payload.ps1') -StageRoot $stage -PayloadArchive $payloadArchive
-  $attempt = Join-Path $fixture 'attempt'
-  [IO.Compression.ZipFile]::ExtractToDirectory($payloadArchive, $attempt)
-  & (Join-Path $repo 'validate-installer-payload.ps1') -StageRoot $attempt
+  & (Join-Path $repo 'validate-installer-payload.ps1') -StageRoot $stage
   $classification = $deployAst.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$isApplicationFile' }, $true)
   $destinationAst = $deployAst.Find({ param($n) $n -is [Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$destination' -and $n.Right.Extent.Text.StartsWith('if ($isApplicationFile)') }, $true)
   $install = Join-Path $fixture 'install'
@@ -94,13 +93,12 @@ try {
     . ([scriptblock]::Create($classification.Extent.Text + "`n" + $destinationAst.Extent.Text))
     Assert-Contract ($destination -eq (Join-Path $install $name)) "Consumer does not deploy $name at stable root."
   }
-  # A corrupt archive must not pass just because the staged files are intact.
-  $zip = [IO.Compression.ZipFile]::Open($payloadArchive, [IO.Compression.ZipArchiveMode]::Update)
-  try { $zip.GetEntry('NovoraRecovery.exe').Delete() } finally { $zip.Dispose() }
+  # Missing launch entry used to break upgrade handoff before the worker ran.
+  Remove-Item -LiteralPath (Join-Path $stage 'launch-setup.ps1')
   $rejected = $false
-  try { & (Join-Path $repo 'validate-installer-payload.ps1') -StageRoot $stage -PayloadArchive $payloadArchive }
-  catch { $rejected = $_.Exception.Message -like '*exactly one root entry: NovoraRecovery.exe*' }
-  Assert-Contract $rejected 'Archive missing Recovery was accepted.'
+  try { & (Join-Path $repo 'validate-installer-payload.ps1') -StageRoot $stage }
+  catch { $rejected = $_.Exception.Message -like '*Missing staged handoff entry: launch-setup.ps1*' }
+  Assert-Contract $rejected 'Payload missing launch-setup.ps1 was accepted.'
 
   # Exercise both stable publishers without running dotnet; reject any sidecar output.
   function dotnet {
@@ -162,7 +160,7 @@ try {
         $unsigned = & ([scriptblock]::Create($buildCode))
         Assert-Contract ($unsigned.SourceRoot -eq (Join-Path $fixture 'novora-source') -and $unsigned.SourceRepository -eq $env:SOURCE_REPOSITORY -and $null -eq $unsigned.UpdateTrustFile -and $null -eq $unsigned.FullInstallSigningKeyFile) "Unsigned candidate blocked: $workflow"
       } finally { Pop-Location }
-      Assert-Contract ($text.Contains('-PayloadArchive artifacts/windows/installer-payload.zip')) "Missing archive validation: $workflow"
+      Assert-Contract ($text.Contains('-StageRoot artifacts/windows/stage') -and -not $text.Contains('installer-payload.zip')) "Missing direct-stage validation or retired archive uploaded: $workflow"
       if ($workflow -eq 'build-test-installer.yml') {
         Assert-Contract ($text.Contains("if: inputs.source_repository == 'PikaNova/Novora'") -and $text.Contains("if: inputs.source_repository == 'PikaNova/Novora-future'") -and $text.Contains('token: ${{ secrets.NOVORA_SOURCE_TOKEN }}')) 'Test checkout public/future selection or token was lost.'
       } else {
@@ -172,7 +170,7 @@ try {
   } finally {
     foreach ($key in $savedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($key, $savedEnvironment[$key]) }
   }
-  Write-Host "PASS: buildId $builtId matches deploy; stable root deployment and upgrade extraction; single-file publishers/sidecar rejection; both workflow ASTs, 8 named/signing parameter fixtures and both unsigned workflow shell branches."
+  Write-Host "PASS: buildId $builtId matches deploy; stable root deployment and missing-handoff rejection; single-file publishers/sidecar rejection; both workflow ASTs, 8 named/signing parameter fixtures and both unsigned workflow shell branches."
 } finally {
   $resolvedFixture = [IO.Path]::GetFullPath($fixture)
   $tempPrefix = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'
