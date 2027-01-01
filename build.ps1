@@ -117,8 +117,9 @@ try {
   npm ci
   if ($LASTEXITCODE -ne 0) { throw "npm ci failed." }
   $env:VITE_SPEED_INSIGHTS = "false"
-  npm run build
-  if ($LASTEXITCODE -ne 0) { throw "Web build failed." }
+  # Official releases upload maps from this exact build before copying dist into the installer.
+  if ($env:GLITCHTIP_UPLOAD_SOURCEMAPS -eq 'true') { npm run build:release } else { npm run build }
+  if ($LASTEXITCODE -ne 0) { throw "Web build / GlitchTip source-map upload failed." }
   npm run serve:build
   if ($LASTEXITCODE -ne 0) { throw "Server build failed." }
 } finally { Pop-Location }

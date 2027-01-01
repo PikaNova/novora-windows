@@ -16,6 +16,12 @@ The source checkout must contain `package.json` and `package-lock.json`; `dist/`
 
 The complete packaging, signing, release and troubleshooting flow is in [docs/PACKAGING.md](docs/PACKAGING.md).
 
+### GlitchTip source maps for official releases
+
+For a source checkout with the GlitchTip integration, set `GLITCHTIP_UPLOAD_SOURCEMAPS=true`, `SENTRY_URL=https://errors.novorahub.top`, `SENTRY_ORG=novora`, `SENTRY_PROJECT=novora-frontend`, and inject `SENTRY_AUTH_TOKEN` through the private build environment. `build.ps1` then uses `npm run build:release` before staging `dist`. A failed build/upload stops packaging; do not rebuild the web assets after uploading their maps. Never put the upload token into a `VITE_*` variable or the installer.
+
+Leaving the switch unset preserves local/test build usage without upload credentials. Those builds still need map upload before source-level production acceptance. See the source checkout's `docs/FRONTEND-ERROR-MONITORING.md` for the private map archive and upload-only command.
+
 ### GitHub test builds
 
 Run **Build Windows test installer** on a GitHub Windows runner and select `PikaNova/Novora` or `PikaNova/Novora-future`, then its branch, tag, or commit. The private future checkout requires `NOVORA_SOURCE_TOKEN`. Both workflows upload an installer-only artifact and a separate build-diagnostics artifact (identity, manifests, signing status and JSON/Markdown size reports), rather than publishing a Release; the release workflow always uses public `PikaNova/Novora`. Update/payload signing keys are optional for an unsigned isolated-test candidate. When supplied, public trust material is derived without putting private keys in the artifact.
