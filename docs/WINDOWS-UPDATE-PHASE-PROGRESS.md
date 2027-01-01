@@ -66,10 +66,10 @@
 
 ## 交接与发布依赖
 
-本轮源码 `1e30b69` 已推送 main；[正式候选 Actions](https://github.com/PikaNova/novora-windows/actions/runs/53138257089) 使用公开 `PikaNova/Novora@d516bbb`（2.8.5），构建成功，buildId `1d4af206172a`。[unsigned candidate](https://github.com/PikaNova/novora-windows/actions/runs/53138257089/artifacts/18400534197) 已上传；在线更新信任材料已配置，完整载荷签名与 Authenticode 未执行。VM 发布验收独立记录。完整包须由 GitHub Actions 构建，然后在目标 Windows VM 验证 §12 及两种卸载、中断恢复、自定义路径。当前执行通道非提升管理员，未操作本机真实服务、数据库或安装实例。
+上一候选源码 `1e30b69` 已推送 main；[正式候选 Actions](https://github.com/PikaNova/novora-windows/actions/runs/53138257089) 使用公开 `PikaNova/Novora@d516bbb`（2.8.5），构建成功，buildId `1d4af206172a`。[unsigned candidate](https://github.com/PikaNova/novora-windows/actions/runs/53138257089/artifacts/18400534197) 已上传；在线更新信任材料已配置，完整载荷签名与 Authenticode 未执行。VM 发布验收独立记录。完整包须由 GitHub Actions 构建，然后在目标 Windows VM 验证 §12 及两种卸载、中断恢复、自定义路径。当前执行通道非提升管理员，未操作本机真实服务、数据库或安装实例。
 
 ## 2027-01-01 完整包体积修复
 
 新包统一由 Inno 释放一份完整 stage，新装、覆盖升级、修复及静默路径不再分别使用 ZIP 与散文件；旧 ZIP attempt 消费保留兼容。修复了旧升级 [Files] 未独立释放交接脚本/清单却提前执行交接的缺口。新增按真实 [Files] 规则准备目录并执行真实 pre-worker 交接代码的六路径 fixture；系统权限写入使用隔离适配器，不启动真实 worker。
 
-两个 Actions 分别上传仅含 EXE 的安装 artifact 与构建诊断 artifact；报告统计 EXE/stage 字节数、六类载荷和最大文件。体积必须用新 Actions 的实际 EXE 与旧包 1,410,784,971 bytes 比较；artifact 拆分本身不算 EXE 瘦身完成。目标至少减少 40%，构建结果及 VM 待验状态见阶段 3 验收记录。
+两个 Actions 分别上传仅含 EXE 的安装 artifact 与构建诊断 artifact；报告统计 EXE/stage 字节数、六类载荷和最大文件。[新 Actions 53144596938](https://github.com/PikaNova/novora-windows/actions/runs/53144596938) 已成功，源码 `cc20722`。同一公开应用源码下，新 EXE 635,031,814 bytes，对比旧包 1,410,784,971 bytes 减少 **54.99%**，达到至少减少 40% 的目标。安装 artifact 635,031,972 bytes（仅 EXE），diagnostics 562,430 bytes；新 buildId `fcec90f9d483`。签名状态仍为 unsigned candidate，覆盖升级等 VM 待验状态见阶段 3 验收记录。

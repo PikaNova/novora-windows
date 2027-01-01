@@ -14,7 +14,11 @@
 - 修复旧覆盖升级规则缺少 `launch-setup.ps1` 与 manifest 的入口库存问题。`smoke-inno-payload-layout.ps1` 按实际 [Files] 规则构造目录，六条路径执行真实 launch-setup pre-worker 代码；只将受保护文件写入换为隔离文件适配器，不执行安装 worker。
 - 安装/构建诊断 artifacts 分开，新增 JSON/Markdown 分项体积报告。线上 client/server/component ZIP 不变，旧 ZIP attempt 消费逻辑保留。
 - 本轮本地 `smoke-installer-packaging.ps1` 和 `smoke-inno-full-upgrade.ps1` 通过，后者包含六路径库存/交接检查及原安装/恢复 fixture。体积报告的六分类 fixture、排序、求和及 stage 内容不变检查通过；未在本地完整打包。
-- 新包体积与 Actions 结果待本轮构建回填。比较基线为下面旧候选 EXE **1,410,784,971 bytes**，同一公开应用源码 `d516bbb29d38a15e25733a91faa96a18ca109775`；目标缩小至少 40%。以下历史通过证据不代替本轮新包与 VM 验收。
+- [Actions 53144596938](https://github.com/PikaNova/novora-windows/actions/runs/53144596938) **success**，源码 `cc207220954a46f92f9db5510056726fef0857fa`，固定同一公开应用源码 `d516bbb29d38a15e25733a91faa96a18ca109775`。CI 的更新/恢复/卸载/客户端门禁、两项打包 smoke、完整安装器编译、完整 stage 校验和两附件上传全部通过。
+- 新 EXE **635,031,814 bytes（605.61 MiB）**；旧 EXE **1,410,784,971 bytes**，减少 **775,753,157 bytes／54.99%**，超过至少缩小 40% 的目标。[安装 artifact](https://github.com/PikaNova/novora-windows/actions/runs/53144596938/artifacts/18404131134) 仅含 EXE，635,031,972 bytes；[构建诊断 artifact](https://github.com/PikaNova/novora-windows/actions/runs/53144596938/artifacts/18403043970) 562,430 bytes。旧合并下载 2,193,364,519 bytes，安装附件下载减少 71.05%。
+- 实际 stage 1,461,856,309 bytes／11,369 files；未压缩分项：应用 267,654,123，PG 125,898,162，WebView2 295,200,992，桌面依赖 291,615,621，维护工具 478,645,377，其他 2,842,034 bytes。分项不等于压缩 EXE 占比。
+- 新 buildId `fcec90f9d483`；`onlineUpdateTrust=configured`、`fullInstallPayloadSignature=not-configured`、`setupAuthenticode=not-run`、`releaseUse=unsigned-candidate`。此次仍为 VM 验收候选，未创建 Release/tag；覆盖升级等下方 17 项 VM 矩阵仍待实机验证。
+- 本地证据：`artifacts/single-payload-actions.log`、`artifacts/single-payload-diagnostics/`。以下历史通过证据保留原时间背景，不代替本轮新包与 VM 验收。
 
 ## 2027-01-01 补齐后的本地证据
 
