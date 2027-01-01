@@ -146,13 +146,13 @@ try {
   $parentAcl = Acl-FromSddl 'O:BAD:P(A;OICIIO;GA;;;CO)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;CI;0x116;;;BU)'
   $fixtureCreated = [NovoraStagingDirectories]::Create($fixture, $parentAcl.GetSecurityDescriptorBinaryForm())
   Require $fixtureCreated 'Fixture already exists.'
-  $onlyOwner = New-Object Security.AccessControl.DirectorySecurity
-  $onlyOwner.SetOwner($sidType::new($currentUser))
-  Require ([NovoraStagingDirectories]::Create($data, $onlyOwner.GetSecurityDescriptorBinaryForm())) 'Legacy data fixture already exists.'
+  # Use Windows inheritance, as in the reported BA-owned VM directory. An
+  # owner-only native security descriptor has an empty DACL, not inherited access.
+  New-Item -ItemType Directory -Path $data | Out-Null
   $rootBefore = Get-Acl -LiteralPath $data
-  Require ($rootBefore.GetOwner($sidType).Value -eq $currentUser -and
-    @((Get-DirectoryRules $rootBefore) | Where-Object { $_.IsInherited -and $_.IdentityReference.Value -eq $currentUser -and
-      $_.FileSystemRights -eq 'FullControl' -and $_.InheritanceFlags -eq 'None' }).Count -eq 1) 'The fixture did not create the observed legacy root.'
+  Require ($rootBefore.GetOwner($sidType).Value -eq $admins -and
+    @((Get-DirectoryRules $rootBefore) | Where-Object { $_.IsInherited -and $_.IdentityReference.Value -eq $users -and
+      $_.FileSystemRights -eq $rights::Write -and $_.InheritanceFlags -eq 'ContainerInherit' }).Count -eq 1) 'The fixture did not create the observed legacy root.'
 
   $config = Join-Path $data 'config'
   New-Item -ItemType Directory -Path $config | Out-Null
@@ -220,6 +220,9 @@ Console.WriteLine("PASS: real recovery ACL consumer accepts migrated config and 
   $unsafeBefore = (Get-Acl -LiteralPath $unsafeUpdates).GetSecurityDescriptorSddlForm('Owner,Access')
   & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -DataRoot $otherData -AttemptRoot (Join-Path $unsafeUpdates 'attempt-1.0.0-1-3') *> $null
   Require ($LASTEXITCODE -ne 0 -and (Get-Acl -LiteralPath $unsafeUpdates).GetSecurityDescriptorSddlForm('Owner,Access') -eq $unsafeBefore) 'The installer adopted or changed untrusted Updates.'
+} catch {
+  Write-Host ('Live ACL fixture failed: ' + ($_ | Out-String))
+  throw
 } finally {
   if ($fixtureCreated) {
     $resolved = (Resolve-Path -LiteralPath $fixture).ProviderPath
