@@ -1,4 +1,4 @@
-﻿# Novora Windows 更新：阶段进度
+# Novora Windows 更新：阶段进度
 
 基线：`codex/windows-version-directory-foundation`，工作树 `Novora-windows-develop/novora-windows-phase1`；对照 [Windows 更新架构](G:/Documents/Codex/Novora-windows-update-architecture.md) §13。可运行入口和验收证据见[测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)。
 
@@ -44,10 +44,22 @@
 - `smoke-full-install.ps1`、`smoke-inno-full-upgrade.ps1`、`smoke-install-handoff.ps1`、`smoke-local-install-handoff.ps1`：局部可重跑验证入口。
 - 本页、[实现记录](PHASE2-IMPLEMENTATION-RECORD.md)、[一致性审计](PHASE2-CONFORMANCE-AUDIT.md) 和[测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)：当前进度、证据和 VM 待办。
 
-## 阶段3｜尚未开始
+## 阶段3｜实现及本地验证完成，候选包／VM 验收待执行
 
-阶段3保留 RecoveryLauncher、并发锁 PID 复用防护、稳定专用卸载器和架构 §12 全矩阵。先完成阶段2 VM 验收，再进入阶段3。
+2027-01-01 重新核对原始计划后，阶段 3 调整为：可信崩溃恢复、并发身份完善、**统一卸载事务，完成保留数据／完整删除及失败恢复**、Actions 候选包与 VM 验收。
 
-## 交接
+- Core 在执行首个阶段前写入真实事务绑定的锁与恢复标记；具备恢复入口的计划先注册按事务命名的开机任务。任务登记失败不继续执行阶段。
+- Recovery 验证受保护路径和事务证据，再启动原宿主；保留原确认方式，不强制改为 silent。等待用户初始化和客户端交接时不在 SYSTEM 会话启动桌面程序；自动恢复失败后停止自动重试。
+- 卸载以外部执行副本和 journal 承载，由同一个 Coordinator 持锁完成所有阶段；失败按原选择续跑，不在启动器中追加无事务的递归删除。
+- 新 Inno 包不生成卸载器；ARP 交给稳定卸载入口。仍有恢复/登记待办时保留 attempt 与 bundle。
+- 稳定 Recovery/Uninstall 工具进入 payload 与升级 archive，但不混入版本化应用 buildId 集合；生成端与部署消费端分类已通过 fixture 对照。
+- test Action 保留公开／future 选择；正式 candidate 固定公开源码。两个 Action 使用具名参数，签名密钥缺失不阻塞 unsigned candidate。
+- 本期继续拒绝降级，原始计划已明确同步此决策。
 
-使用本地修正版完整测试包，在 VM 依次验证交互/静默新装、旧平铺覆盖、版本目录覆盖、初始化、重启后续跑、回滚、ARP 重试、保留数据卸载和普通桌面客户端启动。测试包不带发行签名，发行验收另行执行。
+本轮恢复定向 19 项、卸载契约 21 项、现有更新测试 353 项通过；统一卸载链路覆盖真实文件占用及原事务续跑，SCM／任务／ARP 等仍使用隔离适配器。SYSTEM 补登记保留原用户路径，无法核验时留待原用户会话；后台补登记仍未完成时停止自动重试。最后半写 request 修复仅重跑了受影响场景。
+
+当前证据与完整待验矩阵见[阶段3验收报告](WINDOWS-UPDATE-PHASE3-ACCEPTANCE-REPORT.md)。编译与隔离 fixture 不能代替真实安装、重启、SCM/ARP/UAC 或完整卸载验收。用户此前反馈的主流程通过仍保留为既有证据。
+
+## 交接与发布依赖
+
+本轮源码通过 main 交付；候选构建和发布验收独立记录，尚无新的完整安装包。完整包须由 GitHub Actions 构建，然后在目标 Windows VM 验证 §12 及两种卸载、中断恢复、自定义路径。当前执行通道非提升管理员，未操作本机真实服务、数据库或安装实例。

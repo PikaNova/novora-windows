@@ -34,7 +34,8 @@ public sealed record UpdateInvocation(
     string? ComponentTargetVersion = null,
     string? ComponentChannel = null,
     bool FinalizeInitializedInstall = false,
-    bool FinalizeClientLaunch = false)
+    bool FinalizeClientLaunch = false,
+    bool AutomaticRecovery = false)
 {
     public static string? TryGetAttemptId(string[] args)
     {
@@ -148,6 +149,8 @@ public sealed record UpdateInvocation(
             }
             if (!values.TryAdd(args[i], args[i + 1])) throw new ArgumentException("离线修复参数重复。");
         }
+        var automatic = values.Remove("--automatic-recovery", out var automaticValue);
+        if (automatic && automaticValue != "true") throw new ArgumentException("自动恢复参数无效。");
         string Required(string name) => values.TryGetValue(name, out var value) && !string.IsNullOrWhiteSpace(value)
             ? value : throw new ArgumentException("离线修复缺少参数：" + name);
         var installRoot = Path.GetFullPath(Required("--install-root"));
@@ -160,10 +163,25 @@ public sealed record UpdateInvocation(
             !System.Text.RegularExpressions.Regex.IsMatch(version, @"^\d+\.\d+\.\d+$"))
             throw new ArgumentException("离线修复参数无效。");
         return new(false, false, false, false, null, null, attemptId, "offline", null, null, null, null,
-            false, installRoot, dataRoot, attemptRoot, version, null, silent, true);
+            false, installRoot, dataRoot, attemptRoot, version, null, silent, true, AutomaticRecovery: automatic);
     }
     private static UpdateInvocation ParseOfflineUninstall(string[] args)
     {
+        if (args.Length is 3 or 5 && args[1] == "--attempt-dir")
+        {
+            int? parent = null;
+            if (args.Length == 5)
+            {
+                if (args[3] != "--parent-pid" || !int.TryParse(args[4], out var pid) || pid <= 0) throw new ArgumentException("卸载父进程参数无效。");
+                parent = pid;
+            }
+            var request = UninstallRequest.Read(args[2]);
+            return new(false, false, false, false, null, null, request.AttemptId.ToString("D"), "offline", parent, null, null, null,
+                InstallRoot: request.InstallRoot, DataRoot: request.DataRoot, AttemptRoot: Path.GetFullPath(args[2]),
+                Silent: request.Silent, OfflineUninstall: true, DesktopPath: request.DesktopPath,
+                StartupPath: request.StartupPath, PurgeData: request.PurgeData);
+        }
+
         if ((args.Length - 1) % 2 != 0) throw new ArgumentException("卸载参数无效。");
         var values = new Dictionary<string, string>(StringComparer.Ordinal);
         var silent = false;
@@ -204,6 +222,8 @@ public sealed record UpdateInvocation(
             }
             if (!values.TryAdd(args[i], args[i + 1])) throw new ArgumentException("离线完整安装参数重复。");
         }
+        var automatic = values.Remove("--automatic-recovery", out var automaticValue);
+        if (automatic && automaticValue != "true") throw new ArgumentException("自动恢复参数无效。");
         string Required(string name) => values.TryGetValue(name, out var value) && !string.IsNullOrWhiteSpace(value)
             ? value : throw new ArgumentException("离线完整安装缺少参数：" + name);
         var installRoot = Path.GetFullPath(Required("--install-root"));
@@ -213,13 +233,14 @@ public sealed record UpdateInvocation(
         var kind = Required("--install-kind");
         var finalize = args[0] == "--finalize-initialized-install";
         var finalizeClientLaunch = args[0] == "--finalize-client-launch";
+        if (automatic && (finalize || finalizeClientLaunch)) throw new ArgumentException("自动恢复仅用于离线完整安装或修复。");
         var attemptId = Required("--attempt-id");
         if (values.Keys.Any(x => x is not ("--install-root" or "--data-root" or "--attempt-dir" or "--staging-root" or "--version" or "--install-kind" or "--attempt-id")) ||
             !Guid.TryParseExact(attemptId, "D", out var parsedAttemptId) || parsedAttemptId == Guid.Empty ||
             !System.Text.RegularExpressions.Regex.IsMatch(version, @"^\d+\.\d+\.\d+$") || kind is not ("fresh" or "existing") || finalize && kind != "fresh" || finalizeClientLaunch && kind != "existing" || finalize && finalizeClientLaunch)
             throw new ArgumentException("离线完整安装参数无效。");
         return new(false, false, false, false, null, null, parsedAttemptId.ToString("D"), "offline", null, null, null, null,
-            true, installRoot, dataRoot, attemptRoot, version, kind, silent, FinalizeInitializedInstall: finalize, FinalizeClientLaunch: finalizeClientLaunch);
+            true, installRoot, dataRoot, attemptRoot, version, kind, silent, FinalizeInitializedInstall: finalize, FinalizeClientLaunch: finalizeClientLaunch, AutomaticRecovery: automatic);
     }
 
     private static string RequiredAttemptDirectory(IReadOnlyDictionary<string, string> values, string operation)

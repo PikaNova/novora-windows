@@ -44,7 +44,10 @@ public sealed record MaintenancePlan(
     bool RequireContinuation = false,
     bool PreservePausedCheckpointOnFailure = false,
     Action<MaintenanceJournal?>? BeforeStart = null,
-    Func<MaintenanceJournal, bool>? CanResumeInterruptedPause = null);
+    Func<MaintenanceJournal, bool>? CanResumeInterruptedPause = null,
+    MaintenanceRecoveryLaunch? Recovery = null,
+    bool ForwardOnly = false,
+    Func<bool>? KeepRecoveryOnSuccess = null);
 
 /// <summary>Durable recovery summary. Stage callbacks and sensitive payload are never serialized.</summary>
 public sealed record MaintenanceJournal(
@@ -60,7 +63,8 @@ public sealed record MaintenanceJournal(
     string? RecoveryFailure,
     bool AbandonedLockObserved,
     DateTimeOffset UpdatedAt,
-    MaintenanceCheckpoint? Checkpoint = null);
+    MaintenanceCheckpoint? Checkpoint = null,
+    MaintenanceRecoveryLaunch? Recovery = null);
 
 public sealed class MaintenanceBusyException(string lockName)
     : InvalidOperationException($"维护操作正在运行（{lockName}）。");
@@ -107,10 +111,16 @@ public sealed class MaintenanceCoordinator(string journalPath, string mutexName 
         if (plan.Checkpoint is null || previous?.Checkpoint != plan.Checkpoint ||
             previous.PlanId != plan.Id || previous.TargetVersion != plan.TargetVersion ||
             previous.Status is not (MaintenanceStatus.Running or MaintenanceStatus.AwaitingInitialization or MaintenanceStatus.RecoveryRequired) ||
-            previous.RecoveryFailure is not null || previous.FailedStage is not null ||
-            previous.CompletedStages.Length >= plan.Stages.Count ||
+            previous.RecoveryFailure is not null || (!plan.ForwardOnly && previous.FailedStage is not null) ||
+            previous.CompletedStages.Length > plan.Stages.Count ||
+            (!plan.ForwardOnly && previous.CompletedStages.Length == plan.Stages.Count) ||
             !previous.CompletedStages.SequenceEqual(plan.Stages.Take(previous.CompletedStages.Length).Select(stage => stage.Id)))
             return null;
+        if (plan.ForwardOnly && previous.CurrentStage is { } failedCurrent)
+        {
+            if (previous.CompletedStages.Length >= plan.Stages.Count || plan.Stages[previous.CompletedStages.Length].Id != failedCurrent) return null;
+            previous = previous with { CurrentStage = null };
+        }
         if (previous.CurrentStage is { } current)
         {
             // A durable, independently verified handoff can outlive either the
@@ -148,6 +158,7 @@ public sealed class MaintenanceCoordinator(string journalPath, string mutexName 
                 abandoned = true; // The current thread owns the mutex after this exception.
             }
 
+            if (MutexName == DefaultMutexName) PendingUninstallGuard.EnsureAllowed(JournalPath);
             var previous = ReadJournal();
             plan.BeforeStart?.Invoke(previous);
             var continuation = GetContinuation(plan, previous);
@@ -179,17 +190,27 @@ public sealed class MaintenanceCoordinator(string journalPath, string mutexName 
                         AbandonedLockObserved = abandoned
                     };
                 WriteAtomic(JournalPath, interrupted);
+                RecoveryFlagStore.Write(JournalPath, interrupted, resumeAfterSuccess: previous?.Recovery is not null);
                 throw new MaintenanceRecoveryRequiredException(interrupted);
             }
 
             var journal = continuing
-                ? continuation! with { Status = MaintenanceStatus.Running, Failure = null, AbandonedLockObserved = abandoned, UpdatedAt = DateTimeOffset.UtcNow }
+                ? continuation! with { Status = MaintenanceStatus.Running, Failure = null, FailedStage = null, Recovery = plan.Recovery ?? continuation.Recovery, AbandonedLockObserved = abandoned, UpdatedAt = DateTimeOffset.UtcNow }
                 : NewJournal(plan, MaintenanceStatus.Running);
+            if (plan.IsRecovery && previous?.Recovery is not null)
+                journal = journal with { TransactionId = previous.TransactionId, Recovery = plan.Recovery ?? previous.Recovery };
             WriteAtomic(JournalPath, journal);
+            using var lockLease = MaintenanceLockLease.Acquire(JournalPath, journal);
             var completed = plan.Stages.Take(journal.CompletedStages.Length).ToList();
             MaintenanceStage? current = null;
             try
             {
+                RecoveryFlagStore.Write(JournalPath, journal, plan.KeepRecoveryOnSuccess is not null);
+                if (journal.Recovery is not null)
+                {
+                    if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Scheduled maintenance recovery requires Windows.");
+                    MaintenanceRecoveryTask.Register(JournalPath, journal);
+                }
                 foreach (var stage in plan.Stages.Skip(completed.Count))
                 {
                     token.ThrowIfCancellationRequested();
@@ -213,10 +234,19 @@ public sealed class MaintenanceCoordinator(string journalPath, string mutexName 
 
                 journal = journal with { Status = MaintenanceStatus.Succeeded, CurrentStage = null, UpdatedAt = DateTimeOffset.UtcNow };
                 WriteAtomic(JournalPath, journal);
+                if (plan.KeepRecoveryOnSuccess?.Invoke() != true) CompleteRecovery(journal);
                 return journal;
             }
             catch (Exception failure)
             {
+                if (plan.ForwardOnly)
+                {
+                    journal = journal with { Status = MaintenanceStatus.RecoveryRequired, FailedStage = current?.Id,
+                        Failure = SafeMessage(failure), RecoveryFailure = null, CurrentStage = current?.Id, UpdatedAt = DateTimeOffset.UtcNow };
+                    WriteAtomic(JournalPath, journal);
+                    return journal;
+                }
+
                 if (plan.IsRecovery)
                 {
                     journal = journal with
@@ -290,6 +320,9 @@ public sealed class MaintenanceCoordinator(string journalPath, string mutexName 
                 }
 
                 WriteAtomic(JournalPath, journal);
+
+                if (journal.Status != MaintenanceStatus.RecoveryRequired) CompleteRecovery(journal);
+
                 return journal;
             }
         }
@@ -298,6 +331,21 @@ public sealed class MaintenanceCoordinator(string journalPath, string mutexName 
             // WaitOne/AbandonedMutexException acquired ownership on this worker thread.
             try { mutex.ReleaseMutex(); }
             catch (ApplicationException) { /* WaitOne returned busy before ownership was acquired. */ }
+        }
+    }
+
+    private void CompleteRecovery(MaintenanceJournal journal)
+    {
+        // Failure to remove a task is post-commit cleanup, never a reason to roll back.
+        // Its matching flag remains so the next boot can retry cleanup without rerunning stages.
+        try
+        {
+            if (journal.Recovery is not null && OperatingSystem.IsWindows()) MaintenanceRecoveryTask.Unregister(journal.TransactionId);
+            RecoveryFlagStore.Clear(JournalPath);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            Console.Error.WriteLine("维护已完成，恢复任务清理待重试：" + error.Message);
         }
     }
 
@@ -314,7 +362,8 @@ public sealed class MaintenanceCoordinator(string journalPath, string mutexName 
         RecoveryFailure: null,
         AbandonedLockObserved: false,
         UpdatedAt: DateTimeOffset.UtcNow,
-        Checkpoint: plan.Checkpoint);
+        Checkpoint: plan.Checkpoint,
+        Recovery: plan.Recovery);
 
     private static void Validate(MaintenancePlan plan)
     {

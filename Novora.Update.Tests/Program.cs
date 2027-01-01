@@ -21,6 +21,18 @@ static async Task Reject(Func<Task> action, string name)
 }
 static Task Sync(Action action) { action(); return Task.CompletedTask; }
 
+if (args is ["--maintenance-recovery"])
+{
+    await MaintenanceRecoveryFixtures.RunAsync();
+    return;
+}
+
+if (args is ["--uninstall"])
+{
+    await UninstallFixtures.RunAsync();
+    return;
+}
+
 if (args is ["--operation-progress"])
 {
     await OperationProgressFixtures.RunAsync();

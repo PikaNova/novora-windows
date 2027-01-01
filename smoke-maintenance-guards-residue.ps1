@@ -8,7 +8,7 @@ param(
   [ValidateSet('all', 'guard', 'guard-child', 'residue-worker')][string]$Scenario = 'all',
   [string]$FixtureRoot = '',
   [ValidateSet('backup', 'restore-backup')][string]$Operation = 'backup',
-  [ValidateSet('clean', 'locked-data', 'firewall-denied')][string]$FailureMode = 'clean',
+  [ValidateSet('clean', 'locked-shortcut', 'firewall-denied')][string]$FailureMode = 'clean',
   [string]$SummaryFile = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -105,13 +105,42 @@ function Invoke-ResidueWorker([string]$Root, [string]$Mode) {
   New-Item -ItemType Directory -Force -Path $fakeProgramData, $dataTarget, $fakeStartMenu | Out-Null
   [IO.File]::WriteAllText((Join-Path $dataTarget 'exam-data.txt'), 'occupied by another process')
   foreach ($shortcut in @('Novora.lnk', 'Novora 托盘.lnk')) { [IO.File]::WriteAllText((Join-Path $fakeStartMenu $shortcut), 'stub shortcut') }
+  $fakeDesktop = Join-Path $Root 'desktop'
+  $fakeStartup = Join-Path $Root 'startup'
+  $attempt = Join-Path $Root 'script-attempt'
+  New-Item -ItemType Directory -Force -Path $fakeDesktop, $fakeStartup, $attempt | Out-Null
+  [IO.File]::WriteAllText((Join-Path $fakeDesktop 'Novora.lnk'), 'locked shortcut fixture')
+  [IO.File]::WriteAllText((Join-Path $fixture.install 'NovoraServiceHost.exe'), 'not executable')
+  foreach ($name in @('uninstall.ps1', 'operation-progress.ps1')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $attempt }
+  $attemptId = [Guid]::NewGuid().ToString('D')
+  @{ attemptId = $attemptId; installRoot = $fixture.install; dataRoot = $fixture.data } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $attempt 'uninstall-request.json') -Encoding utf8
+  @{ Status = 'Running'; CurrentStage = 'stop-system-entries'; Checkpoint = @{ AttemptId = $attemptId; AttemptRoot = $attempt } } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $attempt 'maintenance-transaction.json') -Encoding utf8
+  $ready = Join-Path $Root 'lock-ready'
+  $release = Join-Path $Root 'lock-release'
+  $holderScript = Join-Path $Root 'hold-lock.ps1'
+  @'
+param([string]$Ready, [string]$Release)
+$mutex = New-Object Threading.Mutex($false, 'Global\Novora.DatabaseMaintenance')
+$held = $false
+try {
+  try { $held = $mutex.WaitOne(10000) } catch [Threading.AbandonedMutexException] { $held = $true }
+  if (-not $held) { throw 'fixture could not acquire maintenance lock' }
+  [IO.File]::WriteAllText($Ready, 'held')
+  $deadline = (Get-Date).AddSeconds(45)
+  while (-not (Test-Path -LiteralPath $Release) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
+} finally { if ($held) { $mutex.ReleaseMutex() }; $mutex.Dispose() }
+'@ | Set-Content -LiteralPath $holderScript -Encoding utf8
+  $holder = Microsoft.PowerShell.Management\Start-Process -FilePath (Get-SelfHostExecutable) -ArgumentList @('-NoProfile', '-NonInteractive', '-File', ('"' + $holderScript + '"'), '-Ready', ('"' + $ready + '"'), '-Release', ('"' + $release + '"')) -PassThru -WindowStyle Hidden
+  $deadline = (Get-Date).AddSeconds(15)
+  while (-not (Test-Path -LiteralPath $ready) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 50 }
+  if (-not (Test-Path -LiteralPath $ready)) { throw 'fixture lock holder did not become ready' }
   $touchLog = Join-Path $Root 'touch.log'
   [IO.File]::WriteAllText($touchLog, '')
   # $env:TEMP 可能是 8.3 短名，而 Invoke-NovoraNative 用长名建临时目录，这里统一取真实长路径。
   $scratchRoots = @($Root, (Get-Item -LiteralPath $env:TEMP).FullName)
   # 桩函数会从 uninstall.ps1 的脚本作用域里被调用，因此记账必须放在跨脚本可见的全局状态中。
   $state = $global:NovoraSmokeState = @{ Calls = @(); Intercepted = @(); PretendGone = @(); Handle = $null }
-  if ($Mode -eq 'locked-data') { $state.Handle = [IO.File]::Open((Join-Path $dataTarget 'exam-data.txt'), 'Open', 'ReadWrite', 'None') }
+  if ($Mode -eq 'locked-shortcut') { $state.Handle = [IO.File]::Open((Join-Path $fakeDesktop 'Novora.lnk'), 'Open', 'ReadWrite', 'None') }
 
   # 任何外部程序都不真的启动：sc.exe、pg_*.exe 一律桩化为退出码 0。
   function Start-Process {
@@ -167,12 +196,15 @@ function Invoke-ResidueWorker([string]$Root, [string]$Mode) {
   $exitCode = 0
   $failureText = $null
   try {
-    & (Join-Path $PSScriptRoot 'uninstall.ps1') -InstallRoot $fixture.install -PurgeData
+    & (Join-Path $attempt 'uninstall.ps1') -InstallRoot $fixture.install -DataRoot $fixture.data -DesktopPath $fakeDesktop -StartupPath $fakeStartup -LockAlreadyHeld
     if ($null -eq $LASTEXITCODE) { $exitCode = 0 } else { $exitCode = $LASTEXITCODE }
   } catch {
     $failureText = $_.Exception.Message
     $exitCode = 1
   } finally {
+    [IO.File]::WriteAllText($release, 'release')
+    $holder.WaitForExit(5000) | Out-Null
+    $holder.Dispose()
     $env:ProgramData = $previousProgramData
     if ($state.Handle) { $state.Handle.Dispose(); $state.Handle = $null }
     [IO.File]::WriteAllLines($touchLog, [string[]]@($state.Calls))
@@ -181,6 +213,7 @@ function Invoke-ResidueWorker([string]$Root, [string]$Mode) {
       mode = $Mode
       scriptFailure = $failureText
       dataTarget = $dataTarget
+      lockedShortcutStillExists = (Microsoft.PowerShell.Management\Test-Path -LiteralPath (Join-Path $fakeDesktop 'Novora.lnk'))
       dataTargetStillExists = (Microsoft.PowerShell.Management\Test-Path -LiteralPath $dataTarget)
       startMenuStillExists = (Microsoft.PowerShell.Management\Test-Path -LiteralPath $fakeStartMenu)
       nativeCalls = @($state.Calls | Where-Object { $_ -like 'native|*' })
@@ -194,7 +227,7 @@ function Invoke-ResidueWorker([string]$Root, [string]$Mode) {
   exit $exitCode
 }
 
-$root = if ($FixtureRoot) { $FixtureRoot } else { Join-Path $env:TEMP ('novora-maintenance-' + [Guid]::NewGuid().ToString('N')) }
+$root = if ($FixtureRoot) { $FixtureRoot } else { Join-Path (Microsoft.PowerShell.Management\Get-Item -LiteralPath $env:TEMP).FullName ('novora-maintenance-' + [Guid]::NewGuid().ToString('N')) }
 if (-not (Microsoft.PowerShell.Management\Test-Path -LiteralPath $root)) { New-Item -ItemType Directory -Force -Path $root | Out-Null }
 
 if ($Scenario -eq 'residue-worker') { Invoke-ResidueWorker $root $FailureMode; return }
@@ -213,13 +246,14 @@ $realProgramDataNovora = Join-Path $env:ProgramData 'Novora'
 $realInstallNovora = Join-Path $env:ProgramFiles 'Novora'
 $realDesktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Novora.lnk'
 $realStartupShortcut = Join-Path ([Environment]::GetFolderPath('Startup')) 'Novora 托盘.lnk'
+$realRootStateBefore = @((Microsoft.PowerShell.Management\Test-Path -LiteralPath $realProgramDataNovora), (Microsoft.PowerShell.Management\Test-Path -LiteralPath $realInstallNovora))
 $shortcutStateBefore = @((Microsoft.PowerShell.Management\Test-Path -LiteralPath $realDesktopShortcut), (Microsoft.PowerShell.Management\Test-Path -LiteralPath $realStartupShortcut))
 $scratchTemp = (Microsoft.PowerShell.Management\Get-Item -LiteralPath $env:TEMP).FullName
 $allIntercepted = @()
 try {
   Invoke-GuardScenario $root
   Write-Output 'MAINTENANCE GUARD SMOKE PASS'
-  foreach ($mode in @('clean', 'locked-data', 'firewall-denied')) {
+  foreach ($mode in @('clean', 'locked-shortcut', 'firewall-denied')) {
     $workerRoot = Join-Path $root ("worker-$mode")
     New-Item -ItemType Directory -Force -Path $workerRoot | Out-Null
     $summaryFile = Join-Path $workerRoot 'summary.json'
@@ -238,22 +272,22 @@ try {
     Assert ($null -eq $summary.scriptFailure) "$mode uninstall finished without an unexpected error: $($summary.scriptFailure)"
     Assert (@($summary.nativeCalls | Where-Object { $_ -like '*sc.exe' }).Count -eq 2) "$mode service removal was intercepted before sc.exe ran"
     Assert (@($summary.interceptedRemovals | Where-Object { $_.StartsWith($workerRoot, [StringComparison]::OrdinalIgnoreCase) -or $_.StartsWith($scratchTemp, [StringComparison]::OrdinalIgnoreCase) }).Count -eq 0) "$mode deleted the fixture paths for real instead of faking them"
-    Assert (Microsoft.PowerShell.Management\Test-Path -LiteralPath $realProgramDataNovora) "$mode left the real ProgramData Novora directory in place"
-    Assert (Microsoft.PowerShell.Management\Test-Path -LiteralPath $realInstallNovora) "$mode left the real install directory in place"
+    Assert ((Microsoft.PowerShell.Management\Test-Path -LiteralPath $realProgramDataNovora) -eq $realRootStateBefore[0]) "$mode left real ProgramData existence unchanged"
+    Assert ((Microsoft.PowerShell.Management\Test-Path -LiteralPath $realInstallNovora) -eq $realRootStateBefore[1]) "$mode left real installation existence unchanged"
     if ($mode -eq 'clean') {
-      Assert ($code -eq 0) 'clean uninstall with -PurgeData still exits zero'
-      Assert ($text -like '*默认保留数据*') 'clean uninstall keeps the original success message'
+      Assert ($code -eq 0) 'clean system-entry stage exits zero; purge is covered by unified transaction smoke'
+      Assert ($text -like '*系统入口移除阶段完成*') 'script reports only its completed stage, not final uninstall success'
       Assert ($text -notlike '*"status":"failed"*') 'clean uninstall publishes no failure event'
-      Assert (-not $summary.dataTargetStillExists) 'clean uninstall deletes the temporary data directory'
+      Assert ($summary.dataTargetStillExists) 'system-entry stage leaves data deletion to the Coordinator'
       Assert (-not $summary.startMenuStillExists) 'clean uninstall deletes the temporary start menu directory'
       Assert (@($summary.firewallRemovals).Count -eq 0) 'clean uninstall skips the absent firewall rule'
     }
-    if ($mode -eq 'locked-data') {
-      Assert ($code -ne 0) 'locked data directory makes uninstall exit non-zero'
-      Assert ($text -like '*卸载残留*' -and $text -like '*业务数据目录*') 'locked data directory is reported as residue'
-      Assert ($text -like '*文件被占用*') 'locked data directory reports the in-use reason'
+    if ($mode -eq 'locked-shortcut') {
+      Assert ($code -ne 0) 'locked shortcut makes uninstall exit non-zero'
+      Assert ($text -like '*卸载残留*' -and $text -like '*快捷方式*') 'locked shortcut is reported as residue'
+      Assert ($text -like '*文件被占用*') 'locked shortcut reports the in-use reason'
       Assert ($text -like '*"status":"failed"*') 'locked residue reaches the progress event that the installer runner shows'
-      Assert ($summary.dataTargetStillExists) 'locked data directory really remains on disk'
+      Assert ($summary.lockedShortcutStillExists) 'locked shortcut really remains on disk'
     }
     if ($mode -eq 'firewall-denied') {
       Assert ($code -ne 0) 'refused firewall rule removal makes uninstall exit non-zero'
@@ -265,9 +299,7 @@ try {
   }
   $shortcutStateAfter = @((Microsoft.PowerShell.Management\Test-Path -LiteralPath $realDesktopShortcut), (Microsoft.PowerShell.Management\Test-Path -LiteralPath $realStartupShortcut))
   Assert (($shortcutStateAfter -join ',') -eq ($shortcutStateBefore -join ',')) 'the real desktop and Startup shortcuts are untouched by the mocked uninstall'
-  if ($shortcutStateBefore[0]) {
-    Assert (@($allIntercepted | Where-Object { $_ -eq $realDesktopShortcut }).Count -ge 1) 'the real desktop shortcut removal request was intercepted instead of executed'
-  }
+  Assert (@($allIntercepted | Where-Object { $_ -in @($realDesktopShortcut, $realStartupShortcut) }).Count -eq 0) 'explicit fixture desktop/startup never request removal of real user shortcuts'
   Write-Output "UNINSTALL RESIDUE SMOKE PASS (fixtures and touch logs under $root)"
 } catch {
   Write-Output ('SMOKE FAILED: ' + $_.Exception.Message)
@@ -276,3 +308,4 @@ try {
 }
 Write-Output "Retained test fixtures and logs: $root"
 if ($failed) { exit 1 }
+exit 0

@@ -1,0 +1,81 @@
+# Windows 更新阶段 3：实现与验收记录
+
+日期：2027-01-01
+工作树：`_scratch/windows-current-main-20261230-183806`（main；源码提交见 Git 历史）
+依据：`G:/Documents/Codex/Novora-windows-update-architecture.md` v1.1，§7、§8、§12、§13。
+
+## 当前结论
+
+阶段 3 的可信恢复、并发身份和统一卸载已实现并完成本地定向验证；Actions 打包工作流已补齐。候选包构建及目标 Windows VM 验收尚未执行，因此阶段 3 仍未全部验收。第三项为“统一卸载事务，完成保留数据／完整删除及失败恢复”。完整安装包只通过 GitHub Actions 构建。
+
+## 已取得的证据
+
+| 检查 | 结果 | 证明范围 |
+| --- | --- | --- |
+| MaintenanceCore Release 编译 | 通过，0 错误、0 警告 | 新恢复/锁/单向事务接口可编译 |
+| Updater、Uninstaller Release 编译 | 通过，0 错误、0 警告；最后补登记计划小修随定向 Tests 重新编译通过 | 正式配置无 fixture 绕过；小修不重跑既有 353 项 |
+| Recovery Release 编译 | 通过，0 错误、0 警告 | 标记绑定、权限/宿主证据校验、后台交接入口可编译 |
+| `dotnet run --project Novora.Update.Tests -c Release --no-restore -- --maintenance-recovery` | 19 项通过 | 首阶段前标记与锁绑定、PID 启动时间、跨 journal pending 卸载阻断、成功清理、卸载失败续跑、完成阶段不重放、原确认/manifest 身份、自动补登记未完成时停止重试与共享 ACL 校验 |
+| `dotnet run --project Novora.Update.Tests -c Release --no-restore -- --uninstall` | 21 项通过 | 默认保留／显式完整删除、同一 plan 与恢复宿主、pending 阻断、安装归属、清单删除、外部回执与 SYSTEM 补登记保留原用户目录 |
+| `dotnet run --project Novora.Update.Tests -c Release --no-build --no-restore` | 353 项通过，exit 0 | 受共享 Core 影响的现有更新测试；日志 `artifacts/phase3-update-tests.log` |
+| 统一卸载外部链路 fixture | 已验证保留数据、purge 失败续跑、真实文件占用、ARP 末阶段失败、任务前置失败及历史入口交接；半写 request 最后单独修复并定向通过 | 真实 shim → Updater → PowerShell → 文件删除 → journal／续跑；OS 系统接口为隔离适配器 |
+| `smoke-maintenance-guards-residue.ps1`（PS5.1） | 通过 | 原锁门禁、占用／拒绝残留、失败进度及系统入口阶段边界 |
+| `smoke-inno-full-upgrade.ps1` | 通过 | 安装交接、提交后失败、客户端终态与归档选择；未执行 ISCC／真实安装 |
+| `smoke-installer-packaging.ps1` | 通过 | workflow shell AST、8 组具名参数/可选签名、无密钥 candidate 分支、清单/归档/展开、生成端与消费端 buildId 一致 |
+
+Tests 构建存在原有 `OperationProgressFixtures.cs:45` 的 CS8604 警告；上述定向检查未修改该既有代码。
+
+## 事务契约
+
+- named mutex 继续负责排他；`current.lock` 只记录当前真实事务 ID、PID 和启动时间，不成为第二把锁。
+- 有自动恢复入口的事务在首个阶段之前完成恢复标记和按事务命名的 ONSTART 任务注册。登记失败不继续执行维护阶段。
+- `recovery.flag` 与 journal 同目录，绑定事务与 checkpoint；Recovery 先验证标记、权限、宿主和原安装交接，再启动已记录的 Host。
+- 交互确认与后台执行分开：恢复保留原 silent/confirmation 身份；后台 Host 只生成客户端交接请求，不在 SYSTEM 会话中启动用户桌面客户端。
+- `rollback-failed` 或一次自动恢复失败后保留材料、停止自动尝试；手工恢复入口负责后续处理。
+- 卸载采用单向、可续跑阶段；不可逆删除发生后不声称回滚成功。默认保留业务数据，完整删除必须显式选择。
+- 新安装包不生成 Inno 卸载器；ARP 入口为稳定卸载器。恢复标记仍存在时，Setup 不删除 attempt/bundle。
+- 本期继续在文件替换前拒绝降级；v1.0 的允许降级条目已明确修订，未以测试口径偷偷替换。
+
+## 补登记、历史入口与保留材料
+
+- SYSTEM 补登记只接受绑定相同安装根、数据根的 HKLM 原卸载命令中的 Desktop/Startup 路径，兼容旧 Updater 和新 shim 格式。无法核验时保持 `metadataPending`，由原用户会话运行安装器收口，不写入 systemprofile、不猜用户目录。
+- 补登记计划复用原恢复事务 ID，限定可承接的安装／补登记 plan，保持开机任务与 marker 身份一致，避免生成孤儿任务。
+- 自动 Host 即使退出 0，只要同一事务的 `ResumeAfterSuccess` 标记仍在，也停止后续自动重试；退出 10 等待用户初始化／客户端交接时不作失败处理。
+- 历史 Inno 的同步卸载协议无法透明保留。兼容入口返回 10／`ok=false`／`uninstall-handed-off`，只表示交接，最终成功以外部 `updater/result.json` 为准。
+- 完整删除针对明确绑定的 Novora 数据根；外部 attempt、结果、恢复副本继续保留。程序根未知文件不按安装清单误删。
+- 最后一次完整外部 smoke 在半写 request 场景暴露了失败；修复后只重跑该受影响场景并通过，没有把失败那轮记成全脚本通过。
+
+本机保留的验证日志：
+
+- `C:/Users/Administrator/AppData/Local/Temp/novora-uninstaller-unpublished-final.log`：半写 request 最终定向通过。
+- `C:/Users/Administrator/AppData/Local/Temp/novora-residue-current.log`：PS5.1 锁／残留 smoke。
+- `C:/Users/Administrator/AppData/Local/Temp/novora-inno-final.log`：Inno full-upgrade 隔离 smoke。
+- `artifacts/phase3-update-tests.log`：现有更新测试 353 项通过。
+
+## 目标 Windows VM 验收：尚未执行
+
+用户此前反馈的更新主流程通过仍属既有证据；本次修改后的候选包需验证下列受影响链路。每项保留 candidate 标识、journal、progress/result、恢复日志和相关服务/ARP 证据。
+
+| 原计划场景 | 验收重点 | 本次状态 |
+| --- | --- | --- |
+| 全新安装 | 无旧版备份、版本目录、SCM 路径、初始化后提交 | 未实测 |
+| 正常覆盖更新 | 备份→部署→激活→健康→登记，数据保留 | 未实测 |
+| 旧控制中心/托盘运行中 | 客户端退出、无僵尸进程、进度可见 | 未实测 |
+| 服务无法停止 | 中止后不删程序/数据、失败阶段可见 | 未实测 |
+| 数据库备份失败 | 不部署新版、恢复旧服务、数据完好 | 未实测 |
+| 新服务启动失败 | 指针、ImagePath、旧服务恢复 | 未实测 |
+| 健康检查失败 | 对应回滚及失败材料完整 | 未实测 |
+| 安装中重启/断电 | 首次安装也有恢复任务；对应 Host 继续或回滚 | 未实测 |
+| 降级安装 | 在修改文件前拒绝，旧程序/数据不变 | 未实测 |
+| 更新 UI 退出并重连 | Host 不受影响，重新显示同一事务 | 未实测 |
+| 两个安装包并发 | 只有一个状态机、第二个明确提示 | 未实测 |
+| Inno 被关闭 | Host 继续，登记不依赖 Inno，恢复材料不丢失 | 未实测 |
+| 同 semver 不同 buildId | 两个版本目录并存，激活身份正确 | 未实测 |
+| 保留数据卸载 | 程序与受管系统入口清理；DB/配置/备份保留 | 未实测 |
+| 完整删除及中断重试 | 外部执行/结果可用，续跑原完整删除选择 | 未实测 |
+| 自定义根目录与带空格路径 | 恢复、卸载、日志定位一致，不误删其他内容 | 未实测 |
+| 卸载后再安装/更新 | 未完成卸载阻断新事务；完成后可正常安装 | 未实测 |
+
+## 当前运行边界
+
+执行通道不是提升管理员，未进行真实 Task Scheduler 注册、SCM/ARP/UAC 操作，也未操作本机 PostgreSQL 或真实安装。没有运行完整 `build.ps1`、ISCC 或 Actions，没有生成新的完整安装包。Actions candidate 与 VM 实测是发布验收依赖，不能标记为通过。

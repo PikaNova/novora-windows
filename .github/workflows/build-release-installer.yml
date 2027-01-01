@@ -22,6 +22,9 @@ jobs:
     runs-on: windows-latest
     environment: windows-release
     timeout-minutes: 90
+    env:
+      SOURCE_REPOSITORY: PikaNova/Novora
+      SOURCE_REF: ${{ inputs.source_ref }}
     steps:
       - name: Check out Windows repository
         uses: actions/checkout@v4
@@ -69,9 +72,10 @@ jobs:
             throw "Missing release notes: docs/CHANGELOG-$version.md"
           }
           $commit = (git -C novora-source rev-parse --short=12 HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{12,40}$') { throw 'Could not read source commit.' }
           "version=$version" >> $env:GITHUB_OUTPUT
           "commit=$commit" >> $env:GITHUB_OUTPUT
-          Write-Host "Building public Novora $version ($commit) from ${{ inputs.source_ref }}"
+          Write-Host "Building public Novora $version ($commit) from $env:SOURCE_REF"
 
       - name: Verify Windows update engine
         shell: pwsh
@@ -136,9 +140,13 @@ jobs:
               Write-Warning 'NOVORA_FULL_INSTALL_SIGNING_KEY_PEM is not configured; building an unsigned full-install candidate.'
             }
 
-            $buildArgs = @('-SourceRoot', $source, '-OutputRoot', $output)
-            if ($hasUpdateKey) { $buildArgs += @('-UpdateTrustFile', $trustFile) }
-            if ($hasFullInstallKey) { $buildArgs += @('-FullInstallSigningKeyFile', $fullInstallKeyFile) }
+            $buildArgs = @{
+              SourceRoot = $source
+              OutputRoot = $output
+              SourceRepository = $env:SOURCE_REPOSITORY
+            }
+            if ($hasUpdateKey) { $buildArgs.UpdateTrustFile = $trustFile }
+            if ($hasFullInstallKey) { $buildArgs.FullInstallSigningKeyFile = $fullInstallKeyFile }
             & .\build.ps1 @buildArgs
             if ($LASTEXITCODE -ne 0) { throw "Windows installer build failed with exit code $LASTEXITCODE." }
           } finally {
@@ -152,6 +160,9 @@ jobs:
       - name: Validate and record release candidate
         id: candidate
         shell: pwsh
+        env:
+          SOURCE_COMMIT: ${{ steps.version.outputs.commit }}
+          SOURCE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           $stage = Join-Path (Get-Location) 'artifacts\windows\stage'
           $installer = Get-ChildItem -LiteralPath (Join-Path (Get-Location) 'artifacts\windows\installer') -Filter 'Novora-Setup-*.exe' -File | Select-Object -First 1
@@ -164,9 +175,9 @@ jobs:
           $updateTrust = Test-Path -LiteralPath (Join-Path $stage 'updater\trust.json')
           $status = [ordered]@{
             repository = 'PikaNova/Novora'
-            sourceRef = '${{ inputs.source_ref }}'
-            sourceCommit = '${{ steps.version.outputs.commit }}'
-            version = '${{ steps.version.outputs.version }}'
+            sourceRef = $env:SOURCE_REF
+            sourceCommit = $env:SOURCE_COMMIT
+            version = $env:SOURCE_VERSION
             installer = $installer.Name
             installerBytes = $installer.Length
             onlineUpdateTrust = if ($updateTrust) { 'configured' } else { 'not-configured' }
@@ -180,6 +191,10 @@ jobs:
           $status | ConvertTo-Json -Depth 4
           "signing=$($status.releaseUse)" >> $env:GITHUB_OUTPUT
 
+      - name: Validate phase 3 payload
+        shell: pwsh
+        run: ./validate-installer-payload.ps1 -StageRoot artifacts/windows/stage -PayloadArchive artifacts/windows/installer-payload.zip
+
       - name: Show build info and release status
         shell: pwsh
         run: |
@@ -192,6 +207,7 @@ jobs:
           name: novora-windows-release-${{ steps.version.outputs.version }}-${{ steps.version.outputs.commit }}-${{ steps.candidate.outputs.signing }}
           path: |
             artifacts/windows/installer/*.exe
+            artifacts/windows/installer-payload.zip
             artifacts/windows/stage/build-info.json
             artifacts/windows/stage/payload-files.json
             artifacts/windows/stage/payload-hashes.json

@@ -5,7 +5,8 @@ param(
   [switch]$PurgeData,
   [string]$DesktopPath,
   [string]$StartupPath,
-  [switch]$LockAlreadyHeld
+  [switch]$LockAlreadyHeld,
+  [string]$SystemFixture
 )
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot 'operation-progress.ps1')
@@ -31,10 +32,40 @@ function Remove-NovoraUninstallPath {
   $reason = if ($failure) { Get-NovoraRemovalReason $failure } else { '删除后路径仍存在，可能有进程持有句柄' }
   $script:UninstallResidue += "$Description（$LiteralPath）未能删除：$reason"
 }
-$maintenance = $null
-if (-not $LockAlreadyHeld) { $maintenance = Enter-NovoraMaintenance $InstallRoot $DataRoot }
-Assert-NovoraUpdateReady $InstallRoot
+# Direct script calls hand off; only the Coordinator-owned child may perform system removal.
+if (-not $LockAlreadyHeld) {
+  if (-not $DesktopPath) { $DesktopPath = [Environment]::GetFolderPath('Desktop') }
+  if (-not $StartupPath) { $StartupPath = [Environment]::GetFolderPath('Startup') }
+  $arguments = @('--offline-uninstall', '--install-root', $InstallRoot, '--data-root', $DataRoot,
+    '--desktop-path', $DesktopPath, '--startup-path', $StartupPath)
+  if ($PurgeData) { $arguments += @('--purge-data', 'true') }
+  & (Join-Path $InstallRoot 'NovoraUninstall.exe') @arguments
+  if ($LASTEXITCODE -ne 0) { throw '稳定卸载入口准备失败。' }
+  exit 10 # Handoff is not the final uninstall result.
+}
+if ($PurgeData) { throw '数据删除只允许由 Coordinator 的独立阶段执行。' }
+# LockAlreadyHeld is a handoff contract, not permission to create a second removal pipeline.
+$probe = New-Object Threading.Mutex($false, 'Global\Novora.DatabaseMaintenance')
+$acquired = $false
 try {
+  try { $acquired = $probe.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired = $true }
+  if ($acquired) { throw '卸载系统入口只能在 Coordinator 持有维护锁时执行。' }
+} finally { if ($acquired) { $probe.ReleaseMutex() }; $probe.Dispose() }
+$request = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'uninstall-request.json') -Raw | ConvertFrom-Json
+$journal = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'maintenance-transaction.json') -Raw | ConvertFrom-Json
+if ($request.installRoot -ne [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\') -or
+    $request.dataRoot -ne [IO.Path]::GetFullPath($DataRoot).TrimEnd('\') -or
+    $journal.Status -ne 'Running' -or $journal.CurrentStage -ne 'stop-system-entries' -or
+    $journal.Checkpoint.AttemptId -ne $request.attemptId -or
+    $journal.Checkpoint.AttemptRoot -ne $PSScriptRoot) { throw '卸载脚本与 Coordinator 的固定请求或执行阶段不匹配。' }
+
+if ($SystemFixture) {
+  if (-not $env:NOVORA_UNINSTALL_FIXTURE_ROOT -or
+      [IO.Path]::GetFullPath($SystemFixture) -ne (Join-Path $env:NOVORA_UNINSTALL_FIXTURE_ROOT 'system-fixture.ps1') -or
+      -not (Test-Path -LiteralPath (Join-Path $env:NOVORA_UNINSTALL_FIXTURE_ROOT 'fixture.marker'))) { throw '无效的隔离系统 fixture。' }
+  . $SystemFixture
+}
+Assert-NovoraUpdateReady $InstallRoot -AllowUninstall
 Get-NovoraServiceHostPath $InstallRoot -Registered | Out-Null
 $postgresRoot = Join-Path $InstallRoot 'runtime\postgres'
 if (-not (Test-Path -LiteralPath (Join-Path $postgresRoot 'bin\pg_ctl.exe') -PathType Leaf)) { $postgresRoot = Join-Path $InstallRoot 'postgres' }
@@ -42,14 +73,14 @@ Assert-NovoraServicePath NovoraPostgreSQL (Join-Path $postgresRoot 'bin\pg_ctl.e
 Write-NovoraProgress -Stage uninstall -Item '停止 Novora 服务与独立数据库'
 $serviceName = "Novora"
 $postgresServiceName = "NovoraPostgreSQL"
-$logDirectory = Join-Path $DataRoot 'logs'
+$logDirectory = Join-Path $PSScriptRoot 'logs'
 New-Item -ItemType Directory -Force -Path $logDirectory | Out-Null
 try { Start-Transcript -Path (Join-Path $logDirectory 'uninstall.log') -Append | Out-Null } catch { }
 $installPrefix = [IO.Path]::GetFullPath($InstallRoot).TrimEnd('\') + '\'
 Get-Process -Name NovoraTray, NovoraLauncher -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($installPrefix, [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction Stop
 $desktop = if ($DesktopPath) { [IO.Path]::GetFullPath($DesktopPath) } else { [Environment]::GetFolderPath('Desktop') }
 $startup = if ($StartupPath) { [IO.Path]::GetFullPath($StartupPath) } else { [Environment]::GetFolderPath('Startup') }
-$startMenu = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Novora'
+$startMenu = if ($SystemFixture) { Join-Path $env:NOVORA_UNINSTALL_FIXTURE_ROOT 'start-menu' } else { Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs\Novora' }
 if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
   Request-NovoraService $serviceName stop
 }
@@ -92,7 +123,8 @@ while ((Get-Date) -lt $processDeadline) {
   $remaining | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
   Start-Sleep -Milliseconds 500
 }
-# 先释放自身日志句柄，否则 -PurgeData 一定删不掉 ProgramData\Novora\logs\uninstall.log。
+if ($remaining.Count -gt 0) { throw '内嵌进程停止超时，未进入程序删除阶段。' }
+# 系统入口阶段结束前关闭日志；事务日志保存在外部 attempt，不属于数据删除范围。
 try { Stop-Transcript | Out-Null } catch { }
 if (Get-NetFirewallRule -DisplayName "Novora LAN Server" -ErrorAction SilentlyContinue) {
   try { Remove-NetFirewallRule -DisplayName "Novora LAN Server" -ErrorAction Stop }
@@ -105,19 +137,14 @@ if (Get-ScheduledTask -TaskName 'Novora Daily Backup' -ErrorAction SilentlyConti
 foreach ($shortcut in @((Join-Path $desktop 'Novora.lnk'), (Join-Path $startup 'Novora 托盘.lnk'), (Join-Path $startMenu 'Novora.lnk'), (Join-Path $startMenu 'Novora 托盘.lnk'))) {
   Remove-NovoraUninstallPath '快捷方式' $shortcut
 }
-Remove-NovoraUninstallPath '开始菜单目录' $startMenu -Recurse
+if ((Test-Path -LiteralPath $startMenu) -and @(Get-ChildItem -LiteralPath $startMenu -Force).Count -eq 0) { Remove-NovoraUninstallPath '开始菜单目录' $startMenu }
 if ($UninstallResidue.Count) {
   foreach ($entry in $UninstallResidue) { Write-Warning "卸载残留：$entry" }
-  $detail = "Novora 服务与系统入口已移除，但有 $($UninstallResidue.Count) 项残留（文件被占用或权限不足）：$($UninstallResidue -join '；')。请关闭占用程序或以管理员身份重试后手动清理。"
+  $detail = "Novora 服务与系统入口已移除，但有 $($UninstallResidue.Count) 项残留（文件被占用或权限不足）：$($UninstallResidue -join '；')。请关闭占用程序后，从保留的卸载入口继续原事务。"
   Write-Warning $detail
   # 升级流程只把进度快照里的失败原因显示给操作员，退出码本身没有细节。
   Write-NovoraProgress -Stage uninstall -Item '移除服务注册与系统入口' -Status failed -Message $detail
   exit 1
 }
-if ($PurgeData) {
-  Remove-NovoraUninstallPath '业务数据目录' $DataRoot -Recurse
-  if ($UninstallResidue.Count) { throw '本机数据目录未能完整删除；请检查文件占用或权限后重新运行完整卸载。' }
-}
-Write-Host 'Novora 服务、内嵌 Node.js/PostgreSQL 和托盘已停止并移除。'
-
-} finally { if ($maintenance) { $maintenance.ReleaseMutex(); $maintenance.Dispose() } }
+Write-NovoraProgress -Stage uninstall -Item '系统入口已移除，继续受管文件删除阶段'
+Write-Host 'Novora 系统入口移除阶段完成。'

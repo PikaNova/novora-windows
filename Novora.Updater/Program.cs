@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Security.Principal;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -25,31 +25,23 @@ var offlineFailureStatus = "failed";
 var trustedOfflineResultPath = false;
 try
 {
-    if (!new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)) throw new UnauthorizedAccessException("更新需要管理员权限。");
+    if (!(args.FirstOrDefault() == "--offline-uninstall" && UninstallFixture.Root is not null) && !new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)) throw new UnauthorizedAccessException("更新需要管理员权限。");
     invocation = UpdateInvocation.Parse(args);
     receiptInvocation = invocation;
+    if (invocation.OfflineUninstall)
+    {
+        if (invocation.AttemptRoot is null) return UninstallTransaction.HandoffLegacy(invocation);
+        trustedOfflineResultPath = true;
+        return UninstallTransaction.RunAsync(invocation).GetAwaiter().GetResult();
+    }
+
 
     var progress = new FileProgress(Path.Combine(root, "updater", "progress.json"), invocation.AttemptId);
     if (invocation.OfflineFullInstall || invocation.OfflineRepair || invocation.OfflineUninstall)
     {
         var maintenanceDataRoot = invocation.DataRoot ?? data;
-        var purgeJournalPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Novora-uninstall-transaction.json");
         var sharedJournalPath = Path.Combine(maintenanceDataRoot, "config", "maintenance-transaction.json");
-        if (invocation.OfflineUninstall)
-        {
-            var pendingFullDelete = new MaintenanceCoordinator(purgeJournalPath).ReadJournal();
-            if (MaintenanceCoordinator.NeedsRecovery(pendingFullDelete) && !invocation.PurgeData)
-                throw new InvalidOperationException("上次卸载已选择完整删除但尚未完成；请再次选择删除数据以继续。");
-            if (invocation.PurgeData)
-            {
-                var pendingShared = new MaintenanceCoordinator(sharedJournalPath).ReadJournal();
-                if (MaintenanceCoordinator.NeedsRecovery(pendingShared)) throw new MaintenanceRecoveryRequiredException(pendingShared!);
-            }
-        }
-        var journalPath = invocation is { OfflineUninstall: true, PurgeData: true }
-            ? purgeJournalPath
-            : sharedJournalPath;
-        var installCoordinator = new MaintenanceCoordinator(journalPath);
+        var installCoordinator = new MaintenanceCoordinator(sharedJournalPath);
         PayloadManifestIdentity? fullInstallPayload = null;
         var metadataPending = false;
         var healthLeaseId = Guid.NewGuid();
@@ -61,24 +53,43 @@ try
         {
             handoff = LocalInstallHandoff.Read(invocation);
             trustedOfflineResultPath = true;
+            var pendingJournal = installCoordinator.ReadJournal();
+            if (invocation.AutomaticRecovery && pendingJournal?.RecoveryFailure is not null)
+            {
+                offlineFailureStatus = "rollback-failed";
+                throw new InvalidOperationException("自动恢复已失败，需要手工重试。");
+            }
         }
         if (invocation.OfflineRepair)
         {
             ValidateOfflineFullInstallAttempt(invocation, handoff!);
             var repairMarker = Path.Combine(maintenanceDataRoot, "config", "windows-install-repair.json");
             var previous = installCoordinator.ReadJournal();
+            if (invocation.AutomaticRecovery && !MaintenanceCoordinator.NeedsRecovery(previous) && !File.Exists(repairMarker))
+            {
+                WriteOfflineResult(receiptInvocation, "repair", status: previous?.Status == MaintenanceStatus.RolledBack ? "rolled-back" : previous?.Status == MaintenanceStatus.Succeeded ? "succeeded" : "no-pending-recovery");
+                return 0;
+            }
             if (MaintenanceCoordinator.NeedsRecovery(previous) && previous?.PlanId != "program-repair")
                 throw new MaintenanceRecoveryRequiredException(previous!);
             if (MaintenanceCoordinator.NeedsRecovery(previous) || File.Exists(repairMarker))
             {
-                var recovery = new MaintenancePlan("program-repair-recovery", invocation.Version,
+                var recovery = new MaintenancePlan("program-repair", invocation.Version,
                     [ new MaintenanceStage("rollback-interrupted-repair", async _ =>
                     {
                         if (File.Exists(repairMarker)) await RollbackOfflineRepairAsync(invocation);
                     }) ], IsRecovery: true);
-                var recovered = installCoordinator.RunAsync(recovery).GetAwaiter().GetResult();
+                var recovered = installCoordinator.RunAsync(OfflineRecovery.Attach(invocation, UninstallTransaction.GuardOtherOperation(recovery, invocation.InstallRoot!))).GetAwaiter().GetResult();
                 if (recovered.Status != MaintenanceStatus.Succeeded)
+                {
+                    offlineFailureStatus = "rollback-failed";
                     throw new InvalidOperationException(recovered.RecoveryFailure ?? recovered.Failure ?? "上次修复的中断恢复未完成。");
+                }
+                if (invocation.AutomaticRecovery)
+                {
+                    WriteOfflineResult(receiptInvocation, "repair", status: "rolled-back");
+                    return 0;
+                }
             }
         }
         if (invocation.OfflineFullInstall)
@@ -86,7 +97,7 @@ try
             fullInstallPayload = ValidateOfflineFullInstallAttempt(invocation, handoff!);
             var previous = installCoordinator.ReadJournal();
             invocation = BindRetainedAttempt(invocation, previous, fullInstallPayload);
-            fullInstallPlan = CreateOfflineFullInstallPlan(invocation, healthLeaseId, fullInstallPayload, pending => metadataPending = pending);
+            fullInstallPlan = OfflineRecovery.Attach(invocation, CreateOfflineFullInstallPlan(invocation, healthLeaseId, fullInstallPayload, pending => metadataPending = pending)) with { KeepRecoveryOnSuccess = () => metadataPending };
             if (!IsThisApplicationCommitted(invocation) && IsPendingInitialization(invocation, previous) &&
                 !invocation.FinalizeInitializedInstall)
             {
@@ -107,12 +118,18 @@ try
                 var recovery = new MaintenancePlan(InstallRegistration.RetryPlanId, previous.TargetVersion,
                     [ new MaintenanceStage("retire-interrupted-registration", _ => Task.CompletedTask) ],
                     IsRecovery: true, RecoverablePlanIds: [InstallRegistration.RetryPlanId]);
-                var recovered = installCoordinator.RunAsync(recovery).GetAwaiter().GetResult();
+                var recovered = installCoordinator.RunAsync(OfflineRecovery.Attach(invocation, UninstallTransaction.GuardOtherOperation(recovery, invocation.InstallRoot!))).GetAwaiter().GetResult();
                 if (recovered.Status != MaintenanceStatus.Succeeded)
                     throw new InvalidOperationException(recovered.RecoveryFailure ?? recovered.Failure ?? "上次应用登记的中断恢复未完成。");
                 previous = recovered;
             }
             var terminalCleanupPending = HasTerminalFullInstallCleanupPending(invocation);
+            if (invocation.AutomaticRecovery && !MaintenanceCoordinator.NeedsRecovery(previous) && !terminalCleanupPending &&
+                ReadCommittedInstall(invocation)?["metadataPending"]?.GetValue<bool>() != true)
+            {
+                WriteOfflineResult(receiptInvocation, "full-install", status: previous?.Status == MaintenanceStatus.RolledBack ? "rolled-back" : previous?.Status == MaintenanceStatus.Succeeded ? "succeeded" : "no-pending-recovery");
+                return 0;
+            }
             var canContinue = MaintenanceCoordinator.IsContinuation(fullInstallPlan, previous);
             if (!canContinue && invocation.FinalizeInitializedInstall && !IsThisApplicationCommitted(invocation))
                 throw new InvalidOperationException("没有与本次安装匹配的已验证初始化记录，未提交安装。");
@@ -137,37 +154,18 @@ try
                             IsPendingInitialization(invocation, current))
                             throw new InvalidOperationException("安装事务已变化，未执行中断回滚。");
                     });
-                var recovered = installCoordinator.RunAsync(recovery).GetAwaiter().GetResult();
+                var recovered = installCoordinator.RunAsync(OfflineRecovery.Attach(invocation, UninstallTransaction.GuardOtherOperation(recovery, invocation.InstallRoot!))).GetAwaiter().GetResult();
                 if (recovered.Status != MaintenanceStatus.Succeeded)
                 {
                     offlineFailureStatus = "rollback-failed";
                     throw new InvalidOperationException(recovered.RecoveryFailure ?? recovered.Failure ?? "完整安装中断恢复未完成。");
                 }
+                if (invocation.AutomaticRecovery)
+                {
+                    WriteOfflineResult(receiptInvocation, "full-install", status: IsThisApplicationCommitted(invocation) ? "succeeded" : "rolled-back");
+                    return 0;
+                }
             }
-        }
-        if (invocation.OfflineUninstall)
-        {
-            var previous = installCoordinator.ReadJournal();
-            var uninstallPlanId = invocation.PurgeData ? "uninstall-full-delete" : "uninstall-preserve-data";
-            MaintenanceJournal resultJournal;
-            if (MaintenanceCoordinator.NeedsRecovery(previous))
-            {
-                if (previous?.PlanId != uninstallPlanId) throw new MaintenanceRecoveryRequiredException(previous!);
-                var resume = new MaintenancePlan(uninstallPlanId, null,
-                    [ new MaintenanceStage("resume-uninstall", _ => RunOfflineUninstallAsync(invocation)) ], IsRecovery: true);
-                resultJournal = installCoordinator.RunAsync(resume).GetAwaiter().GetResult();
-            }
-            else
-            {
-                var uninstall = new MaintenancePlan(uninstallPlanId, null,
-                    [ new MaintenanceStage("stop-services-and-remove-registration", _ => RunOfflineUninstallAsync(invocation)) ]);
-                resultJournal = installCoordinator.RunAsync(uninstall).GetAwaiter().GetResult();
-            }
-            if (resultJournal.Status != MaintenanceStatus.Succeeded)
-                throw new InvalidOperationException(resultJournal.RecoveryFailure ?? resultJournal.Failure ?? "卸载未完成。可重新运行卸载以继续处理。");
-            if (invocation.PurgeData) File.Delete(purgeJournalPath);
-            WriteOfflineResult(invocation, uninstallPlanId);
-            return 0;
         }
         if (invocation.OfflineFullInstall && !invocation.FinalizeClientLaunch &&
             ReadCommittedInstall(invocation) is { } pendingInstall)
@@ -187,8 +185,9 @@ try
                         retryPending = state["metadataPending"]?.GetValue<bool>() == true &&
                             FinalizeFullInstallMetadata(invocation, fullInstallPayload!);
                         return Task.CompletedTask;
-                    }, _ => Task.CompletedTask) ]);
-                var retryJournal = installCoordinator.RunAsync(retry).GetAwaiter().GetResult();
+                    }, _ => Task.CompletedTask) ], IsRecovery: true,
+                    RecoverablePlanIds: ["full-install-fresh", "full-install-existing", InstallRegistration.RetryPlanId]);
+                var retryJournal = installCoordinator.RunAsync(OfflineRecovery.Attach(invocation, UninstallTransaction.GuardOtherOperation(retry, invocation.InstallRoot!)) with { KeepRecoveryOnSuccess = () => retryPending }).GetAwaiter().GetResult();
                 if (retryJournal.Status != MaintenanceStatus.Succeeded)
                     throw new InvalidOperationException(retryJournal.Failure ?? "已安装版本的应用登记未完成。");
                 WriteOfflineResult(receiptInvocation, "full-install", retryPending);
@@ -199,7 +198,7 @@ try
             ? new MaintenancePlan("program-repair", invocation.Version,
                 [ new MaintenanceStage("repair-managed-files", _ => RunOfflineRepairAsync(invocation), _ => RollbackOfflineRepairAsync(invocation)) ])
             : fullInstallPlan!;
-        var installJournal = installCoordinator.RunAsync(plan).GetAwaiter().GetResult();
+        var installJournal = installCoordinator.RunAsync(OfflineRecovery.Attach(invocation, UninstallTransaction.GuardOtherOperation(plan, invocation.InstallRoot!))).GetAwaiter().GetResult();
         if (installJournal.Status == MaintenanceStatus.AwaitingInitialization && !invocation.FinalizeInitializedInstall && !invocation.FinalizeClientLaunch)
         {
             var pendingStatus = installJournal.CompletedStages.LastOrDefault() == "launch-clients"
@@ -303,9 +302,9 @@ catch (Exception error)
 {
     var exitCode = offlineFailureStatus == "rollback-failed" ? 2 : ExitCode(error);
     var resultRoot = receiptInvocation is { OfflineFullInstall: true } or { OfflineRepair: true } ? receiptInvocation.AttemptRoot!
-        : receiptInvocation is { OfflineUninstall: true } ? receiptInvocation.InstallRoot! : root;
+        : receiptInvocation is { OfflineUninstall: true } ? receiptInvocation.AttemptRoot ?? root : root;
     if (error is not MaintenanceBusyException &&
-        (invocation is not ({ OfflineFullInstall: true } or { OfflineRepair: true }) || trustedOfflineResultPath))
+        (args.FirstOrDefault() is not ("--offline-uninstall" or "--offline-full-install" or "--offline-repair") || trustedOfflineResultPath))
     {
         try
         {
@@ -593,6 +592,11 @@ static bool IsMetadataFailure(Exception error) =>
 
 static void WriteOfflineResult(UpdateInvocation invocation, string operation, bool registrationPending = false, string? status = null)
 {
+    if (invocation.OfflineUninstall)
+    {
+        UninstallTransaction.WriteResult(invocation, true, status ?? "succeeded");
+        return;
+    }
     status ??= File.Exists(Path.Combine(invocation.AttemptRoot!, "updater", "client-launch-failed.json"))
         ? "client-launch-failed"
         : registrationPending ? "metadata-pending" : "succeeded";
@@ -601,19 +605,6 @@ static void WriteOfflineResult(UpdateInvocation invocation, string operation, bo
             ? ReadCommittedInstall(invocation)?["healthStatus"]?.GetValue<string>() : null);
 }
 
-static async Task RunOfflineUninstallAsync(UpdateInvocation invocation)
-{
-    var script = Path.Combine(invocation.InstallRoot!, "uninstall.ps1");
-    if (!File.Exists(script)) throw new FileNotFoundException("安装目录缺少卸载脚本。", script);
-    var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    var start = new ProcessStartInfo(powershell) { UseShellExecute = false, WorkingDirectory = invocation.InstallRoot! };
-    foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-InstallRoot", invocation.InstallRoot!, "-DataRoot", invocation.DataRoot!, "-DesktopPath", invocation.DesktopPath!, "-StartupPath", invocation.StartupPath!, "-LockAlreadyHeld" }) start.ArgumentList.Add(arg);
-
-    if (invocation.PurgeData) start.ArgumentList.Add("-PurgeData");
-    using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动 Novora 卸载脚本。");
-    await process.WaitForExitAsync();
-    if (process.ExitCode != 0) throw new InvalidOperationException($"卸载脚本失败（退出码 {process.ExitCode}）；请重新运行卸载以继续恢复。");
-}
 static async Task RunOfflineRepairAsync(UpdateInvocation invocation)
 {
     var attemptRoot = AttemptDirectory.Validate(invocation.DataRoot!, invocation.AttemptRoot!);

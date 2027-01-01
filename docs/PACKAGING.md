@@ -16,7 +16,7 @@
 还需要一份 Novora 主项目源码 checkout：
 
 - 本地：`G:/Documents/Codex/Novora-Develop/Novora-development/novora-main-latest`
-- 或任意 `PikaNova/Novora` 的 release/tag checkout；私有 `Novora-future` 仅用于本地构建，不能作为免费签名申请的公开构建来源
+- 或任意 `PikaNova/Novora` 的 release/tag checkout；私有 `Novora-future` 可用于测试工作流，不能作为正式候选或免费签名申请的公开构建来源
 
 该 checkout 必须包含 `package.json` 与 `package-lock.json`；`dist/`、`server-build/` 由构建过程生成。
 
@@ -48,7 +48,7 @@ $env:NOVORA_SOURCE_ROOT = 'G:/Documents/Codex/Novora-Develop/Novora-development/
 
 ### GitHub 测试包
 
-在 [Windows 仓库 Actions](https://github.com/PikaNova/novora-windows/actions/workflows/build-test-installer.yml) 手动运行 **Build Windows test installer**。工作流分支选包含本轮 Windows 改动的远端分支；先在 `source_repository` 选择公开的 `PikaNova/Novora` 或私有的 `PikaNova/Novora-future`，再在 `source_ref` 填对应的业务源码分支、标签或提交。下载生成的 `novora-windows-test-*` artifact，保留同包的 `build-info.json` 以对应源码提交。选择公开源码时只依赖 `windows-release` environment 中的在线更新签名密钥 `NOVORA_UPDATE_SIGNING_KEY_PEM`；选择私有 `Novora-future` 时还需要隐藏的只读源码凭据 `NOVORA_SOURCE_TOKEN`。runner 仅从该密钥派生公钥并注入 `updater/trust.json`，私钥不写入 payload 或 artifact；缺少密钥或格式错误时构建失败。该工作流不传完整安装载荷签名参数、不创建 Release；产物仅供隔离 VM 测试。
+在 [Windows 仓库 Actions](https://github.com/PikaNova/novora-windows/actions/workflows/build-test-installer.yml) 手动运行 **Build Windows test installer**。工作流分支选包含本轮 Windows 改动的远端分支；先在 `source_repository` 选择公开的 `PikaNova/Novora` 或私有的 `PikaNova/Novora-future`，再在 `source_ref` 填对应的业务源码分支、标签或提交。下载生成的 `novora-windows-test-*` artifact，保留同包的 `build-info.json` 以对应源码提交。选择私有 `Novora-future` 时需要隐藏的只读源码凭据 `NOVORA_SOURCE_TOKEN`。`windows-release` environment 中的在线更新签名密钥 `NOVORA_UPDATE_SIGNING_KEY_PEM` 可选；有密钥时 runner 仅派生公钥并注入 `updater/trust.json`，私钥不写入 payload 或 artifact。未配置密钥时继续生成禁用在线更新的 unsigned candidate；已配置但格式错误时构建失败。该工作流不传完整安装载荷签名参数、不创建 Release；产物仅供隔离 VM 测试。
 
 ### GitHub 正式安装包候选构建
 
@@ -62,7 +62,7 @@ $env:NOVORA_SOURCE_ROOT = 'G:/Documents/Codex/Novora-Develop/Novora-development/
 1. 从 `-SourceRoot` 读取 `package.json` 版本，校验 `major.minor.patch`。
 2. 在该源码目录执行 `npm ci`、`npm run build`、`npm run serve:build`。
 3. 创建 `artifacts/windows/stage`，复制 `dist/`、`server-build/`、`package.json`、`package-lock.json`，并安装生产依赖。
-4. 发布 `Novora.ServiceHost`、`Novora.Tray`、`Novora.ControlCenter`（输出名 `NovoraLauncher.exe`）、`Novora.Updater`。
+4. 发布 `Novora.ServiceHost`、`Novora.Tray`、`Novora.ControlCenter`（输出名 `NovoraLauncher.exe`）、`Novora.Updater`，以及 single-file/self-contained 的稳定 `NovoraRecovery.exe` 和 `NovoraUninstall.exe`。稳定工具进入受管清单、完整安装 payload 和升级 archive，但不参与版本化应用的 buildId 文件集合。
 5. 下载并解压固定版本的 Node.js、PostgreSQL 运行库与 VC++ Redistributable。
 6. 复制安装/初始化/备份/恢复/维修脚本与图标。
 7. 把版本号写入暂存 `operation-progress.ps1` 的两个标记（产品版本、PostgreSQL 版本），并保持 UTF-8 BOM；标记数量不为 1 会直接失败。
@@ -79,6 +79,7 @@ artifacts/windows/
     active-version.json           # 有则参与版本指针校验
     dist/ server-build/ node_modules/
     NovoraServiceHost.exe  NovoraLauncher.exe  tray/  updater/
+    NovoraRecovery.exe  NovoraUninstall.exe
     runtime/node.exe  postgres/  vc_redist.x64.exe
   installer/
     Novora-Setup-<version>.exe    # 学校电脑上的完整安装包
@@ -95,7 +96,9 @@ Inno 先做新装只读预检和运行库检查，再把程序载荷释放到受
 
 覆盖安装冻结 Novora 业务写入，为现有 PostgreSQL 创建保护备份。版本部署不会改动 PostgreSQL 的运行时或服务路径。静态自检通过后先执行清单声明的[兼容迁移](PHASE2-DATABASE-PROTECTION.md)或 no-op，再切换指针、更新 Novora 服务路径并验证目标健康。服务禁用或数据库不可用会阻断，不改变启动策略。新装退出 10，必须从初始化向导验证服务和数据库后才提交并写 ARP。运行同一包可按原 attempt 的持久证据续跑，证据不足时先安全回滚。详细入口见[阶段 2 实现记录](PHASE2-IMPLEMENTATION-RECORD.md)。
 
-提交后登记失败不会回滚已提交程序；同一构建与载荷且活动指针仍匹配时，重跑完整包只补登记。ARP 的卸载命令指向安装根下稳定的 `updater\\NovoraUpdater.exe`；Inno 生成的 `unins000.exe` 仅作为兼容性卸载入口保留。具体阶段、待验收差异及复现命令见 [阶段进度](WINDOWS-UPDATE-PHASE-PROGRESS.md) 和 [测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)。
+提交后登记失败不会回滚已提交程序；同一构建与载荷且活动指针仍匹配时，重跑完整包只补登记。ARP 的卸载命令指向安装根下稳定的 `NovoraUninstall.exe`；新包使用 `Uninstallable=no`，不再生成 Inno 卸载器。稳定入口持锁准备外部执行副本并发布 pending locator，再交给同一个 Coordinator 完成系统入口、受管程序和所选数据的清理。默认保留数据，完整删除须显式选择；中断后从保留的外部 attempt 重试，沿用原选择。旧版同步 Inno 入口只能兼容交接，启动器退出不代表卸载完成，最终结果以外部 `updater/result.json` 为准。具体阶段、待验收差异及复现命令见 [阶段进度](WINDOWS-UPDATE-PHASE-PROGRESS.md) 和 [测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)。
+
+阶段 3 的恢复任务在首次维护阶段之前准备；恢复失败会停止自动重试。当前候选的本地证据、外部卸载重试及 VM 待验矩阵见[阶段 3 验收记录](WINDOWS-UPDATE-PHASE3-ACCEPTANCE-REPORT.md)。本轮交付只修改源码和执行隔离检查；完整包必须通过上述 Actions 生成，再执行 Windows VM 验收。
 
 ## Windows 诊断包
 

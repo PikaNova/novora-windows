@@ -1,3 +1,4 @@
+using Novora.MaintenanceCore;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Text.Json;
@@ -10,12 +11,8 @@ namespace Novora.Updater;
 internal sealed class LocalInstallHandoff
 {
     internal const string FileName = "install-handoff.json";
-    private const string SystemSid = "S-1-5-18";
-    private const string AdministratorsSid = "S-1-5-32-544";
-    private const string TrustedInstallerSid = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
-    private const int StructuralRights = (int)(FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
-        FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership) | 0x10000000;
-    private const int WriteRights = StructuralRights | (int)FileSystemRights.Write | 0x40000000;
+    private const int StructuralRights = MaintenancePathSecurity.StructuralRights;
+    private const int WriteRights = MaintenancePathSecurity.WriteRights;
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -26,6 +23,7 @@ internal sealed class LocalInstallHandoff
     private readonly string manifestSha256;
 
     public string BundleRoot { get; }
+    internal PayloadManifestIdentity Identity => new(buildId, manifestSha256);
     internal DateTimeOffset ConfirmedAt { get; }
     internal string ConfirmationMode { get; }
     internal string ConfirmationSource { get; }
@@ -58,14 +56,7 @@ internal sealed class LocalInstallHandoff
         var data = Path.TrimEndingDirectorySeparator(Path.GetFullPath(dataRoot));
         var attempt = AttemptDirectory.Validate(data, attemptRoot);
         var bundle = attempt + "-bundle";
-        // Check parents top-down. A normal user's delete-child rights on a parent
-        // can defeat a perfectly good DACL on the handoff itself.
-        var parents = new Stack<DirectoryInfo>();
-        for (var parent = new DirectoryInfo(data).Parent; parent is not null; parent = parent.Parent)
-            parents.Push(parent);
-        foreach (var parent in parents)
-            CheckDirectory(parent, StructuralRights, allowTrustedInstaller: true);
-        CheckDirectory(new(data), WriteRights);
+        MaintenancePathSecurity.ValidateDirectoryTree(data);
         CheckDirectory(new(Path.Combine(data, "Updates")), WriteRights, requireProtected: true);
         CheckDirectory(new(attempt), WriteRights, requireProtected: true);
         CheckDirectory(new(bundle), -1, requireProtected: true);
@@ -117,21 +108,8 @@ internal sealed class LocalInstallHandoff
             rights, allowTrustedInstaller, requireProtected);
     }
 
-    internal static void CheckAcl(FileSystemSecurity security, int rights, bool allowTrustedInstaller, bool requireProtected)
-    {
-        var raw = new RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0);
-        bool Trusted(string? sid) => sid is SystemSid or AdministratorsSid || (allowTrustedInstaller && sid == TrustedInstallerSid);
-        if (!Trusted(raw.Owner?.Value) || raw.DiscretionaryAcl is null || (requireProtected && !security.AreAccessRulesProtected))
-            throw new UnauthorizedAccessException("安装交接路径的所有者或权限不受信任。");
-        foreach (GenericAce ace in raw.DiscretionaryAcl)
-        {
-            if (ace is not CommonAce { IsCallback: false } access || access.AceType is not (AceType.AccessAllowed or AceType.AccessDenied))
-                throw new UnauthorizedAccessException("安装交接路径包含无法验证的权限规则。");
-            if (access.AceType == AceType.AccessAllowed && (requireProtected || (access.AceFlags & AceFlags.InheritOnly) == 0) &&
-                !Trusted(access.SecurityIdentifier.Value) && (access.AccessMask & rights) != 0)
-                throw new UnauthorizedAccessException("非管理员可写入、替换或访问受保护的安装交接路径。");
-        }
-    }
+    internal static void CheckAcl(FileSystemSecurity security, int rights, bool allowTrustedInstaller, bool requireProtected) =>
+        MaintenancePathSecurity.ValidateAcl(security, rights, allowTrustedInstaller, requireProtected);
 
     private sealed record HandoffRecord(
         int Format, Guid AttemptId, string? InstallRoot, string? DataRoot, string? AttemptRoot, string? Version,

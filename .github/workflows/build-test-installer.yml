@@ -30,6 +30,9 @@ jobs:
     runs-on: windows-latest
     environment: windows-release
     timeout-minutes: 60
+    env:
+      SOURCE_REPOSITORY: ${{ inputs.source_repository }}
+      SOURCE_REF: ${{ inputs.source_ref }}
     steps:
       - name: Check out Windows repository
         uses: actions/checkout@v4
@@ -103,63 +106,90 @@ jobs:
           $version = (Get-Content novora-source/package.json -Raw | ConvertFrom-Json).version
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version: $version" }
           $commit = (git -C novora-source rev-parse --short=12 HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{12,40}$') { throw 'Could not read source commit.' }
           "version=$version" >> $env:GITHUB_OUTPUT
           "commit=$commit" >> $env:GITHUB_OUTPUT
-          Write-Host "Building Novora $version ($commit) from ${{ inputs.source_ref }}"
+          Write-Host "Building $env:SOURCE_REPOSITORY $version ($commit) from $env:SOURCE_REF"
 
-      - name: Build test installer with update trust
+      - name: Build test installer with optional signing
         shell: pwsh
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.NOVORA_UPDATE_SIGNING_KEY_PEM }}
+          FULL_INSTALL_SIGNING_KEY: ${{ secrets.NOVORA_FULL_INSTALL_SIGNING_KEY_PEM }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:UPDATE_SIGNING_KEY)) {
-            throw 'Configure NOVORA_UPDATE_SIGNING_KEY_PEM in windows-release before building an installer'
-          }
           $source = (Resolve-Path novora-source).Path
+          $output = (Resolve-Path .).Path + '\artifacts\windows'
           $trustFile = Join-Path $env:RUNNER_TEMP 'novora-updater-trust.json'
-          $rsa = [System.Security.Cryptography.RSA]::Create()
+          $fullInstallKeyFile = Join-Path $env:RUNNER_TEMP 'novora-full-install-signing.pem'
+          $hasUpdateKey = -not [string]::IsNullOrWhiteSpace($env:UPDATE_SIGNING_KEY)
+          $hasFullInstallKey = -not [string]::IsNullOrWhiteSpace($env:FULL_INSTALL_SIGNING_KEY)
+          $rsa = $null
+
           try {
-            $signingKey = $env:UPDATE_SIGNING_KEY.Trim()
-            $signingKey = $signingKey.Replace('\r\n', "`n").Replace('\n', "`n").Replace('\r', "`n")
-            $pemMatch = [regex]::Match(
-              $signingKey,
-              '-----BEGIN (?<label>[A-Z0-9 ]+)-----\s*(?<body>.*?)\s*-----END \k<label>-----',
-              [System.Text.RegularExpressions.RegexOptions]::Singleline
-            )
-            if (-not $pemMatch.Success) {
-              throw 'NOVORA_UPDATE_SIGNING_KEY_PEM must contain one complete PEM block with matching BEGIN and END lines.'
+            if ($hasUpdateKey) {
+              $rsa = [System.Security.Cryptography.RSA]::Create()
+              $signingKey = $env:UPDATE_SIGNING_KEY.Trim()
+              $signingKey = $signingKey.Replace('\r\n', "`n").Replace('\n', "`n").Replace('\r', "`n")
+              $pemMatch = [regex]::Match(
+                $signingKey,
+                '-----BEGIN (?<label>[A-Z0-9 ]+)-----\s*(?<body>.*?)\s*-----END \k<label>-----',
+                [System.Text.RegularExpressions.RegexOptions]::Singleline
+              )
+              if (-not $pemMatch.Success) {
+                throw 'NOVORA_UPDATE_SIGNING_KEY_PEM must contain one complete PEM block with matching BEGIN and END lines.'
+              }
+              $keyBody = $pemMatch.Groups['body'].Value -replace '\s', ''
+              if ($keyBody -notmatch '^[A-Za-z0-9+/]+={0,2}$') {
+                throw 'NOVORA_UPDATE_SIGNING_KEY_PEM has an invalid PEM key body.'
+              }
+              $pemLines = [System.Collections.Generic.List[string]]::new()
+              for ($offset = 0; $offset -lt $keyBody.Length; $offset += 64) {
+                $length = [Math]::Min(64, $keyBody.Length - $offset)
+                $pemLines.Add($keyBody.Substring($offset, $length))
+              }
+              $signingKey = "-----BEGIN $($pemMatch.Groups['label'].Value)-----`n$($pemLines -join "`n")`n-----END $($pemMatch.Groups['label'].Value)-----"
+              try {
+                $rsa.ImportFromPem($signingKey)
+              } catch {
+                throw 'NOVORA_UPDATE_SIGNING_KEY_PEM contains a PEM block that cannot be imported.'
+              }
+              $publicKey = $rsa.ExportSubjectPublicKeyInfoPem()
+              $trust = [ordered]@{
+                repository = 'PikaNova/Novora'
+                authorBaseUrl = 'https://update.novorahub.top/'
+                publicKeyPem = $publicKey
+              }
+              [IO.File]::WriteAllText($trustFile, ($trust | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+            } else {
+              Write-Warning 'NOVORA_UPDATE_SIGNING_KEY_PEM is not configured; the installer will have online updates disabled.'
             }
-            $keyBody = $pemMatch.Groups['body'].Value -replace '\s', ''
-            if ($keyBody -notmatch '^[A-Za-z0-9+/]+={0,2}$') {
-              throw 'NOVORA_UPDATE_SIGNING_KEY_PEM has an invalid PEM key body. Paste the complete key content.'
+
+            if ($hasFullInstallKey) {
+              [IO.File]::WriteAllText($fullInstallKeyFile, $env:FULL_INSTALL_SIGNING_KEY, [Text.UTF8Encoding]::new($false))
+            } else {
+              Write-Warning 'NOVORA_FULL_INSTALL_SIGNING_KEY_PEM is not configured; building an unsigned full-install candidate.'
             }
-            $pemLines = [System.Collections.Generic.List[string]]::new()
-            for ($offset = 0; $offset -lt $keyBody.Length; $offset += 64) {
-              $length = [Math]::Min(64, $keyBody.Length - $offset)
-              $pemLines.Add($keyBody.Substring($offset, $length))
+
+            $buildArgs = @{
+              SourceRoot = $source
+              OutputRoot = $output
+              SourceRepository = $env:SOURCE_REPOSITORY
             }
-            $signingKey = "-----BEGIN $($pemMatch.Groups['label'].Value)-----`n$($pemLines -join "`n")`n-----END $($pemMatch.Groups['label'].Value)-----"
-            try {
-              $rsa.ImportFromPem($signingKey)
-            } catch {
-              throw 'NOVORA_UPDATE_SIGNING_KEY_PEM contains a PEM block that cannot be imported. Confirm it is a complete supported RSA key.'
-            }
-            $signingKey = ''
-            $env:UPDATE_SIGNING_KEY = ''
-            $publicKey = $rsa.ExportSubjectPublicKeyInfoPem()
-            $trust = [ordered]@{
-              repository = 'PikaNova/Novora'
-              authorBaseUrl = 'https://update.novorahub.top/'
-              publicKeyPem = $publicKey
-            }
-            $trust | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $trustFile -Encoding utf8
-            $env:UPDATE_SIGNING_KEY = ''
-            ./build.ps1 -SourceRoot $source -UpdateTrustFile $trustFile
-            if ($LASTEXITCODE -ne 0) { throw 'Windows installer build failed.' }
+            if ($hasUpdateKey) { $buildArgs.UpdateTrustFile = $trustFile }
+            if ($hasFullInstallKey) { $buildArgs.FullInstallSigningKeyFile = $fullInstallKeyFile }
+            & .\build.ps1 @buildArgs
+            if ($LASTEXITCODE -ne 0) { throw "Windows installer build failed with exit code $LASTEXITCODE." }
           } finally {
-            $rsa.Dispose()
+            if ($rsa) { $rsa.Dispose() }
             if (Test-Path -LiteralPath $trustFile) { Remove-Item -LiteralPath $trustFile -Force }
+            if (Test-Path -LiteralPath $fullInstallKeyFile) { Remove-Item -LiteralPath $fullInstallKeyFile -Force }
+            $env:UPDATE_SIGNING_KEY = ''
+            $env:FULL_INSTALL_SIGNING_KEY = ''
           }
+
+      - name: Validate phase 3 payload
+        shell: pwsh
+        run: ./validate-installer-payload.ps1 -StageRoot artifacts/windows/stage -PayloadArchive artifacts/windows/installer-payload.zip
 
       - name: Show build info
         shell: pwsh
@@ -171,6 +201,9 @@ jobs:
           name: novora-windows-test-${{ steps.version.outputs.version }}-${{ steps.version.outputs.commit }}
           path: |
             artifacts/windows/installer/*.exe
+            artifacts/windows/installer-payload.zip
             artifacts/windows/stage/build-info.json
+            artifacts/windows/stage/payload-files.json
+            artifacts/windows/stage/payload-hashes.json
           if-no-files-found: error
           retention-days: 14

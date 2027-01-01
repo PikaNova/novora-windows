@@ -1,4 +1,4 @@
-﻿#requires -Version 7.0
+#requires -Version 7.0
 [CmdletBinding()]
 param(
   [string]$SourceRoot = $env:NOVORA_SOURCE_ROOT,
@@ -7,7 +7,8 @@ param(
   [ValidatePattern('^\d+\.\d+(?:\.\d+)?$')][string]$PostgresVersion = "16.10",
   [string]$UpdateTrustFile,
   [string]$FullInstallSigningKeyFile,
-  [string]$DatabaseMigrationDirectory
+  [string]$DatabaseMigrationDirectory,
+  [ValidateSet('PikaNova/Novora', 'PikaNova/Novora-future')][string]$SourceRepository = 'PikaNova/Novora'
 )
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -46,6 +47,41 @@ function Assert-BuildDirectory([string]$Path) {
   $resolved = [IO.Path]::GetFullPath($Path)
   $prefix = $OutputRoot.TrimEnd('\') + '\'
   if (-not $resolved.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { throw "Build directory is outside OutputRoot: $resolved" }
+}
+
+function Publish-NovoraStableSingleFile([string]$ProjectPath, [string]$ExpectedExeName, [string]$DestinationPath, [string]$ComponentName) {
+  if (-not (Test-Path -LiteralPath $ProjectPath -PathType Leaf)) {
+    throw "$ComponentName project is missing: $ProjectPath"
+  }
+
+  $publishRoot = Join-Path ([IO.Path]::GetTempPath()) ("novora-$([Guid]::NewGuid().ToString('N'))")
+  New-Item -ItemType Directory -Force -Path $publishRoot | Out-Null
+  try {
+    & dotnet publish $ProjectPath -c Release -r win-x64 --self-contained true `
+      -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+      -p:DebugType=None -p:DebugSymbols=false -o $publishRoot
+    if ($LASTEXITCODE -ne 0) { throw "Publishing $ComponentName failed with exit code $LASTEXITCODE." }
+
+    $publishedExe = Join-Path $publishRoot $ExpectedExeName
+    if (-not (Test-Path -LiteralPath $publishedExe -PathType Leaf)) {
+      throw "Published $ComponentName is missing $ExpectedExeName."
+    }
+    $sidecars = @(Get-ChildItem -LiteralPath $publishRoot -Force | Where-Object { $_.Name -ne $ExpectedExeName })
+    if ($sidecars.Count -gt 0) {
+      throw "$ComponentName must publish as one self-contained executable; unexpected output: $($sidecars.Name -join ', ')."
+    }
+    $destinationDirectory = Split-Path -Parent $DestinationPath
+    New-Item -ItemType Directory -Force -Path $destinationDirectory | Out-Null
+    Copy-Item -LiteralPath $publishedExe -Destination $DestinationPath -Force
+  } finally {
+    $resolvedPublishRoot = [IO.Path]::GetFullPath($publishRoot)
+    $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\', '/')
+    if (-not [IO.Path]::GetDirectoryName($resolvedPublishRoot).Equals($tempRoot, [StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetFileName($resolvedPublishRoot) -cnotmatch '\Anovora-[0-9a-f]{32}\z') {
+      throw "Unsafe stable publish cleanup path: $resolvedPublishRoot"
+    }
+    Remove-Item -LiteralPath $resolvedPublishRoot -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
 $updateTrustText = $null
 if ($UpdateTrustFile) {
@@ -132,6 +168,12 @@ $updateHelperProject = Join-Path $scriptRoot 'Novora.UpdateHelper\Novora.UpdateH
 dotnet publish $updateHelperProject -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$stage\updater"
 if ($LASTEXITCODE -ne 0) { throw 'Publishing Windows update helper failed.' }
 if (-not (Test-Path -LiteralPath "$stage\updater\NovoraUpdateHelper.exe")) { throw 'Published Windows update helper is missing.' }
+# Phase 3 stable launchers live at the install root and must not depend on a version directory.
+$recoveryProject = Join-Path $scriptRoot 'Novora.Recovery\Novora.Recovery.csproj'
+Publish-NovoraStableSingleFile $recoveryProject 'NovoraRecovery.exe' (Join-Path $stage 'NovoraRecovery.exe') 'Novora Recovery launcher'
+$uninstallerProject = Join-Path $scriptRoot 'Novora.Uninstaller\Novora.Uninstaller.csproj'
+Publish-NovoraStableSingleFile $uninstallerProject 'NovoraUninstall.exe' (Join-Path $stage 'NovoraUninstall.exe') 'Novora stable uninstaller'
+
 if ($updateTrustText) { [IO.File]::WriteAllText((Join-Path $stage 'updater\trust.json'), $updateTrustText, (New-Object Text.UTF8Encoding($false))) }
 
 New-Item -ItemType Directory -Force -Path "$stage\assets\icons" | Out-Null
@@ -241,6 +283,11 @@ $buildInfo = [ordered]@{
   nodeVersion = $NodeVersion
   postgresVersion = $PostgresVersion
   webView2Runtime = 'Evergreen Standalone x64'
+  sourceRepository = $SourceRepository
+  phase3 = [ordered]@{
+    stableRootExecutables = @('NovoraRecovery.exe', 'NovoraUninstall.exe')
+    vmAcceptance = 'not-run-by-builder'
+  }
 }
 [IO.File]::WriteAllText((Join-Path $stage 'build-info.json'), ($buildInfo | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
 
@@ -251,6 +298,8 @@ $payloadHashes = @(foreach ($relative in $payloadFiles) {
   $file = Join-Path $stage $relative.Replace('/', '\\')
   [ordered]@{ path = $relative; sha256 = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() }
 })
+# Keep this application-only selection aligned with deploy-staged-payload.ps1.
+# Stable root tools remain in the full integrity manifest, not the version directory.
 [string[]]$applicationPaths = @($payloadFiles | Where-Object { $_ -match '^(?i:dist|server-build|node_modules)[\\/]' -or $_ -match '^(?i:package\.json|package-lock\.json|NovoraServiceHost\.exe)$' })
 [Array]::Sort($applicationPaths, [StringComparer]::Ordinal)
 $hashByPath = @{}

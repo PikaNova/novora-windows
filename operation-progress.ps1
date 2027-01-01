@@ -334,8 +334,16 @@ function Assert-NovoraServicePath {
   }
 }
 
+function Assert-NovoraUninstallReady {
+  param([string]$PendingPath = (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'NovoraUninstaller\pending-uninstall.json'))
+  if (Test-Path -LiteralPath $PendingPath) {
+    throw '上次卸载尚未完成，请先使用外部卸载重试入口继续；未开始新的维护操作。'
+  }
+}
+
 function Assert-NovoraUpdateReady {
-  param([string]$InstallRoot)
+  param([string]$InstallRoot, [switch]$AllowUninstall)
+    if (-not $AllowUninstall) { Assert-NovoraUninstallReady }
     $statePath = Join-Path $InstallRoot 'updater\state.json'
     if (Test-Path -LiteralPath $statePath) {
       $state = [IO.File]::ReadAllText($statePath) | ConvertFrom-Json
@@ -973,6 +981,8 @@ function Get-NovoraDatabaseSettings {
 
 function Assert-NovoraBackupDatabase {
   param([string]$InstallRoot, [string]$DataRoot, [string]$BackupRoot)
+  # Backup/restore callers reach this check while holding the maintenance mutex.
+  Assert-NovoraUninstallReady
   $database = Get-NovoraDatabaseSettings $InstallRoot $DataRoot
   if (Get-Service -Name Novora -ErrorAction SilentlyContinue) { Get-NovoraServiceHostPath $InstallRoot -Registered | Out-Null }
   Assert-NovoraServicePath NovoraPostgreSQL (Join-Path (Get-NovoraPostgresRoot $InstallRoot) 'bin\pg_ctl.exe') $database.DataDirectory

@@ -1,0 +1,27 @@
+using System.Text.Json;
+namespace Novora.MaintenanceCore;
+
+// Compiled only into the isolated smoke Core assembly; production uses MaintenanceRecoveryTask.cs.
+public sealed record MaintenanceRecoveryLaunch(string RecoveryExecutable, string HostExecutable, string[] Arguments, string? BundleRoot = null);
+public static class MaintenanceRecoveryTask
+{
+    private static string Root => Environment.GetEnvironmentVariable("NOVORA_UNINSTALL_FIXTURE_ROOT") ?? throw new InvalidOperationException("Missing fixture root");
+    public static string TaskName(Guid id) => @"\Novora\MaintenanceRecovery-" + id.ToString("N");
+    public static void ValidateLaunch(MaintenanceRecoveryLaunch launch)
+    {
+        foreach (var path in new[] { launch.RecoveryExecutable, launch.HostExecutable })
+            if (!Path.GetFullPath(path).StartsWith(Path.GetFullPath(Root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
+                throw new InvalidDataException("Recovery fixture escaped root or is missing: " + path);
+        if (Path.GetFileName(launch.RecoveryExecutable) != "NovoraRecovery.exe" || Path.GetFileName(launch.HostExecutable) != "NovoraUpdater.exe" || !Directory.Exists(launch.BundleRoot))
+            throw new InvalidDataException("Invalid external recovery descriptor");
+    }
+    public static void Register(string journalPath, MaintenanceJournal journal)
+    {
+        ValidateLaunch(journal.Recovery!);
+        var flag = RecoveryFlagStore.Read(journalPath) ?? throw new InvalidDataException("Task registration preceded durable flag");
+        if (!RecoveryFlagStore.Matches(flag, journal, journalPath)) throw new InvalidDataException("Task/flag identity mismatch");
+        if (File.Exists(Path.Combine(Root, "fail-task"))) throw new IOException("fixture task registration failure");
+        File.WriteAllText(Path.Combine(Root, "task-" + journal.TransactionId.ToString("N") + ".json"), JsonSerializer.Serialize(journal.Recovery));
+    }
+    public static void Unregister(Guid transactionId) => File.Delete(Path.Combine(Root, "task-" + transactionId.ToString("N") + ".json"));
+}

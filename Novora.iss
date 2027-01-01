@@ -39,7 +39,8 @@ OutputBaseFilename=Novora-Setup-{#AppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-Uninstallable=yes
+; ARP and both uninstall choices are owned by the maintenance transaction.
+Uninstallable=no
 CreateUninstallRegKey=no
 UpdateUninstallLogAppName=no
 SetupLogging=yes
@@ -72,7 +73,6 @@ Name: "{userstartup}\Novora 托盘"; Filename: "{app}\NovoraLauncher.exe"; Param
 [Code]
 var
   RepairMode: Boolean;
-  PurgeDataMode: Boolean;
   AttemptRoot: String;
   AttemptPrepared: Boolean;
   AttemptScriptExtracted: Boolean;
@@ -441,6 +441,11 @@ begin
         RaiseException('Novora 修复未完成，修复恢复记录和程序快照已保留，请查看 ProgramData\Novora\logs。');
       RaiseException('Novora 完整安装未完成。请保留暂存与恢复材料，查看 ProgramData\Novora\logs 后重试。');
     end;
+    { A committed application can still need metadata or recovery-task cleanup. }
+    if FileExists(ExpandConstant('{commonappdata}\Novora\config\recovery.flag')) then begin
+      Log('Novora recovery or metadata cleanup is pending; protected attempt materials retained.');
+      exit;
+    end;
     CleanupSetupDirectory(AttemptRoot + '-bundle');
     CleanupSetupDirectory(AttemptRoot);
   end;
@@ -472,43 +477,4 @@ end;
 procedure DeinitializeSetup;
 begin
   PersistSetupLog;
-end;
-function InitializeUninstall: Boolean;
-begin
-  PurgeDataMode := False;
-  if not UninstallSilent then
-    PurgeDataMode := MsgBox('是否同时永久删除本机 Novora 数据目录中的 PostgreSQL 数据库、配置、备份和日志？此操作无法撤销。选择“否”将保留这些数据。', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
-  Result := True;
-end;
-
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-var
-  ResultCode: Integer;
-  Parameters: String;
-  Succeeded: Boolean;
-  UpdaterPath, ResultPath: String;
-  ResultContent: AnsiString;
-begin
-  if CurUninstallStep <> usUninstall then exit;
-  UpdaterPath := ExpandConstant('{app}\updater\NovoraUpdater.exe');
-  ResultPath := ExpandConstant('{app}\updater\result.json');
-  if not FileExists(UpdaterPath) then
-    RaiseException('未找到 Novora 更新程序，服务尚未移除，卸载已停止。请先运行最新完整安装包，再重试卸载。');
-  DeleteFile(ResultPath);
-  Parameters := '--offline-uninstall --install-root "' + ExpandConstant('{app}') +
-    '" --data-root "' + ExpandConstant('{commonappdata}\Novora') +
-    '" --desktop-path "' + ExpandConstant('{userdesktop}') +
-    '" --startup-path "' + ExpandConstant('{userstartup}') + '"';
-  if UninstallSilent then Parameters := Parameters + ' --silent true';
-  if PurgeDataMode then Parameters := Parameters + ' --purge-data true';
-  if not UninstallSilent then UninstallProgressForm.StatusLabel.Caption := '正在停止 Novora 服务并处理本机数据...';
-  Succeeded := Exec(UpdaterPath, Parameters, ExpandConstant('{app}'), SW_SHOW, ewWaitUntilTerminated, ResultCode);
-  if Succeeded and (ResultCode = 0) then
-    Succeeded := LoadStringFromFile(ResultPath, ResultContent) and
-      (Pos('"ok":true', Lowercase(ResultContent)) > 0);
-  if not Succeeded then
-    RaiseException('卸载未完成，安装文件未删除。请检查 ProgramData\Novora\logs\uninstall.log；如果上次选择了完整删除，请再次选择“是”以继续。');
-end;
-procedure DeinitializeUninstall;
-begin
 end;
