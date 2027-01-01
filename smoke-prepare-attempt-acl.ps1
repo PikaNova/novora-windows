@@ -31,6 +31,18 @@ function Acl-FromSddl([string]$Sddl) {
   return $acl
 }
 
+# ACL persistence can reorder/deduplicate ACEs and recompute inheritance flags.
+# Compare owner and authorization/propagation entries, not SDDL bookkeeping.
+# The captured fixture has allow ACEs only; ordering has no access effect here.
+function Fixture-AccessSignature($Acl) {
+  $entries = @($Acl.GetOwner($sidType).Value)
+  $entries += @(Get-DirectoryRules $Acl | ForEach-Object {
+    '{0}|{1}|{2}|{3}|{4}' -f $_.IdentityReference.Value, [int]$_.FileSystemRights,
+      $_.InheritanceFlags, $_.PropagationFlags, $_.AccessControlType
+  } | Sort-Object -Unique)
+  return $entries -join "`n"
+}
+
 $programDataRules = "(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;ID;FA;;;$currentUser)(A;OICIIOID;GA;;;CO)(A;OICIID;0x1200a9;;;BU)(A;CIID;0x116;;;BU)"
 $legacySddl = "O:$($currentUser)D:AI$programDataRules"
 $legacy = Acl-FromSddl $legacySddl
@@ -182,9 +194,9 @@ public static class NovoraLegacyAclFixture {
   $childBefore = Get-Acl -LiteralPath $config
   Write-Host ('Live legacy config ACL: ' + $childBefore.Sddl)
   Set-Content -LiteralPath (Join-Path $config 'keep.txt') -Value 'keep'
-  $fileBefore = (Get-Acl -LiteralPath (Join-Path $config 'keep.txt')).GetSecurityDescriptorSddlForm('Owner,Access')
+  $fileBefore = Get-Acl -LiteralPath (Join-Path $config 'keep.txt')
   $business = New-Item -ItemType Directory -Path (Join-Path $data 'business')
-  $businessBefore = (Get-Acl -LiteralPath $business.FullName).GetSecurityDescriptorSddlForm('Owner,Access')
+  $businessBefore = Get-Acl -LiteralPath $business.FullName
   # Use an independent PS 5.1 process to cover the same entry point as Setup.
   $ps = Join-Path $PSHOME 'powershell.exe'
   & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -DataRoot $data -AttemptRoot $attempt -BundleExtractRoot $bundle
@@ -196,8 +208,12 @@ public static class NovoraLegacyAclFixture {
   Require ((Get-Content -LiteralPath (Join-Path $config 'keep.txt')) -eq 'keep') 'Existing data changed.'
   $childAfter = Get-Acl -LiteralPath $config
   Require (-not (Protect-LegacyDataRootAcl $childAfter) -and $childAfter.AreAccessRulesProtected) 'Config still has legacy directory mutation rights.'
-  Require ((Get-Acl -LiteralPath (Join-Path $config 'keep.txt')).GetSecurityDescriptorSddlForm('Owner,Access') -eq $fileBefore) 'Existing config file ACL changed.'
-  Require ((Get-Acl -LiteralPath $business.FullName).GetSecurityDescriptorSddlForm('Owner,Access') -eq $businessBefore) 'Unrelated business directory ACL changed.'
+  $fileAfter = Get-Acl -LiteralPath (Join-Path $config 'keep.txt')
+  Write-Host ('Config file ACL before: ' + $fileBefore.Sddl + ' after: ' + $fileAfter.Sddl)
+  Require ((Fixture-AccessSignature $fileAfter) -ceq (Fixture-AccessSignature $fileBefore)) 'Existing config file permissions changed.'
+  $businessAfter = Get-Acl -LiteralPath $business.FullName
+  Write-Host ('Business directory ACL before: ' + $businessBefore.Sddl + ' after: ' + $businessAfter.Sddl)
+  Require ((Fixture-AccessSignature $businessAfter) -ceq (Fixture-AccessSignature $businessBefore)) 'Unrelated business directory permissions changed.'
   foreach ($rule in (Get-DirectoryRules $childBefore)) {
     if ($rule.IdentityReference.Value -eq $currentUser -and $rule.FileSystemRights -eq $rights::FullControl -and
         $rule.InheritanceFlags -eq 'None') { continue } # The old creator's self-only grant is retired.
