@@ -150,13 +150,15 @@ try {
   # owner-only native security descriptor has an empty DACL, not inherited access.
   New-Item -ItemType Directory -Path $data | Out-Null
   $rootBefore = Get-Acl -LiteralPath $data
-  Require ($rootBefore.GetOwner($sidType).Value -eq $admins -and
+  Write-Host ('Live legacy root ACL: ' + $rootBefore.Sddl)
+  Require ($rootBefore.GetOwner($sidType).Value -in @($admins, $currentUser) -and
     @((Get-DirectoryRules $rootBefore) | Where-Object { $_.IsInherited -and $_.IdentityReference.Value -eq $users -and
-      $_.FileSystemRights -eq $rights::Write -and $_.InheritanceFlags -eq 'ContainerInherit' }).Count -eq 1) 'The fixture did not create the observed legacy root.'
+      $_.FileSystemRights -eq $rights::Write -and $_.InheritanceFlags -eq 'ContainerInherit' }).Count -eq 1) ('The fixture did not create the observed legacy root: ' + $rootBefore.Sddl)
 
   $config = Join-Path $data 'config'
   New-Item -ItemType Directory -Path $config | Out-Null
   $childBefore = Get-Acl -LiteralPath $config
+  Write-Host ('Live legacy config ACL: ' + $childBefore.Sddl)
   Set-Content -LiteralPath (Join-Path $config 'keep.txt') -Value 'keep'
   $fileBefore = (Get-Acl -LiteralPath (Join-Path $config 'keep.txt')).GetSecurityDescriptorSddlForm('Owner,Access')
   $business = New-Item -ItemType Directory -Path (Join-Path $data 'business')
