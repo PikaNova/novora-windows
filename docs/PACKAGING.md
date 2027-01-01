@@ -114,6 +114,8 @@ artifacts/windows/
 
 Inno 先做新装只读预检和运行库检查，再由 Inno 将唯一一份完整载荷释放到受保护的 `%ProgramData%\Novora\Updates\attempt-*`。新装、覆盖升级、修复和静默模式使用同一释放规则，确保交接前已有 `launch-setup.ps1`、Updater 和完整清单。释放时保持 Inno 进度可见，之后切换到原 Updater 事务进度；静默和修复不依赖可视窗口解包。旧 attempt 的 ZIP 消费逻辑仅保留兼容，新包不生成这种归档。client/server/component 在线更新 ZIP 格式不变。运行库报告需重启时，Setup 在释放载荷前退出，管理员重启后手动重跑同一个包；不注册自动续跑。正常情况下 Setup 在 `ssPostInstall` 校验交接文件后等待 Updater，通过子进程退出码和同 attempt、同版本的成功回执确认结果。交互窗口与 worker 复用 Setup 的提权，使用与载荷分开的本次专用 .NET 解包目录；静默模式不打开 WPF，事务失败时保留恢复材料。
 
+安装准备阶段会同时保护数据根和承载维护 journal 的 `config/` 目录。旧 ProgramData 默认继承的 Users 目录写入权限，仅在识别为既有默认权限时改为对子目录继承，不再作用于 `config` 本身；保留现有文件内容和权限，不递归重置业务数据。陌生写入授权、非可信所有者或重解析点仍会阻断。校验失败消息包含具体路径，便于定位。
+
 覆盖安装冻结 Novora 业务写入，为现有 PostgreSQL 创建保护备份。版本部署不会改动 PostgreSQL 的运行时或服务路径。静态自检通过后先执行清单声明的[兼容迁移](PHASE2-DATABASE-PROTECTION.md)或 no-op，再切换指针、更新 Novora 服务路径并验证目标健康。服务禁用或数据库不可用会阻断，不改变启动策略。新装退出 10，必须从初始化向导验证服务和数据库后才提交并写 ARP。运行同一包可按原 attempt 的持久证据续跑，证据不足时先安全回滚。详细入口见[阶段 2 实现记录](PHASE2-IMPLEMENTATION-RECORD.md)。
 
 提交后登记失败不会回滚已提交程序；同一构建与载荷且活动指针仍匹配时，重跑完整包只补登记。ARP 的卸载命令指向安装根下稳定的 `NovoraUninstall.exe`；新包使用 `Uninstallable=no`，不再生成 Inno 卸载器。稳定入口持锁准备外部执行副本并发布 pending locator，再交给同一个 Coordinator 完成系统入口、受管程序和所选数据的清理。默认保留数据，完整删除须显式选择；中断后从保留的外部 attempt 重试，沿用原选择。旧版同步 Inno 入口只能兼容交接，启动器退出不代表卸载完成，最终结果以外部 `updater/result.json` 为准。具体阶段、待验收差异及复现命令见 [阶段进度](WINDOWS-UPDATE-PHASE-PROGRESS.md) 和 [测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)。

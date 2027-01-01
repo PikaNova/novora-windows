@@ -303,25 +303,30 @@ $descriptor = $expected.GetSecurityDescriptorBinaryForm()
 $pins = New-Object 'System.Collections.Generic.List[Microsoft.Win32.SafeHandles.SafeFileHandle]'
 try {
   Lock-StableAncestors $data
-  $null = [NovoraStagingDirectories]::Create($data, $descriptor)
-  $dataPin = [NovoraStagingDirectories]::Open($data, $true)
-  $pins.Add($dataPin)
-  $dataAcl = Read-PinnedAcl $dataPin
-  if (Protect-LegacyDataRootAcl $dataAcl) {
-    $raw = [Security.AccessControl.RawSecurityDescriptor]::new($dataAcl.GetSecurityDescriptorBinaryForm(), 0)
-    $ownerBytes = New-Object byte[] $raw.Owner.BinaryLength
-    $daclBytes = New-Object byte[] $raw.DiscretionaryAcl.BinaryLength
-    $raw.Owner.GetBinaryForm($ownerBytes, 0)
-    $raw.DiscretionaryAcl.GetBinaryForm($daclBytes, 0)
-    [NovoraStagingDirectories]::SetProtectedAcl($dataPin, $ownerBytes, $daclBytes)
-    if (Protect-LegacyDataRootAcl (Read-PinnedAcl $dataPin)) {
-      throw 'Install data root ACL was not protected.'
+  # config contains the shared recovery journal. Legacy ProgramData inheritance
+  # grants Users CreateFiles/CreateDirectories on config itself, even after the
+  # data root was secured. Normalize both directory objects before handoff;
+  # retain descendant grants and never recursively reset existing data ACLs.
+  foreach ($path in @($data, (Join-Path $data 'config'))) {
+    $null = [NovoraStagingDirectories]::Create($path, $descriptor)
+    $directoryPin = [NovoraStagingDirectories]::Open($path, $true)
+    $pins.Add($directoryPin)
+    $directoryAcl = Read-PinnedAcl $directoryPin
+    if (Protect-LegacyDataRootAcl $directoryAcl) {
+      $raw = [Security.AccessControl.RawSecurityDescriptor]::new($directoryAcl.GetSecurityDescriptorBinaryForm(), 0)
+      $ownerBytes = New-Object byte[] $raw.Owner.BinaryLength
+      $daclBytes = New-Object byte[] $raw.DiscretionaryAcl.BinaryLength
+      $raw.Owner.GetBinaryForm($ownerBytes, 0)
+      $raw.DiscretionaryAcl.GetBinaryForm($daclBytes, 0)
+      [NovoraStagingDirectories]::SetProtectedAcl($directoryPin, $ownerBytes, $daclBytes)
+      if (Protect-LegacyDataRootAcl (Read-PinnedAcl $directoryPin)) {
+        throw "Install maintenance directory ACL was not protected: $path"
+      }
     }
+    # Pin and recheck the same object before opening its children.
+    [NovoraStagingDirectories]::AssertPlainDirectory($directoryPin)
   }
 
-  # The legacy root may have been writable when first opened; check the same
-  # object again after its owner and DACL have both been secured.
-  [NovoraStagingDirectories]::AssertPlainDirectory($dataPin)
   $null = [NovoraStagingDirectories]::Create($updates, $descriptor)
   $updatesPin = [NovoraStagingDirectories]::Open($updates, $false)
   $pins.Add($updatesPin)

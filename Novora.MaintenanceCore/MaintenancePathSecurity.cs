@@ -28,9 +28,16 @@ public static class MaintenancePathSecurity
             if (!item.Exists || item.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 throw new InvalidDataException("维护路径包含缺失目录或重解析点：" + item.FullName);
             var isLeaf = string.Equals(item.FullName, leaf.FullName, StringComparison.OrdinalIgnoreCase);
-            ValidateAcl(item.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner),
-                isLeaf && requireProtectedLeaf ? -1 : isLeaf ? leafRights : StructuralRights,
-                allowTrustedInstaller: !isLeaf, requireProtected: isLeaf && requireProtectedLeaf);
+            try
+            {
+                ValidateAcl(item.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner),
+                    isLeaf && requireProtectedLeaf ? -1 : isLeaf ? leafRights : StructuralRights,
+                    allowTrustedInstaller: !isLeaf, requireProtected: isLeaf && requireProtectedLeaf);
+            }
+            catch (UnauthorizedAccessException error)
+            {
+                throw new UnauthorizedAccessException(error.Message + " 路径：" + item.FullName, error);
+            }
         }
     }
 
@@ -40,8 +47,15 @@ public static class MaintenancePathSecurity
         ValidateDirectoryTree(file.DirectoryName!);
         if (!file.Exists || file.Attributes.HasFlag(FileAttributes.ReparsePoint))
             throw new InvalidDataException("维护文件缺失或包含重解析点：" + file.FullName);
-        ValidateAcl(file.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner),
-            requireProtected ? -1 : WriteRights, allowTrustedInstaller: false, requireProtected);
+        try
+        {
+            ValidateAcl(file.GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner),
+                requireProtected ? -1 : WriteRights, allowTrustedInstaller: false, requireProtected);
+        }
+        catch (UnauthorizedAccessException error)
+        {
+            throw new UnauthorizedAccessException(error.Message + " 路径：" + file.FullName, error);
+        }
     }
 
     public static void ProtectNewDirectory(string path)

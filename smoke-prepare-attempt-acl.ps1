@@ -43,6 +43,23 @@ Require (@($remaining | Where-Object { $_.IdentityReference.Value -eq $users -an
   $_.InheritanceFlags -eq 'ContainerInherit' -and $_.PropagationFlags -eq 'InheritOnly' }).Count -eq 1) 'The existing Users write grant should apply to descendants only.'
 Require (@($remaining | Where-Object { $_.IdentityReference.Value -eq 'S-1-3-0' -and $_.PropagationFlags -eq 'InheritOnly' }).Count -eq 1) 'Creator-owner inheritance for existing data was lost.'
 
+# Exact config DACL reported by the Windows 2.8.5 VM. Only the inherited
+# Users Write-on-directory ACE should become descendant-only.
+$configSddl = 'O:BAD:AI(A;ID;FA;;;BA)(A;OICIIOID;GA;;;CO)(A;OICIID;FA;;;SY)(A;OICIIOID;FA;;;BA)(A;OICIID;0x1200a9;;;BU)(A;CIID;DCLCRPCR;;;BU)'
+$configPolicy = Acl-FromSddl $configSddl
+Require (Protect-LegacyDataRootAcl $configPolicy) 'The observed config ACL should be migrated.'
+Require ($configPolicy.AreAccessRulesProtected) 'Config should not inherit a new root write grant.'
+Require (-not (Protect-LegacyDataRootAcl $configPolicy)) 'Config ACL migration must be idempotent.'
+Require (@(Get-DirectoryRules $configPolicy | Where-Object {
+  $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $trusted -and
+  -not ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+  ([int]$_.FileSystemRights -band $rootMutationRights)
+}).Count -eq 0) 'Config still permits non-admin directory mutation.'
+Require (@(Get-DirectoryRules $configPolicy | Where-Object {
+  $_.IdentityReference.Value -eq $users -and $_.FileSystemRights -eq $rights::Write -and
+  $_.InheritanceFlags -eq 'ContainerInherit' -and $_.PropagationFlags -eq 'InheritOnly'
+}).Count -eq 1) 'Config descendant permissions were not preserved.'
+
 Require-Failure { Protect-LegacyDataRootAcl (Acl-FromSddl ($legacySddl -replace '\(A;ID;FA;', '(A;;FA;')) } 'unrecognized write'
 Require-Failure { Protect-LegacyDataRootAcl (Acl-FromSddl ($legacySddl -replace "O:$currentUser", 'O:BU')) } 'untrusted owner'
 Require-Failure { Assert-StableParent (Acl-FromSddl 'O:BAD:P(A;;FA;;;BA)(A;;0x40;;;BU)') } 'replace an ancestor'
@@ -141,6 +158,9 @@ try {
   New-Item -ItemType Directory -Path $config | Out-Null
   $childBefore = Get-Acl -LiteralPath $config
   Set-Content -LiteralPath (Join-Path $config 'keep.txt') -Value 'keep'
+  $fileBefore = (Get-Acl -LiteralPath (Join-Path $config 'keep.txt')).GetSecurityDescriptorSddlForm('Owner,Access')
+  $business = New-Item -ItemType Directory -Path (Join-Path $data 'business')
+  $businessBefore = (Get-Acl -LiteralPath $business.FullName).GetSecurityDescriptorSddlForm('Owner,Access')
   # Use an independent PS 5.1 process to cover the same entry point as Setup.
   $ps = Join-Path $PSHOME 'powershell.exe'
   & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -DataRoot $data -AttemptRoot $attempt -BundleExtractRoot $bundle
@@ -151,13 +171,38 @@ try {
   Require (-not (Protect-LegacyDataRootAcl (Get-Acl -LiteralPath $data))) 'Live data root is still mutable by the legacy owner.'
   Require ((Get-Content -LiteralPath (Join-Path $config 'keep.txt')) -eq 'keep') 'Existing data changed.'
   $childAfter = Get-Acl -LiteralPath $config
+  Require (-not (Protect-LegacyDataRootAcl $childAfter) -and $childAfter.AreAccessRulesProtected) 'Config still has legacy directory mutation rights.'
+  Require ((Get-Acl -LiteralPath (Join-Path $config 'keep.txt')).GetSecurityDescriptorSddlForm('Owner,Access') -eq $fileBefore) 'Existing config file ACL changed.'
+  Require ((Get-Acl -LiteralPath $business.FullName).GetSecurityDescriptorSddlForm('Owner,Access') -eq $businessBefore) 'Unrelated business directory ACL changed.'
   foreach ($rule in (Get-DirectoryRules $childBefore)) {
+    if ($rule.IdentityReference.Value -eq $currentUser -and $rule.FileSystemRights -eq $rights::FullControl -and
+        $rule.InheritanceFlags -eq 'None') { continue } # The old creator's self-only grant is retired.
+    $propagation = if ($rule.IdentityReference.Value -eq $users -and $rule.FileSystemRights -eq $rights::Write) {
+      [Security.AccessControl.PropagationFlags]::InheritOnly
+    } else { $rule.PropagationFlags }
     $match = @(Get-DirectoryRules $childAfter | Where-Object {
       $_.IdentityReference -eq $rule.IdentityReference -and $_.FileSystemRights -eq $rule.FileSystemRights -and
-      $_.InheritanceFlags -eq $rule.InheritanceFlags -and $_.PropagationFlags -eq $rule.PropagationFlags -and
+      $_.InheritanceFlags -eq $rule.InheritanceFlags -and $_.PropagationFlags -eq $propagation -and
       $_.AccessControlType -eq $rule.AccessControlType })
-    Require ($match.Count -ge 1) 'An effective existing child ACL rule was lost.'
+    Require ($match.Count -ge 1) 'A preserved config ACL rule was lost.'
   }
+  # Exercise the actual C# recovery consumer against the migrated directory,
+  # not only an equivalent PowerShell rights mask. No task is registered.
+  $consumer = New-Item -ItemType Directory -Path (Join-Path $fixture 'AclConsumer')
+  $coreProject = [Security.SecurityElement]::Escape((Join-Path $PSScriptRoot 'Novora.MaintenanceCore\Novora.MaintenanceCore.csproj'))
+  @"
+<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0-windows</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup><ItemGroup><ProjectReference Include="$coreProject" /></ItemGroup></Project>
+"@ | Set-Content -LiteralPath (Join-Path $consumer.FullName 'AclConsumer.csproj') -Encoding utf8
+  @"
+using Novora.MaintenanceCore;
+MaintenancePathSecurity.ValidateDirectoryTree(args[0]);
+var journal = Path.Combine(args[0], "maintenance-transaction.json");
+File.WriteAllText(journal, "{}");
+MaintenancePathSecurity.ValidateFile(journal);
+Console.WriteLine("PASS: real recovery ACL consumer accepts migrated config and journal");
+"@ | Set-Content -LiteralPath (Join-Path $consumer.FullName 'Program.cs') -Encoding utf8
+  & dotnet run --project (Join-Path $consumer.FullName 'AclConsumer.csproj') -c Release -- $config
+  Require ($LASTEXITCODE -eq 0) 'The actual recovery consumer rejected migrated config.'
   & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -DataRoot $data -AttemptRoot $attempt *> $null
   Require ($LASTEXITCODE -ne 0) 'The installer reused an existing attempt.'
   # Use an untouched attempt name and a pre-created bundle directory to isolate

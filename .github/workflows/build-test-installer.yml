@@ -124,6 +124,8 @@ jobs:
           }
           dotnet run --project Novora.ControlCenter.Tests -c Release
           if ($LASTEXITCODE -ne 0) { throw 'Desktop entry checks failed.' }
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./smoke-prepare-attempt-acl.ps1 -Live
+          if ($LASTEXITCODE -ne 0) { throw 'Legacy config ACL migration checks failed.' }
           ./smoke-installer-packaging.ps1
           ./smoke-inno-full-upgrade.ps1
 
