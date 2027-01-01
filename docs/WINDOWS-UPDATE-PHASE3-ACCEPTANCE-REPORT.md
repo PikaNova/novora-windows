@@ -6,7 +6,7 @@
 
 ## 当前结论
 
-阶段 3 的可信恢复、并发身份和统一卸载已实现并完成本地定向验证；Actions 打包工作流已补齐。候选包构建及目标 Windows VM 验收尚未执行，因此阶段 3 仍未全部验收。第三项为“统一卸载事务，完成保留数据／完整删除及失败恢复”。完整安装包只通过 GitHub Actions 构建。
+阶段 3 的可信恢复、并发身份和统一卸载已实现并完成本地定向验证；Actions 打包工作流已补齐。完整候选包已由 Actions 构建并上传，载荷与升级 archive 校验通过；目标 Windows VM 验收尚未执行，因此阶段 3 仍未全部验收。第三项为“统一卸载事务，完成保留数据／完整删除及失败恢复”。完整安装包只通过 GitHub Actions 构建。
 
 ## 2027-01-01 补齐后的本地证据
 
@@ -19,6 +19,15 @@
 - 两个 Actions 加入恢复、卸载、客户端布局和控制中心检查。完整包仍只在 Actions 构建；构建运行与产物在执行后登记，不把本地单项目 publish 记为完整安装包。
 
 以下表格保留前一轮阶段3交付时的检查记录。
+
+## Actions 候选构建
+
+- Windows 源码：`1e30b69dafb90439cb0ffcb94c55841deae908da`（main）。
+- 正式应用公开源码：`PikaNova/Novora@d516bbb29d38a15e25733a91faa96a18ca109775`，版本 `2.8.5`，未使用本地较新的应用源码。
+- [正式候选构建 53138257089](https://github.com/PikaNova/novora-windows/actions/runs/53138257089)：**success**。完整安装器编译、全部更新/恢复/卸载/客户端门禁、载荷校验及上传通过；只上传 artifact，未创建 Release/tag。
+- [下载候选 artifact](https://github.com/PikaNova/novora-windows/actions/runs/53138257089/artifacts/18400534197)：`novora-windows-release-2.8.5-d516bbb29d38-unsigned-candidate`，压缩 artifact 2,193,364,519 bytes。内含 `installer/Novora-Setup-2.8.5.exe`（1,410,784,971 bytes）、升级 archive、build-info、清单和 release-status。
+- 完整应用 buildId：`1d4af206172a`。`release-status.json`：`onlineUpdateTrust=configured`、`fullInstallPayloadSignature=not-configured`、`setupAuthenticode=not-run`、`releaseUse=unsigned-candidate`。在线更新公钥已配置，完整载荷签名与 Authenticode 未执行；未因申请中的签名阻塞候选构建。
+- Actions 保留既有 CS8604、CA2022 及 actions Node 20 弃用提示，均未阻断构建；未为此扩大修改范围。
 
 ## 已取得的证据
 
@@ -90,4 +99,4 @@ Tests 构建存在原有 `OperationProgressFixtures.cs:45` 的 CS8604 警告；�
 
 ## 当前运行边界
 
-执行通道不是提升管理员，未进行真实 Task Scheduler 注册、SCM/ARP/UAC 操作，也未操作本机 PostgreSQL 或真实安装。没有运行完整 `build.ps1`、ISCC 或 Actions，没有生成新的完整安装包。Actions candidate 与 VM 实测是发布验收依赖，不能标记为通过。
+执行通道不是提升管理员，未进行真实 Task Scheduler 注册、SCM/ARP/UAC 操作，也未操作本机 PostgreSQL 或真实安装。本地未运行完整 `build.ps1` 或 ISCC。完整包 Actions 已成功（见上述运行和 artifact）；未在本机下载或安装该完整包。VM 实测仍是发布验收依赖。

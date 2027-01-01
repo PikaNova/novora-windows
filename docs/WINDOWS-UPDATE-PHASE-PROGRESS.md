@@ -44,7 +44,7 @@
 - `smoke-full-install.ps1`、`smoke-inno-full-upgrade.ps1`、`smoke-install-handoff.ps1`、`smoke-local-install-handoff.ps1`：局部可重跑验证入口。
 - 本页、[实现记录](PHASE2-IMPLEMENTATION-RECORD.md)、[一致性审计](PHASE2-CONFORMANCE-AUDIT.md) 和[测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)：当前进度、证据和 VM 待办。
 
-## 阶段3｜实现及本地验证完成，候选包／VM 验收待执行
+## 阶段3｜实现、本地检查与 Actions 候选包完成，VM 验收待执行
 
 2027-01-01 重新核对原始计划后，阶段 3 调整为：可信崩溃恢复、并发身份完善、**统一卸载事务，完成保留数据／完整删除及失败恢复**、Actions 候选包与 VM 验收。
 
@@ -66,4 +66,4 @@
 
 ## 交接与发布依赖
 
-本轮源码通过 main 交付；候选构建和发布验收独立记录，尚无新的完整安装包。完整包须由 GitHub Actions 构建，然后在目标 Windows VM 验证 §12 及两种卸载、中断恢复、自定义路径。当前执行通道非提升管理员，未操作本机真实服务、数据库或安装实例。
+本轮源码 `1e30b69` 已推送 main；[正式候选 Actions](https://github.com/PikaNova/novora-windows/actions/runs/53138257089) 使用公开 `PikaNova/Novora@d516bbb`（2.8.5），构建成功，buildId `1d4af206172a`。[unsigned candidate](https://github.com/PikaNova/novora-windows/actions/runs/53138257089/artifacts/18400534197) 已上传；在线更新信任材料已配置，完整载荷签名与 Authenticode 未执行。VM 发布验收独立记录。完整包须由 GitHub Actions 构建，然后在目标 Windows VM 验证 §12 及两种卸载、中断恢复、自定义路径。当前执行通道非提升管理员，未操作本机真实服务、数据库或安装实例。
