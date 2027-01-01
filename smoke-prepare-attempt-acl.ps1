@@ -244,23 +244,33 @@ Console.WriteLine("PASS: real recovery ACL consumer accepts migrated config and 
 "@ | Set-Content -LiteralPath (Join-Path $consumer.FullName 'Program.cs') -Encoding utf8
   & dotnet run --project (Join-Path $consumer.FullName 'AclConsumer.csproj') -c Release -- $config
   Require ($LASTEXITCODE -eq 0) 'The actual recovery consumer rejected migrated config.'
-  & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -DataRoot $data -AttemptRoot $attempt *> $null
-  Require ($LASTEXITCODE -ne 0) 'The installer reused an existing attempt.'
+  function Invoke-RejectedPreparation([string[]]$Arguments) {
+    # PS5.1 wraps native stderr in NativeCommandError even when redirected.
+    # These are deliberate rejection fixtures; inspect the child exit code.
+    $savedPreference = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = 'Continue'
+      & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath @Arguments *> $null
+      return $LASTEXITCODE
+    } finally { $ErrorActionPreference = $savedPreference }
+  }
+  $rejectedCode = Invoke-RejectedPreparation @('-DataRoot', $data, '-AttemptRoot', $attempt)
+  Require ($rejectedCode -ne 0) 'The installer reused an existing attempt.'
   # Use an untouched attempt name and a pre-created bundle directory to isolate
   # the bundle rejection from the separate existing-attempt rejection.
   $nextAttempt = Join-Path $updates 'attempt-1.0.0-1-2'
   $nextBundle = "$nextAttempt-bundle"
   Require ([NovoraStagingDirectories]::Create($nextBundle, $bundleAcl.GetSecurityDescriptorBinaryForm())) 'Bundle rejection fixture already exists.'
-  & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -DataRoot $data -AttemptRoot $nextAttempt -BundleExtractRoot $nextBundle *> $null
-  Require ($LASTEXITCODE -ne 0 -and -not (Test-Path -LiteralPath $nextAttempt)) 'The installer reused an existing bundle directory.'
+  $rejectedCode = Invoke-RejectedPreparation @('-DataRoot', $data, '-AttemptRoot', $nextAttempt, '-BundleExtractRoot', $nextBundle)
+  Require ($rejectedCode -ne 0 -and -not (Test-Path -LiteralPath $nextAttempt)) 'The installer reused an existing bundle directory.'
 
   $otherData = Join-Path $fixture 'OtherData'
   $unsafeUpdates = Join-Path $otherData 'Updates'
   Require ([NovoraStagingDirectories]::Create($otherData, $stagingAcl.GetSecurityDescriptorBinaryForm())) 'Unsafe Updates fixture already exists.'
   Require ([NovoraStagingDirectories]::Create($unsafeUpdates, $probeAcl.GetSecurityDescriptorBinaryForm())) 'Unsafe Updates fixture was not created.'
   $unsafeBefore = (Get-Acl -LiteralPath $unsafeUpdates).GetSecurityDescriptorSddlForm('Owner,Access')
-  & $ps -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $scriptPath -DataRoot $otherData -AttemptRoot (Join-Path $unsafeUpdates 'attempt-1.0.0-1-3') *> $null
-  Require ($LASTEXITCODE -ne 0 -and (Get-Acl -LiteralPath $unsafeUpdates).GetSecurityDescriptorSddlForm('Owner,Access') -eq $unsafeBefore) 'The installer adopted or changed untrusted Updates.'
+  $rejectedCode = Invoke-RejectedPreparation @('-DataRoot', $otherData, '-AttemptRoot', (Join-Path $unsafeUpdates 'attempt-1.0.0-1-3'))
+  Require ($rejectedCode -ne 0 -and (Get-Acl -LiteralPath $unsafeUpdates).GetSecurityDescriptorSddlForm('Owner,Access') -eq $unsafeBefore) 'The installer adopted or changed untrusted Updates.'
 } catch {
   Write-Host ('Live ACL fixture failed: ' + ($_ | Out-String))
   throw
