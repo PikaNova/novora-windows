@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Security.Principal;
@@ -115,7 +115,7 @@ public partial class App : Application
         // Shell policy may disable jump lists; it must not prevent the control center from opening.
         try
         {
-            var executable = Environment.ProcessPath;
+            var executable = ClientLayout.StableLauncher(Runtime.Root);
             if (string.IsNullOrEmpty(executable)) return;
             var list = new JumpList { ShowRecentCategory = false, ShowFrequentCategory = false };
             foreach (var (title, arguments) in new[]

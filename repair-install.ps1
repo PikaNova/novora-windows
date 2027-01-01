@@ -45,7 +45,7 @@ function Get-RepairApplicationStateFromMarker {
 }
 
 function Test-RepairApplicationFile([string]$Name) {
-  return $Name -match '^(?i:dist|server-build|node_modules)[\\/]' -or $Name -match '^(?i:package[^\\/]*\.json)$'
+  return $Name -match '^(?i:dist|server-build|node_modules|desktop)[\\/]' -or $Name -match '^(?i:package[^\\/]*\.json)$'
 }
 
 function Resolve-RepairDestination {

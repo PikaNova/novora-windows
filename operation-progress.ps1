@@ -1079,3 +1079,19 @@ function Start-NovoraInitializedServices {
   if ($RequireOwnedListener) { $healthArgs.RequireOwnedListener = $true }
   Wait-NovoraHealth @healthArgs
 }
+
+function Get-NovoraClientRoot([string]$InstallRoot) {
+  $root = [IO.Path]::GetFullPath($InstallRoot)
+  $pointer = Join-Path $root 'active-version.json'
+  if (-not (Test-Path -LiteralPath $pointer -PathType Leaf)) { return $root }
+  $active = [IO.File]::ReadAllText($pointer) | ConvertFrom-Json
+  if (-not (Test-NovoraActiveVersionPointer $active)) { throw '活动版本指针无效。' }
+  $relative = if ($active.PSObject.Properties['clientDirectory'] -and $null -ne $active.clientDirectory) { [string]$active.clientDirectory } else { '' }
+  if ($relative) {
+    if ($relative -ne '.' -and $relative -cnotmatch '^versions/[A-Za-z0-9][A-Za-z0-9._-]*(/desktop)?$') { throw '客户端版本目录无效。' }
+    return [IO.Path]::GetFullPath((Join-Path $root $relative))
+  }
+  $desktop = Join-Path $root (([string]$active.directory) + '/desktop')
+  if ($active.directory -ne '.' -and (Test-Path -LiteralPath $desktop -PathType Container)) { return $desktop }
+  return $root
+}

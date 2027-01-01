@@ -1,10 +1,10 @@
-﻿using System.Security.Cryptography;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace Novora.Update;
 
-public sealed record ActiveVersion(string Version, string Directory, string? BuildId = null);
-public sealed record UpdateState(string Phase, string TargetVersion, ActiveVersion Previous, string Detail, DateTimeOffset Time, string? AttemptId = null, string? Source = null, bool ServiceWasRunning = true, string? ClientBackupDirectory = null, string[]? ClientFiles = null, string[]? ClientPreviousFiles = null, string? FastSnapshotDirectory = null, string[]? FastFiles = null, string[]? FastPreviousFiles = null);
+public sealed record ActiveVersion(string Version, string Directory, string? BuildId = null, string? ClientDirectory = null);
+public sealed record UpdateState(string Phase, string TargetVersion, ActiveVersion Previous, string Detail, DateTimeOffset Time, string? AttemptId = null, string? Source = null, bool ServiceWasRunning = true, string? ClientBackupDirectory = null, string[]? ClientFiles = null, string[]? ClientPreviousFiles = null, string? FastSnapshotDirectory = null, string[]? FastFiles = null, string[]? FastPreviousFiles = null, string? ClientTargetDirectory = null);
 
 public interface IUpdatePlatform
 {
@@ -49,9 +49,10 @@ public sealed class UpdateEngine(string root, IUpdatePlatform platform, IProgres
         return active;
     }
 
-    private static void ValidateActiveVersion(ActiveVersion active)
+    internal static void ValidateActiveVersion(ActiveVersion active)
     {
         UpdatePackage.ParseVersion(active.Version);
+        if (active.ClientDirectory is not null) ClientLayout.ValidateDirectory(active.ClientDirectory);
         var legacyDirectory = "versions/" + active.Version;
         var versionDirectory = active.BuildId is null
             ? legacyDirectory
@@ -103,6 +104,7 @@ public sealed class UpdateEngine(string root, IUpdatePlatform platform, IProgres
     {
         if (ReadState() is { } existing && NeedsRecovery(existing.Phase)) throw new InvalidOperationException("存在未完成更新，请先恢复上一可用版本。");
         var previous = ReadActive();
+        var clientDirectory = ClientLayout.ResolveRelativeDirectory(root);
         var serviceWasRunning = true;
         var attemptId = Guid.TryParse(updateAttemptId, out var parsedAttempt) ? parsedAttempt.ToString() : Guid.NewGuid().ToString();
         token.ThrowIfCancellationRequested();
@@ -164,7 +166,7 @@ public sealed class UpdateEngine(string root, IUpdatePlatform platform, IProgres
             State("migrating", "执行与上一版兼容的数据库迁移");
             await platform.MigrateAsync(destination, manifest);
             State("switching", "切换应用版本");
-            UpdatePackage.WriteAtomic(ActivePath, new ActiveVersion(manifest.Version, versionDirectory, buildId));
+            UpdatePackage.WriteAtomic(ActivePath, new ActiveVersion(manifest.Version, versionDirectory, buildId, clientDirectory));
             State("verifying", "启动新版本并检查实际版本与 HTTP 健康");
             if (serviceWasRunning)
             {
@@ -309,7 +311,7 @@ public sealed class UpdateEngine(string root, IUpdatePlatform platform, IProgres
                 if (!await platform.HealthyAsync(manifest.Version)) throw new InvalidOperationException("新版健康检查失败。");
             }
             else if (serviceWasRunning && !await platform.HealthyAsync(manifest.Version)) throw new InvalidOperationException("新版健康检查失败。");
-            UpdatePackage.WriteAtomic(ActivePath, new ActiveVersion(manifest.Version, "."));
+            UpdatePackage.WriteAtomic(ActivePath, new ActiveVersion(manifest.Version, ".", ClientDirectory: previous.ClientDirectory));
             committed = true;
             State("succeeded", serviceWasRunning ? "应用更新成功，Novora 服务已恢复" : "应用更新成功，Novora 服务原本已停止，保持停止状态");
         }

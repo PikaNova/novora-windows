@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>WinExe</OutputType><TargetFramework>net10.0-windows</TargetFramework><UseWindowsForms>true</UseWindowsForms><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AssemblyName>NovoraLauncher</AssemblyName><RuntimeIdentifiers>win-x64</RuntimeIdentifiers></PropertyGroup>
+  <ItemGroup><ProjectReference Include="../Novora.Update/Novora.Update.csproj" /></ItemGroup>
+</Project>

@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -15,7 +15,8 @@ public sealed record PendingUpdaterReplacement(string TransactionId, string Inst
 public sealed record WindowsComponentUpdateJournal(int SchemaVersion, string TransactionId, string Component,
     string Version, string Phase, string TargetRoot, string TransactionRoot, bool ServiceWasRunning,
     string? ServiceName, int? ParentProcessId, WindowsComponentFileSnapshot[] Snapshots,
-    string? Detail, DateTimeOffset UpdatedAt, WindowsComponentPayloadFile[]? PayloadFiles = null, string[]? RemovedFiles = null);
+    string? Detail, DateTimeOffset UpdatedAt, WindowsComponentPayloadFile[]? PayloadFiles = null, string[]? RemovedFiles = null,
+    ActiveVersion? PreviousClientActive = null, string? ClientTargetDirectory = null);
 public sealed record WindowsComponentUpdateResult(string Status, string Component, string Version,
     string? JournalPath, string? Detail = null, string? TransactionId = null);
 
@@ -108,6 +109,9 @@ public sealed class WindowsComponentUpdateEngine
         EnsureNoReparsePoints(installRoot, snapshotRoot);
         await ExtractVerifiedFilesAsync(archivePath, manifest, stagedRoot, token);
 
+        if (component is "control-center" or "launcher" && PathEquals(target, installRoot) && ClientLayout.IsVersioned(installRoot))
+            return await InstallVersionedClientAsync(component, manifest, id, transactionRoot, stagedRoot, parentProcessId!.Value, token);
+
         var serviceWasRunning = false;
         if (component == "service-host")
             serviceWasRunning = await platform.IsServiceRunningAsync(serviceName!, token);
@@ -194,6 +198,32 @@ public sealed class WindowsComponentUpdateEngine
                 WriteJournal(journalPath, journal);
                 throw new InvalidOperationException("组件部署失败且自动恢复未完成；请按 journal 进入人工恢复。", failure);
             }
+            throw;
+        }
+    }
+
+    private async Task<WindowsComponentUpdateResult> InstallVersionedClientAsync(string component, WindowsComponentPayloadManifest manifest,
+        string id, string transactionRoot, string stagedRoot, int parentId, CancellationToken token)
+    {
+        var previous = UpdateEngine.ReadActive(installRoot);
+        var directory = $"versions/client-{manifest.Version}-{id}";
+        var path = Path.Combine(transactionRoot, "transaction.json");
+        var journal = new WindowsComponentUpdateJournal(2, id, component, manifest.Version, "prepared", installRoot,
+            transactionRoot, false, null, parentId, [], null, DateTimeOffset.UtcNow, manifest.Files, manifest.RemovedFiles, previous, directory);
+        WriteJournal(path, journal);
+        try
+        {
+            journal = SetPhase(path, journal, "waiting-parent");
+            await platform.WaitForParentClosedAsync(parentId, token);
+            journal = SetPhase(path, journal, "deploying");
+            ClientLayout.Prepare(installRoot, manifest.Version, id, stagedRoot, manifest.RemovedFiles ?? [], token);
+            ClientLayout.Activate(installRoot, previous, directory);
+            journal = SetPhase(path, journal, "succeeded");
+            return new("Succeeded", component, manifest.Version, path, "新客户端目录已激活，原目录保留。", id);
+        }
+        catch
+        {
+            await RollbackJournalAsync(path, journal, CancellationToken.None);
             throw;
         }
     }
@@ -365,7 +395,10 @@ public sealed class WindowsComponentUpdateEngine
             {
                 try { await platform.WaitForParentClosedAsync(journal.ParentProcessId.Value, token); } catch (ArgumentOutOfRangeException) { }
             }
-            await RestoreSnapshotsAsync(journal.TargetRoot, journal.Snapshots, token);
+            if (journal.ClientTargetDirectory is { } clientDirectory && journal.PreviousClientActive is { } previous)
+                ClientLayout.Restore(installRoot, previous, clientDirectory);
+            else
+                await RestoreSnapshotsAsync(journal.TargetRoot, journal.Snapshots, token);
             if (journal.Component == "service-host" && journal.ServiceWasRunning)
             {
                 await platform.StartServiceAsync(journal.ServiceName!, token);
@@ -591,6 +624,16 @@ public sealed class WindowsComponentUpdateEngine
         EnsureNoReparsePoints(installRoot, expectedTransaction);
         // Historical terminal journals can be read, but cannot authorize writes to an immutable version.
         var target = ValidateTargetRoot(journal.Component, journal.TargetRoot, installRoot, historical: IsTerminal(journal.Phase));
+        var clientPointer = journal.PreviousClientActive is not null || journal.ClientTargetDirectory is not null;
+        if (clientPointer)
+        {
+            if (journal.Component is not ("control-center" or "launcher") || journal.PreviousClientActive is null ||
+                journal.ClientTargetDirectory != $"versions/client-{journal.Version}-{journal.TransactionId}" ||
+                !PathEquals(target, installRoot) || journal.Snapshots.Length != 0)
+                throw new InvalidDataException("客户端指针恢复记录与事务不匹配。");
+            UpdateEngine.ValidateActiveVersion(journal.PreviousClientActive);
+            ClientLayout.ValidateDirectory(journal.ClientTargetDirectory);
+        }
         var declared = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var file in journal.PayloadFiles)
         {
@@ -603,7 +646,7 @@ public sealed class WindowsComponentUpdateEngine
             ValidateTargetFile(journal.Component, relativePath, target, installRoot);
             if (!declared.Add(relativePath)) throw new InvalidDataException("维护 journal 删除清单无效。");
         }
-        if (journal.Phase is not ("prepared" or "waiting-parent" or "stopping-service") && journal.Snapshots.Length != declared.Count)
+        if (!clientPointer && journal.Phase is not ("prepared" or "waiting-parent" or "stopping-service") && journal.Snapshots.Length != declared.Count)
             throw new InvalidDataException("维护 journal 文件快照与受管文件清单不完整。");
         foreach (var snapshot in journal.Snapshots)
         {
@@ -665,13 +708,7 @@ public sealed class WindowsComponentUpdateEngine
         var allowed = component switch
         {
             "service-host" => path == "novoraservicehost.exe",
-            "control-center" or "launcher" =>
-                path is "novoralauncher.exe" or "novoralauncher.dll" or "novoralauncher.deps.json" or
-                    "novoralauncher.runtimeconfig.json" or "novora.ui.dll" or "novora.update.dll" or
-                    "microsoft.web.webview2.core.dll" or "microsoft.web.webview2.wpf.dll" or "microsoft.web.webview2.winforms.dll" or
-                    "webview2loader.dll" or "runtimes/win-x64/native/webview2loader.dll" ||
-                path.StartsWith("web/", StringComparison.Ordinal) ||
-                (component == "launcher" && path.StartsWith("tray/", StringComparison.Ordinal)),
+            "control-center" or "launcher" => UpdatePackage.IsDesktopPayloadFile(relativePath, component == "launcher"),
             _ => false
         };
         if (!allowed) throw new InvalidDataException($"组件 {component} 不管理平铺安装文件：{relativePath}");

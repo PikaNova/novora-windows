@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 
 namespace Novora.Update;
 
@@ -18,7 +18,8 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
         var acknowledgmentRoot = Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Novora", "updates")) + Path.DirectorySeparatorChar;
         if (!Path.GetFullPath(acknowledgment).StartsWith(acknowledgmentRoot, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("客户端更新回执路径必须位于当前用户更新目录。");
-        var launcher = restartLauncher ?? Path.Combine(root, "NovoraLauncher.exe");
+        var launcher = ClientLayout.IsVersioned(root) ? ClientLayout.ResolveExecutable(root, "NovoraLauncher.exe")
+            : restartLauncher ?? Path.Combine(root, "NovoraLauncher.exe");
         var environment = EnvironmentPreflight.Scan(root, root, OperationProfile.ClientUpdate);
         if (environment.HasBlockingFindings) throw new InvalidOperationException("客户端更新环境预检未通过：" + environment.Summary);
         var current = UpdatePackage.ReadClientVersion(launcher);
@@ -26,6 +27,11 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
         var signature = UpdatePackage.ReadBounded(Path.Combine(source, "release-manifest.sig"), 1024);
         var manifest = UpdatePackage.VerifyManifest(manifestBytes, signature, trust, current);
         if (!UpdatePackage.SupportsClientUpdate(manifest, current)) throw new InvalidDataException("此版本不是可用的客户端 payload。");
+        if (ClientLayout.IsVersioned(root))
+        {
+            await ApplyVersionedAsync(source, manifest, parsedAttempt, acknowledgment, waitingForProcessId, token);
+            return;
+        }
         var staging = Path.Combine(root, "updater", "client-staging-" + Guid.NewGuid().ToString("N"));
         var backup = Path.Combine(root, "updater", "client-backup-" + Guid.NewGuid().ToString("N"));
         var payload = Path.Combine(staging, "payload.zip");
@@ -111,6 +117,57 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
         }
     }
 
+    private async Task ApplyVersionedAsync(string source, ReleaseManifest manifest, Guid attempt,
+        string acknowledgment, int? parentId, CancellationToken token)
+    {
+        var previous = UpdateEngine.ReadActive(root);
+        var directory = $"versions/client-{manifest.Version}-{attempt:N}";
+        var staging = Path.Combine(root, "updater", "client-staging-" + attempt.ToString("N"));
+        void State(string phase, string detail)
+        {
+            UpdatePackage.WriteAtomic(StatePath, new UpdateState(phase, manifest.Version, previous, detail, DateTimeOffset.Now,
+                AttemptId: attempt.ToString("D"), ClientTargetDirectory: directory));
+            progress?.Report(new(detail, PhaseId: phase));
+        }
+        try
+        {
+            State("preparing", "正在准备独立客户端版本目录");
+            Directory.CreateDirectory(staging);
+            var payload = Path.Combine(staging, "payload.zip");
+            File.Copy(Path.Combine(source, "payload.zip"), payload);
+            await UpdatePackage.VerifyPayloadAsync(payload, manifest, token);
+            var extracted = Path.Combine(staging, "files");
+            UpdatePackage.ExtractPayload(payload, extracted, progress, token, UpdatePackage.ClientPayload);
+            State("verified", "客户端签名与文件验证通过，正在等待控制中心和托盘退出");
+            await WaitForClientsAsync(root, parentId, token);
+            State("switching", "正在准备并切换客户端版本");
+            ClientLayout.Prepare(root, manifest.Version, attempt.ToString("N"), extracted, [], token);
+            if (UpdatePackage.ReadClientVersion(Path.Combine(root, directory, "NovoraLauncher.exe")) != manifest.Version)
+                throw new InvalidDataException("客户端版本与签名清单不一致。");
+            ClientLayout.Activate(root, previous, directory);
+            State("verifying", "正在等待新版控制中心确认");
+            await WaitForAcknowledgmentAsync(acknowledgment, manifest.Version, attempt.ToString("D"), token);
+            State("succeeded", "新版客户端已启动，旧版本目录保留");
+        }
+        catch (Exception failure)
+        {
+            State("rolling-back", "正在恢复原客户端指针");
+            try { ClientLayout.Restore(root, previous, directory); }
+            catch (Exception rollback)
+            {
+                State("repair-required", "客户端指针恢复未完成，旧目录仍保留");
+                throw new ClientUpdateRecoveryException("客户端指针恢复未完成。", new AggregateException(failure, rollback));
+            }
+            State("rolled-back", "原客户端指针已恢复");
+            throw;
+        }
+        finally
+        {
+            // The selected and previous client directories are never deleted by transient cleanup.
+            if (Directory.Exists(staging)) Directory.Delete(staging, true);
+        }
+    }
+
     public UpdateState? ReadState() => File.Exists(StatePath)
         ? System.Text.Json.JsonSerializer.Deserialize<UpdateState>(File.ReadAllText(StatePath), UpdatePackage.Json) : null;
 
@@ -123,6 +180,16 @@ public sealed class ClientUpdateEngine(string root, IProgress<UpdateProgress>? p
     {
         var state = ReadState() ?? throw new InvalidOperationException("没有客户端更新恢复记录。");
         if (state.Phase is "succeeded" or "failed" or "rolled-back") return;
+        if (state.ClientTargetDirectory is { } directory)
+        {
+            ClientLayout.ValidateDirectory(directory);
+            if (!Guid.TryParse(state.AttemptId, out var attempt) || directory != $"versions/client-{state.TargetVersion}-{attempt:N}")
+                throw new InvalidDataException("客户端恢复目录与事务不匹配。");
+            await WaitForClientsAsync(root, parentProcessId, token);
+            ClientLayout.Restore(root, state.Previous, directory);
+            UpdatePackage.WriteAtomic(StatePath, state with { Phase = "rolled-back", Detail = "原客户端指针已恢复", Time = DateTimeOffset.Now });
+            return;
+        }
         if (state.Phase is not ("switching" or "verifying" or "rolling-back" or "repair-required") ||
             state.ClientBackupDirectory is null || state.ClientFiles is null || state.ClientPreviousFiles is null)
             throw new InvalidOperationException("当前没有可恢复的客户端更新。");

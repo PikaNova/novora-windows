@@ -1,4 +1,4 @@
-﻿using System.IO.Compression;
+using System.IO.Compression;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -21,6 +21,11 @@ static async Task Reject(Func<Task> action, string name)
 }
 static Task Sync(Action action) { action(); return Task.CompletedTask; }
 
+if (args is ["--client-layout"])
+{
+    await ClientLayoutFixtures.RunAsync();
+    return;
+}
 if (args is ["--maintenance-recovery"])
 {
     await MaintenanceRecoveryFixtures.RunAsync();

@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -389,7 +389,7 @@ public static class ComponentUpdateUiHost
         {
             try
             {
-                Process.Start(new ProcessStartInfo(Path.Combine(root, "NovoraLauncher.exe")) { UseShellExecute = true, WorkingDirectory = root });
+                Process.Start(new ProcessStartInfo(ClientLayout.ResolveExecutable(root, "NovoraLauncher.exe")) { UseShellExecute = true, WorkingDirectory = root });
                 return null;
             }
             catch (Exception error) { return error.Message; }
@@ -523,7 +523,7 @@ public static class ComponentUpdateUiHost
         }
         private string? TryReadClientVersion()
         {
-            try { return UpdatePackage.ReadClientVersion(Path.Combine(root, "NovoraLauncher.exe")); }
+            try { return UpdatePackage.ReadClientVersion(ClientLayout.ResolveExecutable(root, "NovoraLauncher.exe")); }
             catch { return null; }
         }
         private string? TryReadNodeVersion()
@@ -545,7 +545,7 @@ public static class ComponentUpdateUiHost
             {
                 "service-host" => EnvironmentPreflight.GetRegisteredNovoraServiceExecutable(root) ?? Path.Combine(root, "NovoraServiceHost.exe"),
                 "updater" => Path.Combine(root, "updater", "NovoraUpdater.exe"),
-                _ => Path.Combine(root, "NovoraLauncher.exe")
+                _ => ClientLayout.ResolveExecutable(root, "NovoraLauncher.exe")
             };
             if (!File.Exists(path)) return null;
             var version = FileVersionInfo.GetVersionInfo(path).ProductVersion ?? FileVersionInfo.GetVersionInfo(path).FileVersion;

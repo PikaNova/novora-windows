@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -15,18 +15,19 @@ var versionRoot = Path.Combine(Path.GetTempPath(), "novora-version-entry-" + Gui
 try
 {
     var activeRoot = Path.Combine(versionRoot, "install");
-    var activeDirectory = Path.Combine(activeRoot, "versions", "2.8.4-build");
+    var activeDirectory = Path.Combine(activeRoot, "versions", "2.8.4-111111111111", "desktop");
     Directory.CreateDirectory(Path.Combine(activeDirectory, "tray"));
-    File.WriteAllText(Path.Combine(activeDirectory, "tray", "NovoraTray.exe"), "fixture");
-    File.WriteAllText(Path.Combine(activeRoot, "active-version.json"), "{\"version\":\"2.8.4\",\"directory\":\"versions/2.8.4-build\"}");
+    File.WriteAllText(Path.Combine(activeDirectory, "NovoraLauncher.exe"), "versioned launcher");
+    File.WriteAllText(Path.Combine(activeDirectory, "tray", "NovoraTray.exe"), "versioned tray");
+    File.WriteAllText(Path.Combine(activeRoot, "active-version.json"), "{\"version\":\"2.8.4\",\"directory\":\"versions/2.8.4-111111111111\",\"buildId\":\"111111111111\"}");
     Directory.CreateDirectory(Path.Combine(activeRoot, "tray"));
-    File.WriteAllText(Path.Combine(activeRoot, "NovoraLauncher.exe"), "installed launcher");
-    File.WriteAllText(Path.Combine(activeRoot, "tray", "NovoraTray.exe"), "installed tray");
-    Check(Runtime.ResolveClientExecutable(activeRoot, "NovoraLauncher.exe") == Path.Combine(activeRoot, "NovoraLauncher.exe"), "Versioned application uses the installed root control center");
-    Check(Runtime.ResolveClientExecutable(activeRoot, Path.Combine("tray", "NovoraTray.exe")) == Path.Combine(activeRoot, "tray", "NovoraTray.exe"), "Versioned application uses the installed root tray");
-    File.Delete(Path.Combine(activeRoot, "tray", "NovoraTray.exe"));
-    try { Runtime.ResolveClientExecutable(activeRoot, Path.Combine("tray", "NovoraTray.exe")); throw new Exception("Missing installed tray accepted"); }
-    catch (FileNotFoundException) { Check(true, "Missing installed client is rejected even if a version directory contains a client"); }
+    File.WriteAllText(Path.Combine(activeRoot, "NovoraLauncher.exe"), "old root launcher");
+    File.WriteAllText(Path.Combine(activeRoot, "tray", "NovoraTray.exe"), "old root tray");
+    Check(Runtime.ResolveClientExecutable(activeRoot, "NovoraLauncher.exe") == Path.Combine(activeDirectory, "NovoraLauncher.exe"), "Full build selects its versioned control center, not the old flat client");
+    Check(Runtime.ResolveClientExecutable(activeRoot, Path.Combine("tray", "NovoraTray.exe")) == Path.Combine(activeDirectory, "tray", "NovoraTray.exe"), "Full build selects its versioned tray");
+    File.Delete(Path.Combine(activeDirectory, "tray", "NovoraTray.exe"));
+    try { Runtime.ResolveClientExecutable(activeRoot, Path.Combine("tray", "NovoraTray.exe")); throw new Exception("Missing versioned tray accepted"); }
+    catch (FileNotFoundException) { Check(true, "Missing active tray cannot silently fall back to an old root client"); }
     var flatRoot = Path.Combine(versionRoot, "flat");
     Directory.CreateDirectory(Path.Combine(flatRoot, "tray"));
     File.WriteAllText(Path.Combine(flatRoot, "tray", "NovoraTray.exe"), "fixture");

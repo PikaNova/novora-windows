@@ -277,18 +277,7 @@ sealed class TrayApplicationContext : ApplicationContext
         })
         .Distinct(StringComparer.OrdinalIgnoreCase);
 
-    private string ResolveLauncherPath()
-    {
-        var launcher = Path.Combine(InstallRoot, "NovoraLauncher.exe");
-        if (File.Exists(launcher)) return launcher;
-        var processDirectory = Path.GetDirectoryName(Environment.ProcessPath);
-        if (!string.IsNullOrWhiteSpace(processDirectory))
-        {
-            var parentLauncher = Path.Combine(Directory.GetParent(processDirectory)?.FullName ?? processDirectory, "NovoraLauncher.exe");
-            if (File.Exists(parentLauncher)) return parentLauncher;
-        }
-        return launcher;
-    }
+    private string ResolveLauncherPath() => Novora.Update.ClientLayout.StableLauncher(InstallRoot);
 
     private static string ResolveTrayRoot()
     {
@@ -300,18 +289,15 @@ sealed class TrayApplicationContext : ApplicationContext
 
     private static string ResolveInstallRoot(string trayRoot)
     {
-        var direct = Path.Combine(trayRoot, "NovoraLauncher.exe");
-        if (File.Exists(direct)) return trayRoot;
-        var parent = Directory.GetParent(trayRoot)?.FullName;
-        return !string.IsNullOrWhiteSpace(parent) && File.Exists(Path.Combine(parent, "NovoraLauncher.exe"))
-            ? parent
-            : parent ?? trayRoot;
+        for (var directory = new DirectoryInfo(trayRoot); directory is not null; directory = directory.Parent)
+            if (File.Exists(Path.Combine(directory.FullName, "active-version.json"))) return directory.FullName;
+        return Directory.GetParent(trayRoot)?.FullName ?? trayRoot;
     }
     private void CopyLanAddress() { try { var address = LanAddress(); Clipboard.SetText(address); ShowToast("已复制局域网访问地址", address); } catch (Exception exception) { MessageBox.Show(exception.Message, "Novora"); } }
     private string CurrentVersion => string.IsNullOrWhiteSpace(version) || version == "Novora" ? packageVersion : version;
     private string ReadPackageVersion()
     {
-        try { using var document = JsonDocument.Parse(File.ReadAllText(Path.Combine(InstallRoot, "package.json"))); return document.RootElement.TryGetProperty("version", out var value) ? value.GetString() ?? "未知" : "未知"; }
+        try { return UpdateEngine.ReadActive(InstallRoot).Version; }
         catch { return "未知"; }
     }
     private async Task ShowStatusAsync()

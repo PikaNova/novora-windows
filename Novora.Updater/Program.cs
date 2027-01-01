@@ -113,11 +113,7 @@ try
             }
             if (MaintenanceCoordinator.NeedsRecovery(previous) && previous?.PlanId == InstallRegistration.RetryPlanId)
             {
-                // This plan never mutates the application. Retire the interrupted journal;
-                // the durable pending flag and build check below decide whether to retry ARP.
-                var recovery = new MaintenancePlan(InstallRegistration.RetryPlanId, previous.TargetVersion,
-                    [ new MaintenanceStage("retire-interrupted-registration", _ => Task.CompletedTask) ],
-                    IsRecovery: true, RecoverablePlanIds: [InstallRegistration.RetryPlanId]);
+                var recovery = InstallRegistrationRecovery.CreateInterruptedPlan(previous!, () => ReadCommittedInstall(invocation));
                 var recovered = installCoordinator.RunAsync(OfflineRecovery.Attach(invocation, UninstallTransaction.GuardOtherOperation(recovery, invocation.InstallRoot!))).GetAwaiter().GetResult();
                 if (recovered.Status != MaintenanceStatus.Succeeded)
                     throw new InvalidOperationException(recovered.RecoveryFailure ?? recovered.Failure ?? "上次应用登记的中断恢复未完成。");
@@ -174,23 +170,13 @@ try
                 (pendingInstall["metadataPending"]?.GetValue<bool>() == true ||
                     SameAttempt(pendingInstall["attemptId"]?.GetValue<string>(), invocation.AttemptId)))
             {
-                var retryPending = true;
-                var retry = new MaintenancePlan(InstallRegistration.RetryPlanId, invocation.Version,
-                    [ new MaintenanceStage("finalize-metadata", _ =>
-                    {
-                        // Re-read the commit record and active pointer while holding the maintenance lock.
-                        var state = ReadCommittedInstall(invocation);
-                        if (state is null || !InstallRegistration.MatchesCommittedBuild(state, invocation.InstallRoot!, invocation.Version!, fullInstallPayload!))
-                            throw new InvalidOperationException("待登记的完整安装状态已变化，请重新运行安装器。");
-                        retryPending = state["metadataPending"]?.GetValue<bool>() == true &&
-                            FinalizeFullInstallMetadata(invocation, fullInstallPayload!);
-                        return Task.CompletedTask;
-                    }, _ => Task.CompletedTask) ], IsRecovery: true,
-                    RecoverablePlanIds: ["full-install-fresh", "full-install-existing", InstallRegistration.RetryPlanId]);
-                var retryJournal = installCoordinator.RunAsync(OfflineRecovery.Attach(invocation, UninstallTransaction.GuardOtherOperation(retry, invocation.InstallRoot!)) with { KeepRecoveryOnSuccess = () => retryPending }).GetAwaiter().GetResult();
+                var registration = new InstallRegistrationRecovery();
+                var retry = registration.CreateRetryPlan(invocation.InstallRoot!, invocation.Version!, fullInstallPayload!,
+                    () => ReadCommittedInstall(invocation), () => FinalizeFullInstallMetadata(invocation, fullInstallPayload!));
+                var retryJournal = installCoordinator.RunAsync(OfflineRecovery.Attach(invocation, UninstallTransaction.GuardOtherOperation(retry, invocation.InstallRoot!))).GetAwaiter().GetResult();
                 if (retryJournal.Status != MaintenanceStatus.Succeeded)
                     throw new InvalidOperationException(retryJournal.Failure ?? "已安装版本的应用登记未完成。");
-                WriteOfflineResult(receiptInvocation, "full-install", retryPending);
+                WriteOfflineResult(receiptInvocation, "full-install", registration.Pending);
                 return 0;
             }
         }

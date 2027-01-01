@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -42,18 +42,8 @@ internal static class Runtime
         return executableDirectory.TrimEnd(Path.DirectorySeparatorChar);
     }
 
-    internal static string ResolveClientExecutable(string installRoot, string relativeExecutable)
-    {
-        // Desktop components stay at the stable root; active-version selects the server payload.
-        var root = Path.GetFullPath(installRoot).TrimEnd(Path.DirectorySeparatorChar);
-        if (Path.IsPathRooted(relativeExecutable) || relativeExecutable.Split(new[] { '/', '\\' }, StringSplitOptions.None).Any(part => part == ".."))
-            throw new InvalidDataException("客户端程序路径越界。");
-        var executable = Path.GetFullPath(Path.Combine(root, relativeExecutable));
-        if (!executable.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidDataException("客户端程序路径越界。");
-        if (!File.Exists(executable)) throw new FileNotFoundException("安装目录缺少客户端启动程序。", executable);
-        return executable;
-    }
+    internal static string ResolveClientExecutable(string installRoot, string relativeExecutable) =>
+        Novora.Update.ClientLayout.ResolveExecutable(installRoot, relativeExecutable);
 
     public static bool InitializationCompleted()
     {

@@ -64,6 +64,7 @@ var packageLabel = payloadType switch { "server" => "App", "web" => "Web", "api"
 var name = $"Novora-{packageLabel}-{version}-win-x64.zip";
 var url = packageUrl ?? $"https://github.com/{args[2]}/releases/download/v{version}/{name}";
 UpdatePackage.ValidateDownloadUrl(url);
+if (payloadType == "client" && Directory.Exists(Path.Combine(stage, "desktop"))) stage = Path.Combine(stage, "desktop");
 var migrationDirectory = Path.Combine(stage, "update-migrations");
 var migrationFiles = payloadType is "server" or "api" or "web-api" && Directory.Exists(migrationDirectory)
     ? Directory.GetFiles(migrationDirectory, "*.sql").Order(StringComparer.Ordinal).ToArray() : [];
@@ -79,7 +80,7 @@ using (var zip = ZipFile.Open(payload, ZipArchiveMode.Create))
         "web" => new[] { "dist" },
         "api" => new[] { "server-build", "node_modules" },
         "web-api" => new[] { "dist", "server-build", "node_modules" },
-        _ => new[] { "tray" }
+        _ => new[] { "tray", "Web", "runtimes" }.Where(directory => Directory.Exists(Path.Combine(stage, directory))).ToArray()
     };
     foreach (var directory in directories)
     {
@@ -92,11 +93,12 @@ using (var zip = ZipFile.Open(payload, ZipArchiveMode.Create))
     if (payloadType is "server" or "api" or "web-api")
         foreach (var file in new[] { "package.json", "package-lock.json" }) zip.CreateEntryFromFile(Path.Combine(stage, file), file);
     else if (payloadType == "client")
-        foreach (var file in Directory.EnumerateFiles(stage, "*", new EnumerationOptions { RecurseSubdirectories = false }))
+        foreach (var file in Directory.EnumerateFiles(stage, "*", new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint }))
         {
-            var filename = Path.GetFileName(file);
-            if (filename is "NovoraLauncher.exe" or "NovoraLauncher.dll" or "NovoraLauncher.deps.json" or "NovoraLauncher.runtimeconfig.json" or "Novora.Ui.dll" or "Novora.Update.dll")
-                zip.CreateEntryFromFile(file, filename, CompressionLevel.Optimal);
+            var relative = Path.GetRelativePath(stage, file).Replace('\\', '/');
+            if (!relative.StartsWith("tray/", StringComparison.Ordinal) && !relative.StartsWith("Web/", StringComparison.Ordinal) &&
+                !relative.StartsWith("runtimes/", StringComparison.Ordinal) && UpdatePackage.IsDesktopPayloadFile(relative, includeTray: false))
+                zip.CreateEntryFromFile(file, relative, CompressionLevel.Optimal);
         }
     // Only explicitly selected, additive transactional migrations belong here, never all historical migrations.
     if (migrationFiles.Length > 0)

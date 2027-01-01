@@ -1,6 +1,9 @@
 using System.Diagnostics;
 using System.Security.AccessControl;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using Novora.Update;
+using Novora.Updater;
 using Novora.MaintenanceCore;
 
 internal static class MaintenanceRecoveryFixtures
@@ -84,6 +87,8 @@ internal static class MaintenanceRecoveryFixtures
             Check(resumed.Status == MaintenanceStatus.Succeeded && firstRuns == 1 && retryRuns == 2,
                 "a fully executed uninstall can finish its terminal write without repeating destructive stages");
 
+            await TestRegistrationRecoveryAsync(root, cp);
+
             if (OperatingSystem.IsWindows())
             {
                 var dataRoot = Path.Combine(root, "data");
@@ -124,6 +129,130 @@ internal static class MaintenanceRecoveryFixtures
             }
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static async Task TestRegistrationRecoveryAsync(string root, MaintenanceCheckpoint checkpoint)
+    {
+        const string version = "2.8.6";
+        var directory = Directory.CreateDirectory(Path.Combine(root, "registration")).FullName;
+        var journalPath = Path.Combine(directory, "maintenance-transaction.json");
+        var mutexName = "Novora.Registration.Tests." + Guid.NewGuid().ToString("N");
+        MaintenanceCoordinator Coordinator() => new(journalPath, mutexName);
+        var coordinator = Coordinator();
+        var payload = new PayloadManifestIdentity(new string('a', 12), new string('b', 64));
+        var activeDirectory = "versions/" + version + "-" + payload.BuildId;
+        Directory.CreateDirectory(Path.Combine(directory, activeDirectory));
+        UpdatePackage.WriteAtomic(Path.Combine(directory, "active-version.json"), new ActiveVersion(version, activeDirectory, payload.BuildId));
+        var statePath = Path.Combine(directory, "windows-install-state.json");
+        var state = new JsonObject
+        {
+            ["phase"] = "completed", ["committedVersion"] = version, ["committedInstallRoot"] = directory,
+            ["committedBuildId"] = payload.BuildId, ["committedManifestSha256"] = payload.ManifestSha256,
+            ["metadataPending"] = true
+        };
+        UpdatePackage.WriteAtomic(statePath, state);
+        var interrupted = new MaintenanceJournal(1, Guid.NewGuid(), InstallRegistration.RetryPlanId, version,
+            MaintenanceStatus.Running, "finalize-metadata", [], null, null, null, false, DateTimeOffset.UtcNow,
+            checkpoint with { InstallRoot = directory });
+        File.WriteAllText(journalPath, JsonSerializer.Serialize(interrupted));
+        RecoveryFlagStore.Write(journalPath, interrupted, resumeAfterSuccess: true);
+
+        void CheckMarker(string message)
+        {
+            var flag = RecoveryFlagStore.Read(journalPath);
+            Check(flag is { ResumeAfterSuccess: true } && RecoveryFlagStore.Matches(flag, coordinator.ReadJournal()!, journalPath), message);
+        }
+
+        // Use the production plans without a Recovery launch: the fixture must never register OS tasks.
+        MaintenancePlan Retire(MaintenanceJournal previous) => InstallRegistrationRecovery.CreateInterruptedPlan(previous, () => JsonNode.Parse(File.ReadAllText(statePath))!.AsObject())
+            with { Checkpoint = interrupted.Checkpoint };
+        var retire = Retire(interrupted);
+        var retireStage = retire.Stages.Single();
+        retire = retire with { Stages = [retireStage with { ExecuteAsync = token =>
+        {
+            CheckMarker("interrupted registration keeps a resumable marker during retirement");
+            return retireStage.ExecuteAsync(token);
+        } }] };
+        var retired = await coordinator.RunAsync(retire);
+        Check(retired.Status == MaintenanceStatus.Succeeded, "interrupted registration retires without changing the application");
+        CheckMarker("successful retirement preserves the boot recovery entry across the gap before registration");
+
+        // A new process sees the terminal retirement journal plus ResumeAfterSuccess and can retry.
+        coordinator = Coordinator();
+        var finalizeRuns = 0;
+        JsonObject? ReadState()
+        {
+            CheckMarker("registration rechecks the committed build with recovery still armed");
+            return JsonNode.Parse(File.ReadAllText(statePath))!.AsObject();
+        }
+        MaintenancePlan Retry(InstallRegistrationRecovery registration, Func<bool> finalize) =>
+            registration.CreateRetryPlan(directory, version, payload, ReadState, finalize) with { Checkpoint = interrupted.Checkpoint };
+        var pending = new InstallRegistrationRecovery();
+        MaintenanceJournal? interruptedRetry = null;
+        var retried = await coordinator.RunAsync(Retry(pending, () =>
+        {
+            interruptedRetry = coordinator.ReadJournal();
+            finalizeRuns++;
+            return true;
+        }));
+        Check(retried.Status == MaintenanceStatus.Succeeded && pending.Pending && finalizeRuns == 1,
+            "the actual registration retry reports a nonfatal metadata failure as pending");
+        CheckMarker("pending registration preserves recovery after its terminal journal write");
+        Check(RecoveryFlagStore.RecordAutomaticExit(journalPath, retried.TransactionId, 0) &&
+            RecoveryFlagStore.Read(journalPath)!.AutomaticRetryBlocked,
+            "pending registration stops further automatic attempts even after exit zero");
+
+        // Replay the actual in-stage journal as if power failed inside the metadata callback.
+        File.WriteAllText(journalPath, JsonSerializer.Serialize(interruptedRetry));
+        RecoveryFlagStore.Write(journalPath, interruptedRetry!, resumeAfterSuccess: true);
+        coordinator = Coordinator();
+        retired = await coordinator.RunAsync(Retire(coordinator.ReadJournal()!));
+        Check(retired.Status == MaintenanceStatus.Succeeded && finalizeRuns == 1,
+            "power loss during the successor retry can retire again without replaying application stages");
+        CheckMarker("a second interrupted-registration retirement keeps the successor retry reachable");
+
+        // Manual recovery remains available; changing the committed build after plan creation must fail closed.
+        var mismatch = new InstallRegistrationRecovery();
+        var mismatchedPlan = Retry(mismatch, () => { finalizeRuns++; return false; });
+        state["committedBuildId"] = new string('c', 12);
+        UpdatePackage.WriteAtomic(statePath, state);
+        var failed = await coordinator.RunAsync(mismatchedPlan);
+        Check(failed.Status == MaintenanceStatus.RecoveryRequired && failed.RecoveryFailure is not null && finalizeRuns == 1,
+            "registration revalidates the durable commit under the lock before invoking metadata writes");
+        CheckMarker("a failed registration retry retains its recovery marker");
+        Check(RecoveryFlagStore.RecordAutomaticExit(journalPath, failed.TransactionId, 2) &&
+            RecoveryFlagStore.Read(journalPath)!.AutomaticRetryBlocked,
+            "a failed automatic registration attempt requires manual recovery");
+
+        // Restore the exact build and simulate an explicit manual retry through both production plans.
+        state["committedBuildId"] = payload.BuildId;
+        UpdatePackage.WriteAtomic(statePath, state);
+        retired = await coordinator.RunAsync(Retire(failed));
+        CheckMarker("manual retirement preserves recovery after an automatic registration failure");
+        var manual = new InstallRegistrationRecovery();
+        var completed = await coordinator.RunAsync(Retry(manual, () =>
+        {
+            finalizeRuns++;
+            state["metadataPending"] = false;
+            UpdatePackage.WriteAtomic(statePath, state);
+            return false;
+        }));
+        Check(retired.Status == MaintenanceStatus.Succeeded && completed.Status == MaintenanceStatus.Succeeded &&
+            !manual.Pending && finalizeRuns == 2 && !File.Exists(RecoveryFlagStore.PathFor(journalPath)),
+            "manual registration success clears recovery only after metadata is durably complete");
+        var alreadyComplete = new InstallRegistrationRecovery();
+        completed = await coordinator.RunAsync(Retry(alreadyComplete, () => throw new Exception("metadata must not run twice")));
+        Check(completed.Status == MaintenanceStatus.Succeeded && !alreadyComplete.Pending &&
+            !File.Exists(RecoveryFlagStore.PathFor(journalPath)), "already-complete metadata is not registered again");
+
+        // Automatic Program exits early if the prior metadata write already completed.
+        // Retirement must clean up in that case, rather than leave a spurious manual-retry marker.
+        interrupted = completed with { Status = MaintenanceStatus.Running, CurrentStage = "finalize-metadata", CompletedStages = [] };
+        File.WriteAllText(journalPath, JsonSerializer.Serialize(interrupted));
+        RecoveryFlagStore.Write(journalPath, interrupted, resumeAfterSuccess: true);
+        retired = await coordinator.RunAsync(Retire(interrupted));
+        Check(retired.Status == MaintenanceStatus.Succeeded && !File.Exists(RecoveryFlagStore.PathFor(journalPath)),
+            "retirement clears recovery when the interrupted retry already persisted metadata completion");
     }
 
     private static void Reject(Action action, string message)

@@ -100,7 +100,7 @@ $files = @(
   @{ name = 'operation-progress.ps1'; path = (Join-Path $InstallRoot 'operation-progress.ps1'); required = $true },
   @{ name = 'provision-services.ps1'; path = (Join-Path $InstallRoot 'provision-services.ps1'); required = $true },
   @{ name = 'backup.ps1'; path = (Join-Path $InstallRoot 'backup.ps1'); required = $true },
-  @{ name = 'tray\NovoraTray.exe'; path = (Join-Path $InstallRoot 'tray\NovoraTray.exe'); required = $false }
+  @{ name = 'tray\NovoraTray.exe'; path = (Join-Path (Get-NovoraClientRoot $InstallRoot) 'tray\NovoraTray.exe'); required = $false }
 )
 Write-InspectionProgress 6 $inspectionTotal '正在检查运行文件并整理结果'
 [ordered]@{

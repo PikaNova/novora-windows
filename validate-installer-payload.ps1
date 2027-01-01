@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 [CmdletBinding()]
 param(
   [Parameter(Mandatory=$true)][string]$StageRoot,
@@ -10,7 +10,7 @@ $payload = @(Get-Content -LiteralPath (Join-Path $stage 'payload-files.json') -R
 $integrity = Get-Content -LiteralPath (Join-Path $stage 'payload-hashes.json') -Raw | ConvertFrom-Json
 $hashByPath = @{}
 foreach ($file in $integrity.files) { $hashByPath[$file.path] = $file.sha256 }
-foreach ($name in @('NovoraRecovery.exe', 'NovoraUninstall.exe')) {
+foreach ($name in @('NovoraRecovery.exe', 'NovoraUninstall.exe', 'NovoraLauncher.exe', 'desktop\NovoraLauncher.exe', 'desktop\tray\NovoraTray.exe')) {
   $path = Join-Path $stage $name
   if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing phase 3 stable executable: $name" }
   $stream = [IO.File]::OpenRead($path)
@@ -26,7 +26,7 @@ foreach ($name in @('NovoraRecovery.exe', 'NovoraUninstall.exe')) {
 # Mirror the deploy consumer, not the stable root inventory. Hashing here checks
 # the packaging/deployment identity contract before uploading a candidate.
 $version = [string](Get-Content -LiteralPath (Join-Path $stage 'package.json') -Raw | ConvertFrom-Json).version
-[string[]]$applicationNames = @($payload | Where-Object { [string]$_ -match '^(?i:dist|server-build|node_modules)[\\/]' -or [string]$_ -match '^(?i:package\.json|package-lock\.json|NovoraServiceHost\.exe)$' })
+[string[]]$applicationNames = @($payload | Where-Object { [string]$_ -match '^(?i:dist|server-build|node_modules|desktop)[\\/]' -or [string]$_ -match '^(?i:package\.json|package-lock\.json|NovoraServiceHost\.exe)$' })
 [Array]::Sort($applicationNames, [StringComparer]::Ordinal)
 $hashInput = foreach ($name in $applicationNames) {
   $path = Join-Path $stage $name
@@ -45,7 +45,7 @@ Write-Host "Phase 3 payload contract passed: $version-$buildId (stable root tool
 if ($PayloadArchive) {
   $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $PayloadArchive).Path)
   try {
-    foreach ($name in @('NovoraRecovery.exe', 'NovoraUninstall.exe', 'payload-files.json', 'payload-hashes.json')) {
+    foreach ($name in @('NovoraRecovery.exe', 'NovoraUninstall.exe', 'NovoraLauncher.exe', 'desktop/NovoraLauncher.exe', 'desktop/tray/NovoraTray.exe', 'payload-files.json', 'payload-hashes.json')) {
       $entries = @($archive.Entries | Where-Object { $_.FullName.Replace('\', '/') -ieq $name })
       if ($entries.Count -ne 1) { throw "Upgrade archive must contain exactly one root entry: $name" }
       $stream = $entries[0].Open()

@@ -174,9 +174,11 @@ function Start-PostInstallClients {
       ([string]$active.directory).Replace('\', '/') -cne $relative) {
     throw '活动版本不匹配，未自动启动客户端。'
   }
-  # Desktop components are deployed and independently updated at the stable root.
-  $center = Join-Path $InstallPath 'NovoraLauncher.exe'
-  $tray = Join-Path $InstallPath 'tray\NovoraTray.exe'
+  # Full installs launch the clients bound to this exact build, never a previous root client.
+  $clientRoot = Join-Path $InstallPath ($relative + '/desktop')
+  if (-not (Test-Path -LiteralPath $clientRoot -PathType Container)) { $clientRoot = $InstallPath } # pre-versioning payload
+  $center = Join-Path $clientRoot 'NovoraLauncher.exe'
+  $tray = Join-Path $clientRoot 'tray\NovoraTray.exe'
   if (-not [IO.File]::Exists($center) -or (-not $AwaitingInitialization -and -not [IO.File]::Exists($tray))) {
     throw '安装目录缺少客户端可执行文件。'
   }

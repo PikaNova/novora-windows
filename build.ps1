@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 [CmdletBinding()]
 param(
   [string]$SourceRoot = $env:NOVORA_SOURCE_ROOT,
@@ -153,12 +153,12 @@ dotnet publish $serviceProject -c Release -r win-x64 --self-contained true -p:Pu
 if ($LASTEXITCODE -ne 0) { throw "Publishing Windows payload failed." }
 
 $trayProject = Join-Path $scriptRoot "Novora.Tray\Novora.Tray.csproj"
-dotnet publish $trayProject -c Release -r win-x64 --self-contained true -p:Version=$releaseVersion -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$stage\tray"
+dotnet publish $trayProject -c Release -r win-x64 --self-contained true -p:Version=$releaseVersion -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$stage\desktop\tray"
 if ($LASTEXITCODE -ne 0) { throw "Publishing Windows payload failed." }
-Copy-Item "$scriptRoot\Assets\favicon.ico" "$stage\tray\favicon.ico" -Force
+Copy-Item "$scriptRoot\Assets\favicon.ico" "$stage\desktop\tray\favicon.ico" -Force
 Copy-Item "$scriptRoot\Assets\favicon.ico" "$stage\favicon.ico" -Force
 $launcherProject = Join-Path $scriptRoot "Novora.ControlCenter\Novora.ControlCenter.csproj"
-dotnet publish $launcherProject -c Release -r win-x64 --self-contained true -p:Version=$releaseVersion -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=false -o $stage
+dotnet publish $launcherProject -c Release -r win-x64 --self-contained true -p:Version=$releaseVersion -p:PublishSingleFile=false -p:IncludeNativeLibrariesForSelfExtract=false -o "$stage\desktop"
 if ($LASTEXITCODE -ne 0) { throw "Publishing Windows payload failed." }
 $updaterProject = Join-Path $scriptRoot 'Novora.Updater\Novora.Updater.csproj'
 $signatureRequired = if ($FullInstallSigningKeyFile) { 'true' } else { 'false' }
@@ -173,6 +173,9 @@ $recoveryProject = Join-Path $scriptRoot 'Novora.Recovery\Novora.Recovery.csproj
 Publish-NovoraStableSingleFile $recoveryProject 'NovoraRecovery.exe' (Join-Path $stage 'NovoraRecovery.exe') 'Novora Recovery launcher'
 $uninstallerProject = Join-Path $scriptRoot 'Novora.Uninstaller\Novora.Uninstaller.csproj'
 Publish-NovoraStableSingleFile $uninstallerProject 'NovoraUninstall.exe' (Join-Path $stage 'NovoraUninstall.exe') 'Novora stable uninstaller'
+$clientEntryProject = Join-Path $scriptRoot 'Novora.ClientEntry\Novora.ClientEntry.csproj'
+Publish-NovoraStableSingleFile $clientEntryProject 'NovoraLauncher.exe' (Join-Path $stage 'NovoraLauncher.exe') 'Novora stable desktop entry'
+
 
 if ($updateTrustText) { [IO.File]::WriteAllText((Join-Path $stage 'updater\trust.json'), $updateTrustText, (New-Object Text.UTF8Encoding($false))) }
 
@@ -286,6 +289,7 @@ $buildInfo = [ordered]@{
   sourceRepository = $SourceRepository
   phase3 = [ordered]@{
     stableRootExecutables = @('NovoraRecovery.exe', 'NovoraUninstall.exe')
+    stableDesktopEntry = 'NovoraLauncher.exe'
     vmAcceptance = 'not-run-by-builder'
   }
 }
@@ -300,7 +304,7 @@ $payloadHashes = @(foreach ($relative in $payloadFiles) {
 })
 # Keep this application-only selection aligned with deploy-staged-payload.ps1.
 # Stable root tools remain in the full integrity manifest, not the version directory.
-[string[]]$applicationPaths = @($payloadFiles | Where-Object { $_ -match '^(?i:dist|server-build|node_modules)[\\/]' -or $_ -match '^(?i:package\.json|package-lock\.json|NovoraServiceHost\.exe)$' })
+[string[]]$applicationPaths = @($payloadFiles | Where-Object { $_ -match '^(?i:dist|server-build|node_modules|desktop)[\\/]' -or $_ -match '^(?i:package\.json|package-lock\.json|NovoraServiceHost\.exe)$' })
 [Array]::Sort($applicationPaths, [StringComparer]::Ordinal)
 $hashByPath = @{}
 foreach ($file in $payloadHashes) { $hashByPath[$file.path] = $file.sha256.ToUpperInvariant() }

@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Text.Json;
 using System.Windows;
@@ -134,7 +134,8 @@ public partial class ClientUpdateWindow : Window
 
     private void StartTargetControlCenter(string version)
     {
-        var launcher = workerArguments.SkipWhile(x => x != "--restart-launcher").Skip(1).FirstOrDefault();
+        var launcher = ClientLayout.IsVersioned(root) ? ClientLayout.StableLauncher(root)
+            : workerArguments.SkipWhile(x => x != "--restart-launcher").Skip(1).FirstOrDefault();
         if (launcher is null || !File.Exists(launcher)) return;
         targetVersion = version;
         var start = new ProcessStartInfo(launcher) { UseShellExecute = true, WorkingDirectory = root };
@@ -160,8 +161,10 @@ public partial class ClientUpdateWindow : Window
 
     private async Task RestartUserClientsAsync(bool restartControlCenter = false)
     {
-        var launcher = workerArguments.SkipWhile(x => x != "--restart-launcher").Skip(1).FirstOrDefault();
-        var tray = workerArguments.SkipWhile(x => x != "--restart-tray").Skip(1).FirstOrDefault();
+        var launcher = ClientLayout.IsVersioned(root) ? ClientLayout.StableLauncher(root)
+            : workerArguments.SkipWhile(x => x != "--restart-launcher").Skip(1).FirstOrDefault();
+        var tray = ClientLayout.IsVersioned(root) ? ClientLayout.ResolveExecutable(root, "tray/NovoraTray.exe")
+            : workerArguments.SkipWhile(x => x != "--restart-tray").Skip(1).FirstOrDefault();
         if (restartControlCenter && launcher is not null && File.Exists(launcher))
             Process.Start(new ProcessStartInfo(launcher) { UseShellExecute = true, WorkingDirectory = root });
         if (tray is not null && File.Exists(tray))

@@ -154,7 +154,7 @@ $packagePath = Join-Path $stage 'package.json'
 if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf)) { throw '暂存 payload 缺少 package.json。' }
 $version = [string](([IO.File]::ReadAllText($packagePath) | ConvertFrom-Json).version)
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw '暂存 payload 产品版本无效。' }
-[string[]]$applicationNames = @($names | Where-Object { [string]$_ -match '^(?i:dist|server-build|node_modules)[\\/]' -or [string]$_ -match '^(?i:package\.json|package-lock\.json|NovoraServiceHost\.exe)$' })
+[string[]]$applicationNames = @($names | Where-Object { [string]$_ -match '^(?i:dist|server-build|node_modules|desktop)[\\/]' -or [string]$_ -match '^(?i:package\.json|package-lock\.json|NovoraServiceHost\.exe)$' })
 if ($applicationNames.Count -eq 0) { throw '暂存 payload 缺少应用文件。' }
 [Array]::Sort($applicationNames, [StringComparer]::Ordinal)
 $hashInput = New-Object 'System.Collections.Generic.List[string]'
@@ -380,7 +380,11 @@ $target = Read-NovoraInstallTarget -Path $targetStatePath
 Assert-NovoraInstallTarget -Target $target -AttemptId $attemptId -Version $version -BuildId $buildId -Directory $targetDirectory -VersionRoot $versionRoot -RequireSelfTest
 $pointerPath = Join-Path $install 'active-version.json'
 $pointerTemp = "$pointerPath.$attemptId.tmp"
-$pointerJson = [ordered]@{ version = $version; directory = $targetDirectory; buildId = $buildId } | ConvertTo-Json -Compress
+$pointer = [ordered]@{ version = $version; directory = $targetDirectory; buildId = $buildId }
+if (@($applicationNames | Where-Object { $_ -match '^desktop[\\/]NovoraLauncher\.exe$' }).Count) {
+  $pointer.clientDirectory = $targetDirectory + '/desktop'
+}
+$pointerJson = $pointer | ConvertTo-Json -Compress
 [IO.File]::WriteAllText($pointerTemp, $pointerJson, (New-Object Text.UTF8Encoding($false)))
 if (Test-Path -LiteralPath $pointerPath -PathType Leaf) { [IO.File]::Replace($pointerTemp, $pointerPath, [NullString]::Value) }
 else { [IO.File]::Move($pointerTemp, $pointerPath) }

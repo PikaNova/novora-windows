@@ -1,4 +1,4 @@
-﻿using System.IO.Compression;
+using System.IO.Compression;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -313,18 +313,18 @@ public static class UpdatePackage
                 !names.Add(name.TrimEnd('/')) || ((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
                 throw new InvalidDataException("更新包包含非法或重复路径。");
             ValidatePayloadBoundary(payloadType, name);
-            var clientRootFile = name is "NovoraLauncher.exe" or "NovoraLauncher.dll" or "NovoraLauncher.deps.json" or "NovoraLauncher.runtimeconfig.json" or "Novora.Ui.dll" or "Novora.Update.dll";
+
             var allowed = payloadType switch
             {
                 ServerPayload => parts[0] is "dist" or "server-build" or "node_modules" or "migrations" || name is "package.json" or "package-lock.json",
                 WebPayload => parts[0] == "dist",
                 ApiPayload => parts[0] is "server-build" or "node_modules" or "migrations" || name is "package.json" or "package-lock.json",
                 WebApiPayload => parts[0] is "dist" or "server-build" or "node_modules" or "migrations" || name is "package.json" or "package-lock.json",
-                ControlCenterPayload => parts[0] == "Web" || name is "NovoraLauncher.exe" or "NovoraLauncher.dll" or "NovoraLauncher.deps.json" or "NovoraLauncher.runtimeconfig.json" or "Novora.Ui.dll" or "Novora.Update.dll",
+                ControlCenterPayload => IsDesktopPayloadFile(name, includeTray: false),
                 ServiceHostPayload => name == "NovoraServiceHost.exe",
                 UpdaterPayload => name == "updater/NovoraUpdater.exe",
                 NodeRuntimePayload => name == "runtime/node.exe",
-                _ => parts.Length > 1 ? parts[0] == "tray" : clientRootFile
+                _ => IsDesktopPayloadFile(name, includeTray: true)
             };
             if (!allowed) throw new InvalidDataException("更新包包含不属于该 payload 类型的文件。");
             total = checked(total + entry.Length);
@@ -379,6 +379,16 @@ public static class UpdatePackage
     /// Keep this check separate from the per-payload allow-list so future payload
     /// additions cannot accidentally turn a business archive into a maintenance update.
     /// </summary>
+    public static bool IsDesktopPayloadFile(string relativePath, bool includeTray)
+    {
+        var name = relativePath.Replace('\\', '/');
+        if (name.StartsWith("Web/", StringComparison.Ordinal) || includeTray && name.StartsWith("tray/", StringComparison.Ordinal)) return true;
+        if (name == "runtimes/win-x64/native/WebView2Loader.dll") return true;
+        if (!name.Contains('/')) return name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ||
+            name is "NovoraLauncher.exe" or "NovoraLauncher.deps.json" or "NovoraLauncher.runtimeconfig.json";
+        return Regex.IsMatch(name, @"^[a-z]{2}(-[A-Za-z]{2,4})?/[^/]+\.resources\.dll$", RegexOptions.CultureInvariant);
+    }
+
     public static void ValidatePayloadBoundary(string payloadType, string relativePath)
     {
         if (payloadType is not (ServerPayload or WebPayload or ApiPayload or WebApiPayload)) return;

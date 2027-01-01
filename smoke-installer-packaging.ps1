@@ -1,4 +1,4 @@
-#requires -Version 7.0
+﻿#requires -Version 7.0
 # Pure packaging fixtures: no builds, downloads, services, registry, or scheduled tasks.
 $ErrorActionPreference = 'Stop'
 $repo = $PSScriptRoot
@@ -62,6 +62,10 @@ try {
     'NovoraRecovery.exe' = 'MZrecovery fixture'
     'NovoraUninstall.exe' = 'MZuninstall fixture'
     'runtime\node.exe' = 'MZruntime fixture'
+    'NovoraLauncher.exe' = 'MZshim fixture'
+    'desktop\NovoraLauncher.exe' = 'MZdesktop fixture'
+    'desktop\tray\NovoraTray.exe' = 'MZtray fixture'
+    'desktop\Web\index.html' = 'desktop ui fixture'
   }
   foreach ($entry in $files.GetEnumerator()) {
     $path = Join-Path $stage $entry.Key
@@ -74,6 +78,8 @@ try {
   $manifestPath = Join-Path $stage 'payload-files.json'
   . $consumerBlock
   Assert-Contract ($buildId -ceq $builtId) 'Builder and deployment consumer disagree on buildId.'
+  Assert-Contract ($applicationNames -contains 'desktop\NovoraLauncher.exe' -and $applicationNames -contains 'desktop\tray\NovoraTray.exe') 'Desktop clients missing from immutable build identity.'
+  Assert-Contract ($applicationNames -notcontains 'NovoraLauncher.exe') 'Stable desktop shim entered application identity.'
   foreach ($name in @('NovoraRecovery.exe', 'NovoraUninstall.exe')) {
     Assert-Contract ($applicationNames -notcontains $name) "Stable tool entered versioned application: $name"
   }

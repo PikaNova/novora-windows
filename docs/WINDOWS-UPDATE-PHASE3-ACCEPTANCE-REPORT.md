@@ -8,6 +8,18 @@
 
 阶段 3 的可信恢复、并发身份和统一卸载已实现并完成本地定向验证；Actions 打包工作流已补齐。候选包构建及目标 Windows VM 验收尚未执行，因此阶段 3 仍未全部验收。第三项为“统一卸载事务，完成保留数据／完整删除及失败恢复”。完整安装包只通过 GitHub Actions 构建。
 
+## 2027-01-01 补齐后的本地证据
+
+- 补登记恢复在退休中断 journal 后，只要 `metadataPending` 未明确为 false，就保留开机任务与 `ResumeAfterSuccess` 标记；后续登记计划在锁内重读同一构建，成功登记后才清理。恢复定向 **38 项通过**（`artifacts/maintenance-recovery-final-tests.log`）。
+- §10 桌面客户端整体目录化：完整包的 `desktop/` 参与 buildId，真实控制中心、托盘和 WPF/.NET/WebView2 依赖部署到构建目录；根 `NovoraLauncher.exe` 为 self-contained 单文件稳定入口，兼容旧固定快捷方式。
+- 独立客户端包、control-center/launcher 组件包准备新客户端目录，再原子切换可选 `clientDirectory`；失败恢复完整旧指针，应用单独更新不丢客户端选择。新定向 **11 项通过**（`artifacts/client-layout-tests.log`），含真实签名包、UI 回执成功及错误事务回执补偿；不执行真实 UI。
+- 现有更新测试 **353 项通过**（`artifacts/update-final-tests.log`）；控制中心检查 **31 项通过**；卸载契约 **21 项通过**。根入口调整未改变这些引擎数据流；实际入口交接另有下项证据。
+- ControlCenter、Tray、Updater、ClientEntry Release 编译通过。ClientEntry self-contained/single-file publish 只有一个 EXE；隔离真实进程探针验证根入口分别启动所选控制中心／托盘，保留带空格及中文参数，不启动本机已安装实例。
+- `smoke-installer-packaging.ps1`、`smoke-staged-deploy.ps1`、`smoke-full-install.ps1`、`smoke-inno-full-upgrade.ps1` 通过；部署 smoke 实际检查显式 `clientDirectory` 及托盘路径，打包 smoke 检查根入口不混入应用 buildId、真实桌面依赖进入清单和 archive。SCM、健康、数据库等仍为隔离适配器。
+- 两个 Actions 加入恢复、卸载、客户端布局和控制中心检查。完整包仍只在 Actions 构建；构建运行与产物在执行后登记，不把本地单项目 publish 记为完整安装包。
+
+以下表格保留前一轮阶段3交付时的检查记录。
+
 ## 已取得的证据
 
 | 检查 | 结果 | 证明范围 |

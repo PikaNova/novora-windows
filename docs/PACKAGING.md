@@ -62,7 +62,7 @@ $env:NOVORA_SOURCE_ROOT = 'G:/Documents/Codex/Novora-Develop/Novora-development/
 1. 从 `-SourceRoot` 读取 `package.json` 版本，校验 `major.minor.patch`。
 2. 在该源码目录执行 `npm ci`、`npm run build`、`npm run serve:build`。
 3. 创建 `artifacts/windows/stage`，复制 `dist/`、`server-build/`、`package.json`、`package-lock.json`，并安装生产依赖。
-4. 发布 `Novora.ServiceHost`、`Novora.Tray`、`Novora.ControlCenter`（输出名 `NovoraLauncher.exe`）、`Novora.Updater`，以及 single-file/self-contained 的稳定 `NovoraRecovery.exe` 和 `NovoraUninstall.exe`。稳定工具进入受管清单、完整安装 payload 和升级 archive，但不参与版本化应用的 buildId 文件集合。
+4. 发布 `Novora.ServiceHost`、`Novora.Tray`、`Novora.ControlCenter`（输出到 `desktop/`，主程序名 `NovoraLauncher.exe`）、`Novora.Updater`，以及 single-file/self-contained 的稳定 `NovoraRecovery.exe` 和 `NovoraUninstall.exe`。稳定工具进入受管清单、完整安装 payload 和升级 archive，但不参与版本化应用的 buildId 文件集合。
 5. 下载并解压固定版本的 Node.js、PostgreSQL 运行库与 VC++ Redistributable。
 6. 复制安装/初始化/备份/恢复/维修脚本与图标。
 7. 把版本号写入暂存 `operation-progress.ps1` 的两个标记（产品版本、PostgreSQL 版本），并保持 UTF-8 BOM；标记数量不为 1 会直接失败。
@@ -78,7 +78,8 @@ artifacts/windows/
     payload-files.json            # 受管文件清单
     active-version.json           # 有则参与版本指针校验
     dist/ server-build/ node_modules/
-    NovoraServiceHost.exe  NovoraLauncher.exe  tray/  updater/
+    NovoraServiceHost.exe  desktop/NovoraLauncher.exe  desktop/tray/  updater/
+    NovoraLauncher.exe         # 稳定桌面入口，随 active-version 选择实际客户端
     NovoraRecovery.exe  NovoraUninstall.exe
     runtime/node.exe  postgres/  vc_redist.x64.exe
   installer/
@@ -89,6 +90,22 @@ artifacts/windows/
 ```
 
 `artifacts/` 已被 Git 忽略，不得提交安装包或运行库。
+
+## 桌面客户端与稳定入口
+
+完整包将控制中心、WebView2/.NET 依赖、Web 资源和托盘整体放在 `desktop/`。部署端把它们纳入构建身份并安装到 `versions/<version>-<buildId>/desktop/`，实际运行客户端不再在安装根原地覆盖。
+
+快捷方式、登录启动及任务栏跳转统一指向 `NovoraLauncher.exe`；该 single-file/self-contained 入口按 `active-version.json` 启动实际控制中心，`--tray-host` 启动同一客户端目录下的托盘。保留根目录入口兼容旧桌面、登录和任务栏快捷方式；不新增 bin 入口。实际客户端和稳定入口必须一起进入完整包与升级 archive。
+
+活动指针的可选 `clientDirectory` 与应用目录分开。例如：
+
+```json
+{"version":"2.8.5","directory":"versions/2.8.5-111111111111","buildId":"111111111111","clientDirectory":"versions/2.8.5-111111111111/desktop"}
+```
+
+完整安装同时选择该构建的桌面目录；应用/服务端单独更新时保留所选客户端。客户端包和 control-center/launcher 组件包保持原有签名与内部路径格式，在新的 `versions/client-<version>-<transactionId>/` 中准备完整客户端，再原子切换 `clientDirectory`；失败或中断恢复原指针，旧目录不被原地修改。旧平铺安装仍走原来的更新路径，不新增 active 指针前置条件。
+
+制作传统 client 包仍向 Packager 传完整 stage；它会识别 `desktop/`。制作 control-center/launcher 组件包时，源目录使用 `stage/desktop/`（control-center 包不包含 `tray/`，launcher 包可包含）。
 
 ## 安装与部署流程
 

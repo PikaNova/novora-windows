@@ -111,6 +111,18 @@ jobs:
           "commit=$commit" >> $env:GITHUB_OUTPUT
           Write-Host "Building $env:SOURCE_REPOSITORY $version ($commit) from $env:SOURCE_REF"
 
+      - name: Verify Windows update and recovery contracts
+        shell: pwsh
+        run: |
+          dotnet run --project Novora.Update.Tests -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Update engine checks failed.' }
+          foreach ($scope in @('--maintenance-recovery', '--uninstall', '--client-layout')) {
+            dotnet run --project Novora.Update.Tests -c Release --no-build -- $scope
+            if ($LASTEXITCODE -ne 0) { throw "Transaction checks failed: $scope" }
+          }
+          dotnet run --project Novora.ControlCenter.Tests -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop entry checks failed.' }
+
       - name: Build test installer with optional signing
         shell: pwsh
         env:

@@ -205,7 +205,7 @@ public sealed class UpdateSessionController : IDisposable
     {
         try
         {
-            version = UpdatePackage.ReadClientVersion(Path.Combine(Runtime.Root, "NovoraLauncher.exe"));
+            version = UpdatePackage.ReadClientVersion(ClientLayout.ResolveExecutable(Runtime.Root, "NovoraLauncher.exe"));
             requiresFullSetup = File.Exists(ComponentVersionState.PathFor(Runtime.Root));
             serverVersion = ComponentVersionState.Read(Runtime.Root).Api.Version;
             state.CurrentVersion = $"客户端 {version} · 服务端 {serverVersion}";
@@ -546,7 +546,7 @@ public sealed class UpdateSessionController : IDisposable
             var clientPrompt = $"重启并安装客户端 {clientVersion}？\n\n控制中心和托盘会退出，独立更新器窗口会持续显示进度，并在完成后重新启动它们；Novora 业务服务和 PostgreSQL 保持运行。";
             if (MessageBox.Show(Application.Current.MainWindow, clientPrompt, "Novora 软件更新", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
             { ShowResult("已取消安装", "已校验的更新包仍保留，可稍后安装。", "warning"); return; }
-            var clientArguments = new[] { "--install-client", downloaded, "--parent-pid", Environment.ProcessId.ToString(), "--restart-launcher", Path.Combine(Runtime.Root, "NovoraLauncher.exe"), "--restart-tray", Path.Combine(Runtime.Root, "tray", "NovoraTray.exe") };
+            var clientArguments = new[] { "--install-client", downloaded, "--parent-pid", Environment.ProcessId.ToString(), "--restart-launcher", ClientLayout.StableLauncher(Runtime.Root), "--restart-tray", ClientLayout.ResolveExecutable(Runtime.Root, "tray/NovoraTray.exe") };
             try
             {
                 await RunUpdaterAsync(clientArguments, clientUpdate: true);
@@ -573,8 +573,8 @@ public sealed class UpdateSessionController : IDisposable
             if (!await RequireInstallationReadyAsync()) return;
             operationPhase = "starting-updater";
             var installArguments = state.TelemetryOptIn
-                ? new[] { "--application-ui", downloaded, "--installation-id", GetInstallationId(), "--attempt-id", checkAttemptId ?? Guid.NewGuid().ToString(), "--source", release.Source, "--restart-launcher", Path.Combine(Runtime.Root, "NovoraLauncher.exe"), "--restart-tray", Path.Combine(Runtime.Root, "tray", "NovoraTray.exe") }
-                : new[] { "--application-ui", downloaded, "--restart-launcher", Path.Combine(Runtime.Root, "NovoraLauncher.exe"), "--restart-tray", Path.Combine(Runtime.Root, "tray", "NovoraTray.exe") };
+                ? new[] { "--application-ui", downloaded, "--installation-id", GetInstallationId(), "--attempt-id", checkAttemptId ?? Guid.NewGuid().ToString(), "--source", release.Source, "--restart-launcher", ClientLayout.StableLauncher(Runtime.Root), "--restart-tray", ClientLayout.ResolveExecutable(Runtime.Root, "tray/NovoraTray.exe") }
+                : new[] { "--application-ui", downloaded, "--restart-launcher", ClientLayout.StableLauncher(Runtime.Root), "--restart-tray", ClientLayout.ResolveExecutable(Runtime.Root, "tray/NovoraTray.exe") };
             try
             {
                 await RunUpdaterAsync(installArguments, applicationUpdate: true);

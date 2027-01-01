@@ -63,8 +63,8 @@ $metadataStage = $updaterSource.IndexOf('new MaintenanceStage("finalize-metadata
 Assert ($updaterSource.Contains('new MaintenanceStage("launch-clients"') -and $updaterSource.Contains('new MaintenanceStage("done"')) 'client launch and terminal stages are explicit in the full-install plan'
 Assert ($healthStage -ge 0 -and $commitStage -gt $healthStage -and $metadataStage -gt $commitStage) 'target-version service verification completes before ARP metadata finalization'
 Assert ($updaterSource.Contains('if (InstallRegistration.MatchesCommittedBuild(pendingInstall,') -and
-  $updaterSource.Contains('if (state is null || !InstallRegistration.MatchesCommittedBuild(state,') -and
-  $updaterSource.Contains('WriteOfflineResult(receiptInvocation, "full-install", retryPending);')) 'only matching metadata retries bypass deployment and recheck identity under the maintenance lock'
+  ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Novora.Updater\InstallRegistrationRecovery.cs'))).Contains('if (state is null || !InstallRegistration.MatchesCommittedBuild(state,') -and
+  $updaterSource.Contains('WriteOfflineResult(receiptInvocation, "full-install", registration.Pending);')) 'only matching metadata retries bypass deployment and recheck identity under the maintenance lock'
 Assert ($updaterSource.Contains('IsCommittedFullInstallCleanupPending(invocation)') -and
   $updaterSource.Contains('WriteOfflineResult(receiptInvocation, "full-install", true);') -and
   $updaterSource.Contains('if (stage == "CommitApplication" && IsCommittedFullInstallCleanupPending(invocation)) return;') -and
