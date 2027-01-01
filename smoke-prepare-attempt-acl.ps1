@@ -224,18 +224,9 @@ public static class NovoraLegacyAclFixture {
   $businessAfter = Get-Acl -LiteralPath $business.FullName
   Write-Host ('Business directory ACL before: ' + $businessBefore.Sddl + ' after: ' + $businessAfter.Sddl)
   Require ((Fixture-AccessSignature $businessAfter) -ceq (Fixture-AccessSignature $businessBefore)) 'Unrelated business directory permissions changed.'
-  foreach ($rule in (Get-DirectoryRules $childBefore)) {
-    if ($rule.IdentityReference.Value -eq $currentUser -and $rule.FileSystemRights -eq $rights::FullControl -and
-        $rule.InheritanceFlags -eq 'None') { continue } # The old creator's self-only grant is retired.
-    $propagation = if ($rule.IdentityReference.Value -eq $users -and $rule.FileSystemRights -eq $rights::Write) {
-      [Security.AccessControl.PropagationFlags]::InheritOnly
-    } else { $rule.PropagationFlags }
-    $match = @(Get-DirectoryRules $childAfter | Where-Object {
-      $_.IdentityReference -eq $rule.IdentityReference -and $_.FileSystemRights -eq $rule.FileSystemRights -and
-      $_.InheritanceFlags -eq $rule.InheritanceFlags -and $_.PropagationFlags -eq $propagation -and
-      $_.AccessControlType -eq $rule.AccessControlType })
-    Require ($match.Count -ge 1) 'A preserved config ACL rule was lost.'
-  }
+  $expectedConfig = Acl-FromSddl $childBefore.Sddl
+  $null = Protect-LegacyDataRootAcl $expectedConfig
+  Require ((Fixture-AccessSignature $childAfter) -ceq (Fixture-AccessSignature $expectedConfig)) 'Config authorization differs from the production migration policy.'
   # Exercise the actual C# recovery consumer against the migrated directory,
   # not only an equivalent PowerShell rights mask. No task is registered.
   $consumer = New-Item -ItemType Directory -Path (Join-Path $fixture 'AclConsumer')
