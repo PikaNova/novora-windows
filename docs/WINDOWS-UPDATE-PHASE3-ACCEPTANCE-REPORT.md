@@ -6,9 +6,16 @@
 
 ## 当前结论
 
-阶段 3 的可信恢复、并发身份和统一卸载已实现；既有候选 VM 验收已经用户确认通过。2027-01-02 继续补齐完整安装观察窗口重连与 Setup 总等待上限，当前新增路径及证据见下节。第三项保持“统一卸载事务，完成保留数据／完整删除及失败恢复”。本轮沿用本地打包，不触发 Actions。
+阶段 3 的可信恢复、并发身份和统一卸载已实现；既有候选 VM 验收已经用户确认通过。2027-01-02 继续补齐完整安装观察窗口重连与 Setup 总等待上限，当前新增路径及证据见下节。第三项保持“统一卸载事务，完成保留数据／完整删除及失败恢复”。最新完整包仍在本地交付；本次针对用户反馈的 CI 失败运行 Actions 验证，结果见下节。
 
-## 2027-01-02 最新状态：既有 VM 验收通过，本轮补齐两项交互缺口
+## 2027-01-02 最新交付：非中文系统重连入口修复，Actions 全部通过
+
+- CI 诊断明确显示 Host 与观察器已启动，失败来自 WScript 保存中文快捷方式文件名时转成 `????`。已改为 `install-progress-<attemptId>.lnk`，保留中文说明与原事务绑定；16 秒慢启动、真实重连、单 Host、客户端最终回执及退出 Setup 后独立收尾检查通过。
+- 修复提交：`8284ddd35c670e1ae96df7363b5738fbbecd6134`。Actions run `53271534488` 已完成且为 `success`，包括全部更新／恢复合同检查、完整构建、候选状态与阶段 3 载荷校验，以及安装包／诊断产物上传。
+- **使用此本地包**：`G:/Documents/Codex/Novora-Develop/Novora-windows-develop/releases/2.8.5-local-shortcut-fix-20270102/Novora-Setup-2.8.5.exe`，**634,044,665 bytes（604.67 MiB）**，buildId `885294ceb231`；公开应用仍固定最新 `d516bbb29d38a15e25733a91faa96a18ca109775`。标准完整构建约 449.46 秒，其中 Inno 编译 277.985 秒；最终载荷合同校验通过，staged launcher 与修复源码一致。
+- 更新验证公钥与原配置一致且已入载荷；`fullInstallPayloadSignature=not-configured`、`setupAuthenticode=NotSigned`，延续用户允许的未签名交付。既有 VM 通过结论保持；本次快捷方式修复未重新安装到 VM。证据：`artifacts/observer-ci-complete/` 与 `artifacts/windows-local-shortcut-fix-20270102/`，交付目录附 `release-status.json`、`installer-size-report.md`、`remote-run-result.json`。
+
+## 2027-01-02 此前 r2 候选：既有 VM 验收通过，补齐两项交互缺口
 
 用户已确认“VM 验收都已经通过，正常进入新版”，沿用该结论；下文按日期保留的“待 VM”属于当时记录，不再作为既有候选的发布阻断。本轮不要求重跑整套 VM 矩阵。
 
