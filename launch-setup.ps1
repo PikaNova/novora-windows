@@ -8,7 +8,8 @@ param(
   [Parameter(Mandatory = $true)][ValidateSet('Setup', 'Resume', 'Repair')][string]$Mode,
   [Parameter(Mandatory = $true)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedManifestSha256,
   [switch]$Silent,
-  [long]$SetupWindowHandle = 0
+  [long]$SetupWindowHandle = 0,
+  [switch]$ContinueTransaction
 )
 $ErrorActionPreference = 'Stop'
 
@@ -71,6 +72,25 @@ function Wait-InstallWindowReady([Diagnostics.Process]$Process, [Threading.Event
   }
   Write-InstallTrace ('event=window-not-ready pid={0} exited={1} elapsedMs={2}; Inno remains visible' -f $Process.Id,$Process.HasExited,$clock.ElapsedMilliseconds)
   return $false
+}
+
+# A timeout detaches Setup; the independent continuation still owns result
+# validation, desktop-session client launch and finalization.
+function Wait-SetupContinuation([Diagnostics.Process]$Process, [int]$TimeoutMilliseconds = 7200000) {
+  if ($Process.WaitForExit($TimeoutMilliseconds)) { return $Process.ExitCode }
+  Write-InstallTrace ('event=setup-wait-timeout pid={0}; background handoff continues; attempt retained' -f $Process.Id)
+  return 11
+}
+
+function Wait-InstallObservers([string]$AttemptId) {
+  $observerLock = $null
+  try {
+    try { $observerLock = [Threading.Mutex]::OpenExisting('Local\Novora.FullInstallObserver.' + $AttemptId) }
+    catch [Threading.WaitHandleCannotBeOpenedException] { return }
+    try { [void]$observerLock.WaitOne() }
+    catch [Threading.AbandonedMutexException] { } # Crashed UI never owns the transaction.
+    $observerLock.ReleaseMutex()
+  } finally { if ($observerLock) { $observerLock.Dispose() } }
 }
 
 function Write-ProtectedHandoffFile([string]$Path, [string]$Content, [switch]$Replace) {
@@ -224,6 +244,28 @@ function Start-PostInstallClients {
   }
 }
 
+if (-not $ContinueTransaction) {
+  $continuation = $null
+  try {
+    $continuationArguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
+      '-InstallRoot', $InstallRoot, '-AttemptRoot', $AttemptRoot, '-DataRoot', $DataRoot,
+      '-Version', $Version, '-InstallKind', $InstallKind, '-Mode', $Mode,
+      '-ExpectedManifestSha256', $ExpectedManifestSha256, '-SetupWindowHandle', [string]$SetupWindowHandle, '-ContinueTransaction')
+    if ($Silent) { $continuationArguments += '-Silent' }
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $start.Arguments = ($continuationArguments | ForEach-Object { Quote-WindowsArgument ([string]$_) }) -join ' '
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+    $continuation = [Diagnostics.Process]::Start($start)
+    exit (Wait-SetupContinuation $continuation)
+  } catch {
+    Show-InstallError $_.Exception.Message
+    exit 1
+  } finally { if ($continuation) { $continuation.Dispose() } }
+}
+
 $handoffCompletedCode = $null
 try {
   $script:InstallPhase = 'validate-paths'
@@ -257,7 +299,7 @@ try {
   $script:InstallPhase = 'bind-local-handoff'
   $handoff = Write-LocalInstallHandoff -BundlePath $bundlePath -InstallPath $installPath -DataPath $dataPath -AttemptPath $attemptPath
   $attemptId = $handoff.attemptId
-  $modeArgument = if ($Mode -eq 'Repair') { '--offline-repair' } elseif ($Silent) { '--offline-full-install' } else { '--full-install-ui' }
+  $modeArgument = if ($Mode -eq 'Repair') { '--offline-repair' } else { '--offline-full-install' }
   $arguments = @($modeArgument, '--install-root', $installPath, '--data-root', $dataPath,
     '--attempt-dir', $attemptPath, '--version', $Version)
   if ($Mode -ne 'Repair') { $arguments += @('--install-kind', $InstallKind) }
@@ -267,25 +309,51 @@ try {
   $windowReady = $null
   $previousReadyEvent = $env:NOVORA_SETUP_WINDOW_READY_EVENT
   $process = $null
+  $observerProcess = $null
+  $observerLink = $null
   try {
-    if ($SetupWindowHandle -gt 0 -and -not $Silent -and $Mode -ne 'Repair') {
-      Add-Type -TypeDefinition @'
+    # Only the coordinator starts the Host; progress windows are observers.
+    $process = Start-Process -FilePath $updater -ArgumentList $argumentLine -WorkingDirectory $attemptPath -PassThru -WindowStyle Hidden
+    if (-not $Silent -and $Mode -ne 'Repair') {
+      $owner = [Diagnostics.Process]::GetCurrentProcess()
+      try { $ownerTicks = $owner.StartTime.ToUniversalTime().Ticks } finally { $owner.Dispose() }
+      $observerArguments = @('--full-install-ui') + $arguments[1..($arguments.Length - 1)] +
+        @('--observe-only', 'true', '--owner-pid', [string]$PID, '--owner-start-ticks', [string]$ownerTicks)
+      $observerLine = ($observerArguments | ForEach-Object { Quote-WindowsArgument ([string]$_) }) -join ' '
+      # Outside the payload inventory, and bound to this exact transaction.
+      $observerLink = Join-Path $attemptParent ('安装进度-' + $attemptId + '.lnk')
+      try {
+        $shell = New-Object -ComObject WScript.Shell
+        $link = $shell.CreateShortcut($observerLink)
+        $link.TargetPath = $updater
+        $link.Arguments = $observerLine
+        $link.WorkingDirectory = $attemptPath
+        $link.Description = '查看本次 Novora 安装进度（不会新建安装事务）'
+        $link.Save()
+      } catch {
+        Write-InstallTrace ('event=observer-shortcut-warning error={0}' -f $_.Exception.Message)
+        $observerLink = $null
+      }
+      try {
+        $eventName = 'Local\Novora.SetupWindowReady.' + $attemptId
+        $windowReady = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $eventName)
+        $env:NOVORA_SETUP_WINDOW_READY_EVENT = $eventName
+        Write-InstallTrace 'event=window-starting; Inno remains visible until the transaction window renders'
+        $observerProcess = Start-Process -FilePath $updater -ArgumentList $observerLine -WorkingDirectory $attemptPath -PassThru
+        if ((Wait-InstallWindowReady $observerProcess $windowReady) -and $SetupWindowHandle -gt 0) {
+          Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class NovoraSetupWindow {
   [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
 }
 '@
-      $eventName = 'Local\Novora.SetupWindowReady.' + $attemptId
-      $windowReady = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $eventName)
-      $env:NOVORA_SETUP_WINDOW_READY_EVENT = $eventName
-    }
-    Write-InstallTrace 'event=window-starting; Inno remains visible until the transaction window renders'
-    try {
-      $process = Start-Process -FilePath $updater -ArgumentList $argumentLine -WorkingDirectory $attemptPath -PassThru
-    } finally { $env:NOVORA_SETUP_WINDOW_READY_EVENT = $previousReadyEvent }
-    if ($windowReady -and (Wait-InstallWindowReady $process $windowReady)) {
-      [void][NovoraSetupWindow]::ShowWindowAsync([IntPtr]$SetupWindowHandle, 0)
+          [void][NovoraSetupWindow]::ShowWindowAsync([IntPtr]$SetupWindowHandle, 0)
+        }
+      } catch {
+        # UI launch failure must not orphan a Host already making changes.
+        Write-InstallTrace ('event=observer-warning error={0}; Host continues' -f $_.Exception.Message)
+      } finally { $env:NOVORA_SETUP_WINDOW_READY_EVENT = $previousReadyEvent }
     }
     $process.WaitForExit()
     $code = $process.ExitCode
@@ -293,6 +361,7 @@ public static class NovoraSetupWindow {
   } finally {
     $env:NOVORA_SETUP_WINDOW_READY_EVENT = $previousReadyEvent
     if ($windowReady) { $windowReady.Dispose() }
+    if ($observerProcess) { $observerProcess.Dispose() }
     if ($process) { $process.Dispose() }
   }
   if ($code -ne 0 -and ($code -ne 10 -or $Mode -eq 'Repair')) {
@@ -383,5 +452,12 @@ public static class NovoraSetupWindow {
   }
   Show-InstallError $_.Exception.Message
   exit 1
+} finally {
+  # Failed/pending handoffs retain their attempt anyway. Let their owner exit so
+  # an observer can report missing finalization rather than wait on itself.
+  if ($observerProcess -and $handoffCompletedCode -eq 0) { Wait-InstallObservers $attemptId }
+  if ($observerLink -and (Test-Path -LiteralPath $observerLink)) {
+    Remove-Item -LiteralPath $observerLink -Force -ErrorAction SilentlyContinue
+  }
 }
 exit $handoffCompletedCode

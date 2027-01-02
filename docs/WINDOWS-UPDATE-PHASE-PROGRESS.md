@@ -2,6 +2,10 @@
 
 基线：`codex/windows-version-directory-foundation`，工作树 `Novora-windows-develop/novora-windows-phase1`；对照 [Windows 更新架构](G:/Documents/Codex/Novora-windows-update-architecture.md) §13。可运行入口和验收证据见[测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)。
 
+## 2027-01-02 当前状态
+
+既有候选的 VM 验收已由用户确认通过，正常进入新版。下文按日期保留的“待验”不代表当前结论。本轮已补齐完整安装窗口退出／同事务重连，以及 Inno 两小时总等待与独立后台收尾；新增路径和定向检查见[最新验收记录](WINDOWS-UPDATE-PHASE3-ACCEPTANCE-REPORT.md#当前结论)。最终本地 r2 包为 634,048,921 bytes（604.68 MiB），buildId `b2abe69c2167`；更新公钥沿用原配置，本轮源码提交与推送记录见 main 历史及工作区更新记录。不重跑旧 VM 矩阵，仅增量确认关闭／重连及最终回执。历史版本与保护备份的自动清理策略仍单列，不在本轮引入数据删除。
+
 ## 阶段1｜版本目录地基
 
 阶段1代码已保存并可运行：活动指针包含版本与 build ID，目标发布到 `versions/<version>-<buildId>`；旧平铺安装可恢复，ServiceHost 读取活动目录；PostgreSQL 运行时与版本目录分开。两个真实版本目录切换指针、重启服务并回切仍属于 VM 验收证据。
@@ -17,7 +21,7 @@
 | 提交后登记 | Host 写 HKLM ARP；失败保存 marker；同构建同载荷且活动指针匹配时只补登记；ARP 命令指向稳定 Updater | VM 验证真实注册表、失败重试和保留数据卸载 |
 | 客户端交接 | `launch-clients` 写请求；Setup 启动控制中心和托盘后写回执；`done` 验证成功回执，失败写 marker 并完成已提交事务 | VM 验证普通桌面会话、非提权客户端、窗口和托盘进程 |
 
-## 阶段2状态
+## 阶段2历史状态（2026-12-31，非当前验收结论）
 
 **2026-12-31 用户反馈的两处安装阻断均已本地复现并修复；修正版完整包仍待 VM 复测。** 阶段2尚未取得真实完整安装通过证据。
 

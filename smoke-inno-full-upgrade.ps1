@@ -65,7 +65,7 @@ try {
   $innoText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Novora.iss'))
   Assert ($setupText.Contains('if ($clientLaunchPending) {') ) 'client launch finalizer runs after both successful and failed client startup'
   Assert ($setupText.Contains('client-launch-finalized status={0}') ) 'client launch finalizer records the observed startup status'
-  Assert ($windowText -match 'if \(!finished\)\s*\{\s*e\.Cancel = true;\s*WindowState = WindowState\.Minimized;') 'window close is prevented and minimized until terminal worker result'
+  Assert ($windowText -match 'if \(!finished && !options\.ObserveOnly\)\s*\{\s*e\.Cancel = true;\s*WindowState = WindowState\.Minimized;') 'legacy worker-start UI preserves close/minimize behavior; observer can detach'
   & (Join-Path $PSScriptRoot 'smoke-inno-payload-layout.ps1')
   if (-not $?) { throw 'Inno payload layout handoff failed.' }
   Assert ($windowText -match 'ExtractPayloadArchive' -and $windowText -match 'ZipFile.OpenRead') 'historical archive attempts retain their compatibility consumer'

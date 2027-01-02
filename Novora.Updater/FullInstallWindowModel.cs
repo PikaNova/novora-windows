@@ -1,4 +1,4 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 
@@ -198,7 +198,10 @@ public sealed record FullInstallWindowOptions(
     string? AttemptRoot = null,
     string? InstallKind = null,
     string? AttemptId = null,
-    bool Silent = false)
+    bool Silent = false,
+    bool ObserveOnly = false,
+    int? OwnerProcessId = null,
+    long? OwnerStartTicks = null)
 {
     public static FullInstallWindowOptions Parse(string[] args)
     {
@@ -230,7 +233,14 @@ public sealed record FullInstallWindowOptions(
         var installKind = Required("--install-kind");
         var attemptId = values.TryGetValue("--attempt-id", out var suppliedAttempt) && Guid.TryParse(suppliedAttempt, out var parsedAttempt)
             ? parsedAttempt.ToString("D") : Guid.NewGuid().ToString("D");
-        if (values.Keys.Any(key => key is not ("--install-root" or "--data-root" or "--attempt-dir" or "--staging-root" or "--version" or "--install-kind" or "--attempt-id")) ||
+        var observeOnly = values.TryGetValue("--observe-only", out var observeValue) && observeValue == "true";
+        int? ownerId = values.TryGetValue("--owner-pid", out var pidValue) && int.TryParse(pidValue, out var pid) && pid > 0 ? pid : null;
+        long? ownerTicks = values.TryGetValue("--owner-start-ticks", out var ticksValue) && long.TryParse(ticksValue, out var ticks) && ticks > 0 ? ticks : null;
+        if ((values.ContainsKey("--observe-only") && !observeOnly) ||
+            (observeOnly && (ownerId is null || ownerTicks is null || !Guid.TryParse(suppliedAttempt, out _))) ||
+            (!observeOnly && (values.ContainsKey("--owner-pid") || values.ContainsKey("--owner-start-ticks"))))
+            throw new ArgumentException("重连窗口必须指定原事务及后台进程身份。");
+        if (values.Keys.Any(key => key is not ("--observe-only" or "--owner-pid" or "--owner-start-ticks" or "--install-root" or "--data-root" or "--attempt-dir" or "--staging-root" or "--version" or "--install-kind" or "--attempt-id")) ||
             installKind is not ("fresh" or "existing")) throw new ArgumentException("完整安装窗口参数无效。");
 
         var updaterDirectory = Path.Combine(attemptRoot, "updater");
@@ -239,7 +249,7 @@ public sealed record FullInstallWindowOptions(
             Path.Combine(dataRoot, "logs", "maintenance.log"),
             Path.Combine(updaterDirectory, "result.json"),
             Path.Combine(dataRoot, "config", "maintenance-transaction.json"),
-            DateTimeOffset.UtcNow, installRoot, dataRoot, attemptRoot, installKind, attemptId, silent);
+            DateTimeOffset.UtcNow, installRoot, dataRoot, attemptRoot, installKind, attemptId, silent, observeOnly, ownerId, ownerTicks);
     }
 }
 

@@ -26,17 +26,25 @@ public partial class FullInstallWindow : Window
     public FullInstallWindow(FullInstallWindowOptions options)
     {
         this.options = options ?? throw new ArgumentNullException(nameof(options));
-        startedAt = options.StartedAt ?? DateTimeOffset.UtcNow;
+        startedAt = options.ObserveOnly
+            ? LocalInstallHandoff.ReadForFullInstallUi(options).ConfirmedAt
+            : options.StartedAt ?? DateTimeOffset.UtcNow;
         model = new FullInstallWindowModel(options.TargetVersion, options.LogPath);
         InitializeComponent();
         DataContext = model;
+        if (options.ObserveOnly)
+        {
+            CloseButton.Content = "关闭进度窗口";
+            CloseButton.IsEnabled = true;
+            WindowHint.Text = $"关闭窗口不会停止后台安装。可在 {Path.Combine(options.DataRoot!, "Updates")} 中双击本次“安装进度”快捷方式重连。";
+        }
         requestedTheme = Environment.GetEnvironmentVariable("NOVORA_UI_THEME");
         ApplyTheme();
         Loaded += async (_, _) =>
         {
-            ReadProgress();
             timer.Start();
-            await StartWorkerAsync();
+            ReadProgress();
+            if (!options.ObserveOnly) await StartWorkerAsync();
         };
         ContentRendered += (_, _) => NotifySetupWindowReady();
         timer.Tick += (_, _) => ReadProgress();
@@ -64,10 +72,26 @@ public partial class FullInstallWindow : Window
         {
             try
             {
-                var application = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
-                var window = new FullInstallWindow(options);
-                application.Run(window);
-                exitCode = window.ExitCode;
+                // One observer per attempt. Its mutex is independent from the Host's
+                // transaction lock; closing this window never cancels the Host.
+                using var observer = new Mutex(false, "Local\\Novora.FullInstallObserver." + options.AttemptId);
+                bool acquired;
+                try { acquired = observer.WaitOne(0); }
+                catch (AbandonedMutexException) { acquired = true; }
+                if (!acquired)
+                {
+                    MessageBox.Show("本次安装的进度窗口已打开，请从任务栏切换查看。", "Novora", MessageBoxButton.OK, MessageBoxImage.Information);
+                    exitCode = 11;
+                    return;
+                }
+                try
+                {
+                    var application = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+                    var window = new FullInstallWindow(options);
+                    application.Run(window);
+                    exitCode = window.ExitCode;
+                }
+                finally { observer.ReleaseMutex(); }
             }
             catch (Exception error) { failure = error; }
         });
@@ -206,6 +230,14 @@ public partial class FullInstallWindow : Window
         }
         var snapshot = FullInstallProgressReader.Read(options, startedAt);
         model.Apply(snapshot);
+        if (!options.ObserveOnly) return;
+        if (FullInstallObserver.CanFinish(snapshot))
+        {
+            ExitCode = snapshot.IsSuccess ? 0 : snapshot.IsFailure ? 1 : 10;
+            Finish();
+        }
+        else if (!FullInstallObserver.IsOwnerRunning(options.OwnerProcessId!.Value, options.OwnerStartTicks!.Value))
+            Fail("后台安装事务", "后台交接已退出，但尚未确认本次安装终态。请保留恢复材料并查看维护日志。", "可通过原安装包执行恢复。", 1);
     }
 
     private void Finish()
@@ -252,10 +284,16 @@ public partial class FullInstallWindow : Window
 
     protected override void OnClosing(CancelEventArgs e)
     {
-        if (!finished)
+        // Older installers still let this window extract/start the worker.
+        if (!finished && !options.ObserveOnly)
         {
             e.Cancel = true;
             WindowState = WindowState.Minimized;
+        }
+        else
+        {
+            if (!finished) ExitCode = 11; // Detached, never a success receipt.
+            timer.Stop();
         }
         base.OnClosing(e);
     }

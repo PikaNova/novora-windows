@@ -114,7 +114,7 @@ artifacts/windows/
 
 ## 安装与部署流程
 
-Inno 先做新装只读预检和运行库检查，再由 Inno 将唯一一份完整载荷释放到受保护的 `%ProgramData%\Novora\Updates\attempt-*`。新装、覆盖升级、修复和静默模式使用同一释放规则，确保交接前已有 `launch-setup.ps1`、Updater 和完整清单。释放时保持 Inno 进度可见，之后切换到原 Updater 事务进度；静默和修复不依赖可视窗口解包。旧 attempt 的 ZIP 消费逻辑仅保留兼容，新包不生成这种归档。client/server/component 在线更新 ZIP 格式不变。运行库报告需重启时，Setup 在释放载荷前退出，管理员重启后手动重跑同一个包；不注册自动续跑。正常情况下 Setup 在 `ssPostInstall` 校验交接文件后等待 Updater，通过子进程退出码和同 attempt、同版本的成功回执确认结果。交互窗口与 worker 复用 Setup 的提权，使用与载荷分开的本次专用 .NET 解包目录；静默模式不打开 WPF，事务失败时保留恢复材料。
+Inno 先做新装只读预检和运行库检查，再由 Inno 将唯一一份完整载荷释放到受保护的 `%ProgramData%\Novora\Updates\attempt-*`。新装、覆盖升级、修复和静默模式使用同一释放规则，确保交接前已有 `launch-setup.ps1`、Updater 和完整清单。释放时保持 Inno 进度可见，之后切换到原 Updater 事务进度；静默和修复不依赖可视窗口解包。旧 attempt 的 ZIP 消费逻辑仅保留兼容，新包不生成这种归档。client/server/component 在线更新 ZIP 格式不变。运行库报告需重启时，Setup 在释放载荷前退出，管理员重启后手动重跑同一个包；不注册自动续跑。正常情况下 Setup 在 `ssPostInstall` 校验交接文件后启动独立后台交接进程，由后者启动并等待 Host，通过真实退出码和同 attempt、同版本的成功回执确认结果。进度窗口不再拥有 Host 的进程生命周期。交互窗口与 worker 复用 Setup 的提权，使用与载荷分开的本次专用 .NET 解包目录；静默模式不打开 WPF，事务失败时保留恢复材料。
 
 安装准备阶段在 Inno 原生页面显示当前步骤和滚动进度：恢复状态检查、新装预检或旧客户端检查、WebView2 / VC 运行库检测、离线运行库解压与安装、受保护目录准备。未知总量不显示百分比。小型准备脚本排在运行库之前，两个离线运行库与正式载荷使用独立固实压缩块，保留全包压缩而避免提取后置脚本时重复解压大型前序文件。
 
@@ -128,7 +128,15 @@ Inno 先做新装只读预检和运行库检查，再由 Inno 将唯一一份完
 
 提交后登记失败不会回滚已提交程序；同一构建与载荷且活动指针仍匹配时，重跑完整包只补登记。ARP 的卸载命令指向安装根下稳定的 `NovoraUninstall.exe`；新包使用 `Uninstallable=no`，不再生成 Inno 卸载器。稳定入口持锁准备外部执行副本并发布 pending locator，再交给同一个 Coordinator 完成系统入口、受管程序和所选数据的清理。默认保留数据，完整删除须显式选择；中断后从保留的外部 attempt 重试，沿用原选择。旧版同步 Inno 入口只能兼容交接，启动器退出不代表卸载完成，最终结果以外部 `updater/result.json` 为准。具体阶段、待验收差异及复现命令见 [阶段进度](WINDOWS-UPDATE-PHASE-PROGRESS.md) 和 [测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)。
 
-阶段 3 的恢复任务在首次维护阶段之前准备；恢复失败会停止自动重试。当前候选的本地证据、外部卸载重试及 VM 待验矩阵见[阶段 3 验收记录](WINDOWS-UPDATE-PHASE3-ACCEPTANCE-REPORT.md)。正式发布默认通过上述 Actions 生成完整包；用户明确授权的本地候选可使用相同 `build.ps1` 与载荷校验入口生成，并记录应用源码、Windows 源码和更新信任配置。两者均需 Windows VM 验收，本地隔离检查不代替覆盖升级和断电恢复验收。
+阶段 3 的恢复任务在首次维护阶段之前准备；恢复失败会停止自动重试。当前候选的本地证据、外部卸载重试及按日期保留的 VM 验收状态见[阶段 3 验收记录](WINDOWS-UPDATE-PHASE3-ACCEPTANCE-REPORT.md)。正式发布默认通过上述 Actions 生成完整包；用户明确授权的本地候选可使用相同 `build.ps1` 与载荷校验入口生成，并记录应用源码、Windows 源码和更新信任配置。两者均需 Windows VM 验收，本地隔离检查不代替覆盖升级和断电恢复验收。
+
+### 关闭进度窗口与 Setup 等待上限
+
+交互安装可关闭进度窗口，Host 与后台交接继续运行。需要再次查看时，打开 `%ProgramData%\Novora\Updates`，双击 `安装进度-<attemptId>.lnk`；它只读取原事务，不再启动第二个 Host。每个 attempt 同时只显示一个观察窗口。收尾后删除此临时入口；失败结果和原有恢复材料规则不变。
+
+Setup 总等待上限为两小时（区别于窗口首次渲染的 30 秒等待）。超时使用退出码 **11** 和“安装仍在后台进行”完成页，不返回成功回执，不删除 attempt/bundle。后台交接继续校验结果、启动原桌面会话中的客户端并提交启动回执；关闭 Inno 也不会中止这条收尾链。静默和修复模式同样受总等待上限约束，不创建进度窗口。正常的 0／10／失败退出码含义保持不变，旧 `--full-install-ui` 默认启动合同仍兼容；新安装器显式使用 `--observe-only true`，并绑定原 attemptId、后台交接进程 PID 和启动时间。
+
+原候选的 VM 验收已获用户确认通过；本轮只增量检查关闭／重连和后台收尾，不重跑既有矩阵。
 
 ## Windows 诊断包
 

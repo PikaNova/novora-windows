@@ -6,16 +6,29 @@
 
 ## 当前结论
 
-阶段 3 的可信恢复、并发身份和统一卸载已实现并完成本地定向验证；Actions 打包工作流已补齐。Windows VM 已完成本轮服务恢复、HTTP 健康检查和安装交接，但控制中心页面资源定位失败，修复见下节。完整 VM 矩阵仍未验收，因此阶段 3 尚未全部验收。第三项为“统一卸载事务，完成保留数据／完整删除及失败恢复”。2027-01-02 用户明确要求本次改为本地完整打包，不触发 GitHub Actions；此前构建证据保留原时间背景。
+阶段 3 的可信恢复、并发身份和统一卸载已实现；既有候选 VM 验收已经用户确认通过。2027-01-02 继续补齐完整安装观察窗口重连与 Setup 总等待上限，当前新增路径及证据见下节。第三项保持“统一卸载事务，完成保留数据／完整删除及失败恢复”。本轮沿用本地打包，不触发 Actions。
 
-## 2027-01-02 安装反馈、检查编码与初始化进度（本轮本地候选）
+## 2027-01-02 最新状态：既有 VM 验收通过，本轮补齐两项交互缺口
+
+用户已确认“VM 验收都已经通过，正常进入新版”，沿用该结论；下文按日期保留的“待 VM”属于当时记录，不再作为既有候选的发布阻断。本轮不要求重跑整套 VM 矩阵。
+
+- 完整安装改由独立后台交接进程启动并等待 Host，进度窗口用 `--observe-only true` 读取同一 attempt。窗口可关闭，`%ProgramData%\Novora\Updates\安装进度-<attemptId>.lnk` 可重连原事务；后台交接进程 PID 加启动时间防止误认复用 PID；观察持续到客户端启动回执提交完成，不在 Host 返回交接状态时停住。旧版不带观察参数的调用继续保留原先的 worker 启动及关闭前最小化合同。
+- Setup 的总等待上限为两小时；超时返回 **11（后台进行中）**，Inno 显示明确状态且保留 attempt/bundle，不把超时当安装成功。独立交接进程继续等 Host、校验回执、在原桌面会话启动客户端并调用客户端回执 finalizer。该收尾不依赖窗口保持打开。
+- 10 项 C# 观察器检查通过；真实 PS5.1 交接／快捷方式集成验证覆盖窗口退出、同 attempt 重连且仅一个 Host、无窗口客户端收尾，以及实际退出 Setup/watchdog 后的继续收尾。总等待用缩短的测试期限验证，不空等两小时；原窗口就绪及无控制台检查、原静默／修复交接检查通过。证据在 `artifacts/windows-local-observer-timeout-20270102/`。
+- **本轮最终本地包（r2）**：`G:/Documents/Codex/Novora-Develop/Novora-windows-develop/releases/2.8.5-local-observer-timeout-20270102-r2/Novora-Setup-2.8.5.exe`，**634,048,921 bytes（604.68 MiB）**，buildId `b2abe69c2167`。标准 `build.ps1`、Inno 完整编译（241.031 秒）与完整载荷合同校验通过；Windows 基线为 `b9887c2` 加当前工作树修改，公开应用固定 `d516bbb29d38a15e25733a91faa96a18ca109775`。更新公钥配置与原候选一致且已入载荷；`fullInstallPayloadSignature=not-configured`、`setupAuthenticode=NotSigned`。未触发 Actions、未发布 Release/tag；本轮源码提交与推送记录见 main 历史及工作区更新记录。
+- 最终定向证据：`observer-fixtures-final.log`（10 项）、`observer-handoff-normal-final.log`、`observer-handoff-close-final.log`、`continuation-smoke-final.log`（缩短时限验证超时），以及 `payload-validation.log`、`final-verification.log`、`release-status.json`。关闭／重连使用真实生产交接脚本和真实独立进程，Updater／桌面客户端为隔离适配器；940 与 680 宽度的 WPF 离屏渲染已检查，未显示或操作用户桌面窗口。
+- **新增路径的 VM 增量确认**：关闭进度窗口后从快捷方式重连；确认同一次事务仍在继续并可正常进入新版。旧矩阵通过结论不撤销。两小时超时、Setup 退出后的存活和收尾由隔离定向检查覆盖；交接状态不会终止观察，最终回执到达后才显示完成。
+- 历史版本／保护备份的自动保留数量仍与原计划有差异；本轮不引入自动删除，保留策略范围例外尚未由用户确认。签名按用户要求排除在本轮完成条件之外。
+
+
+## 2027-01-02 安装反馈、检查编码与初始化进度（此前候选，VM 已确认通过）
 
 - Inno 准备页显示运行库检测、解压、安装和受保护目录准备的真实步骤及滚动进度；小脚本前置，运行库与完整载荷分固实压缩块。Updater 首次渲染并回报本次事件后才隐藏 Inno；30 秒未就绪或提前退出则保持 Inno。安装、修复与回滚的后台 PowerShell 从创建时禁止控制台，保留正常 UAC、事务窗口、日志和退出码。
 - 修复检查脚本 stderr 未显式使用 UTF-8 的问题。通过真实 Windows PowerShell 5.1 子进程执行临时脚本，中文进度与 stdout JSON 同时正确解码，不执行真实系统检查或安装。
 - 在 Web 页面中显示连续任务进度，避开原生 WPF 浮层与 WebView2 的显示层冲突。有总量时显示真实比例（修复整数除法），无总量时滚动，切换阶段清除过期百分比；等待秒数持续更新。任务区在滚动时保持可见，覆盖确认初始化、授权等待、脚本步骤、健康验证／安装提交和最终状态刷新。失败不再误报初始化完成，保留错误并允许重试。
 - 本轮控制中心 **41 项检查通过**；Release 编译通过；生产 Web 资源的无头 Edge 页面检查覆盖中文环境检查、两类进度、忙碌时按钮禁用、最终刷新、失败重试和成功完成，1366×768 与 1000×680 已截图检查，未操作用户桌面。网页检查使用模拟宿主状态，不等同于 VM 中真实服务初始化。
 - Inno 小载荷编译、六路径载荷库存与 pre-worker 交接、原交接 smoke、就绪信号／超时／提前退出及无控制台子进程检查通过。证据目录：`artifacts/windows-local-setup-feedback-20270102/`，包括 `window-ready-smoke.log`、`payload-layout-smoke.log`、`install-handoff-smoke.log`、`controlcenter-tests.log`、`controlcenter-web-build.log`、`ui-check.log` 与 `ui-*.png`。
-- 标准 `build.ps1` 与 Inno 完整编译通过，最终包 **634,047,535 bytes（604.67 MiB）**，buildId `d15f6aa2e889`。产物：`G:/Documents/Codex/Novora-Develop/Novora-windows-develop/releases/2.8.5-local-setup-feedback-20270102/Novora-Setup-2.8.5.exe`。固定公开应用 `d516bbb29d38a15e25733a91faa96a18ca109775`；Windows 基线 `d7dfd8b` 加本轮工作树修复。完整载荷合同与清单验证通过；stage 页面资源与实际检查的生产资源一致，包含任务条及固定显示样式。更新公钥、仓库与作者端地址匹配原配置，公钥已入清单且不含私钥。`onlineUpdateTrust=configured`、`fullInstallPayloadSignature=not-configured`、`setupAuthenticode=NotSigned`。不触发 Actions，不创建 Release/tag。本轮新包的 VM 安装窗口连续性、中文检查和真实初始化仍待用户复测。
+- 标准 `build.ps1` 与 Inno 完整编译通过，最终包 **634,047,535 bytes（604.67 MiB）**，buildId `d15f6aa2e889`。产物：`G:/Documents/Codex/Novora-Develop/Novora-windows-develop/releases/2.8.5-local-setup-feedback-20270102/Novora-Setup-2.8.5.exe`。固定公开应用 `d516bbb29d38a15e25733a91faa96a18ca109775`；Windows 基线 `d7dfd8b` 加本轮工作树修复。完整载荷合同与清单验证通过；stage 页面资源与实际检查的生产资源一致，包含任务条及固定显示样式。更新公钥、仓库与作者端地址匹配原配置，公钥已入清单且不含私钥。`onlineUpdateTrust=configured`、`fullInstallPayloadSignature=not-configured`、`setupAuthenticode=NotSigned`。不触发 Actions，不创建 Release/tag。该候选后续已获用户确认 VM 验收通过；新增交互范围见当前结论。
 
 ## 2027-01-02 控制中心页面资源定位修复（本地候选）
 
@@ -26,7 +39,7 @@ VM 的 Inno 日志确认 `desktop/Web/index.html` 已释放；恢复日志确认
 - 本次本地完整包沿用公开应用 `PikaNova/Novora@d516bbb29d38a15e25733a91faa96a18ca109775`（2.8.5），Windows 源码包含当前 main 与本节修复。使用独立干净应用工作树，不混入较新主应用工作树的未发布改动。
 - 本地 `build.ps1` 完整执行及 Inno 编译成功，Windows 修复源码提交 `d101035`，buildId `f71f565874b6`。安装 EXE **634,036,925 bytes（604.66 MiB）**；产物：`G:/Documents/Codex/Novora-Develop/Novora-windows-develop/releases/2.8.5-local-webroot-20270102/Novora-Setup-2.8.5.exe`。无 GitHub Actions 构建或 Release/tag 发布。
 - `validate-installer-payload.ps1` 通过：稳定入口库存、完整应用载荷完整性及 buildId 与部署消费者一致。额外检查确认 `desktop/Web/index.html` 及其本地引用资源齐全，`updater/trust.json` 已入清单；该公钥、仓库和作者端地址与上一候选一致，公钥配置不含私钥。
-- `onlineUpdateTrust=configured`、`updateTrustMatchesPreviousCandidate=true`、`fullInstallPayloadSignature=not-configured`、`setupAuthenticode=NotSigned`。这是本地未签名 VM 候选；用户应关闭旧控制中心/托盘后在原 VM 覆盖升级，不需重装 WebView2 或重置数据库。原 VM 新包安装与页面复测仍待用户执行。
+- `onlineUpdateTrust=configured`、`updateTrustMatchesPreviousCandidate=true`、`fullInstallPayloadSignature=not-configured`、`setupAuthenticode=NotSigned`。这是本地未签名 VM 候选；用户应关闭旧控制中心/托盘后在原 VM 覆盖升级，不需重装 WebView2 或重置数据库。该候选后续已获用户确认 VM 验收通过。
 - 保留固定公开 2.8.5 的依赖；构建期间生产依赖审计报告 4 项（1 moderate、3 high），本轮未改动主应用依赖。Inno 既有 per-user area 与 FileCopy 重命名提示仍在，均未阻止编译。
 - 本地证据：`artifacts/client-webroot-tests.log`、`artifacts/client-webroot-build.log`、`artifacts/windows-local-webroot-20270102/build.log`、`payload-validation.log`、`release-status.json` 与 JSON/Markdown 体积报告（均在同一输出目录）。
 
@@ -120,11 +133,11 @@ Tests 构建存在原有 `OperationProgressFixtures.cs:45` 的 CS8604 警告；�
 - `C:/Users/Administrator/AppData/Local/Temp/novora-inno-final.log`：Inno full-upgrade 隔离 smoke。
 - `artifacts/phase3-update-tests.log`：现有更新测试 353 项通过。
 
-## 目标 Windows VM 验收：尚未执行
+## 历史 VM 矩阵（反馈前记录；既有候选现已获用户确认通过）
 
-用户此前反馈的更新主流程通过仍属既有证据；本次修改后的候选包需验证下列受影响链路。每项保留 candidate 标识、journal、progress/result、恢复日志和相关服务/ARP 证据。
+下表保留反馈前的记录状态。2027-01-02 用户已确认 VM 验收通过并正常进入新版，当前结论以上方最新状态为准；不据旧表重新要求整套验收。新增观察窗口与总等待行为单列增量检查。
 
-| 原计划场景 | 验收重点 | 本次状态 |
+| 原计划场景 | 验收重点 | 反馈前状态（历史） |
 | --- | --- | --- |
 | 全新安装 | 无旧版备份、版本目录、SCM 路径、初始化后提交 | 未实测 |
 | 正常覆盖更新 | 备份→部署→激活→健康→登记，数据保留 | 未实测 |
@@ -146,4 +159,4 @@ Tests 构建存在原有 `OperationProgressFixtures.cs:45` 的 CS8604 警告；�
 
 ## 当前运行边界
 
-执行通道不是提升管理员，未进行真实 Task Scheduler 注册、SCM/ARP/UAC 操作，也未操作本机 PostgreSQL 或真实安装。2027-01-01 的完整包证据来自 Actions；2027-01-02 已按用户授权执行本地完整 `build.ps1` 与 ISCC，包身份和校验见对应候选小节。未在本机安装完整包。VM 实测仍是发布验收依赖。
+执行通道不是提升管理员，未进行真实 Task Scheduler 注册、SCM/ARP/UAC 操作，也未操作本机 PostgreSQL 或真实安装。2027-01-01 的完整包证据来自 Actions；2027-01-02 已按用户授权执行本地完整 `build.ps1` 与 ISCC，包身份和校验见对应候选小节。未在本机安装完整包。既有候选的 VM 实测以用户最新确认通过为准；本轮新增交互仅做增量确认。

@@ -118,7 +118,7 @@ jobs:
         run: |
           dotnet run --project Novora.Update.Tests -c Release
           if ($LASTEXITCODE -ne 0) { throw 'Update engine checks failed.' }
-          foreach ($scope in @('--maintenance-recovery', '--uninstall', '--client-layout')) {
+          foreach ($scope in @('--maintenance-recovery', '--uninstall', '--client-layout', '--full-install-observer')) {
             dotnet run --project Novora.Update.Tests -c Release --no-build -- $scope
             if ($LASTEXITCODE -ne 0) { throw "Transaction checks failed: $scope" }
           }
@@ -129,6 +129,12 @@ jobs:
           ./smoke-installer-packaging.ps1
           ./smoke-inno-full-upgrade.ps1
           ./smoke-setup-window-ready.ps1
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./smoke-setup-continuation.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Setup continuation checks failed.' }
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./smoke-setup-observer-handoff.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Setup observer handoff checks failed.' }
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./smoke-setup-observer-handoff.ps1 -CloseSetup
+          if ($LASTEXITCODE -ne 0) { throw 'Detached Setup handoff checks failed.' }
 
       - name: Build test installer with optional signing
         shell: pwsh

@@ -160,8 +160,9 @@
         </Grid>
 
         <Grid Grid.Row="3" Margin="0,18,0,0">
-            <TextBlock Text="安装期间可以最小化，事务完成后再关闭此窗口。" Style="{DynamicResource BodyText}" VerticalAlignment="Center" />
-            <Button x:Name="CloseButton" Content="关闭" Style="{DynamicResource PrimaryButton}" Width="104"
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+            <TextBlock Margin="0,0,16,0" x:Name="WindowHint" Text="安装期间可以最小化，事务完成后再关闭此窗口。" Style="{DynamicResource BodyText}" VerticalAlignment="Center" />
+            <Button x:Name="CloseButton" Content="关闭" Style="{DynamicResource PrimaryButton}" Width="140" Grid.Column="1"
                     HorizontalAlignment="Right" IsEnabled="False" Click="Close_Click" />
         </Grid>
     </Grid>

@@ -104,8 +104,8 @@ try {
         }
         . ([scriptblock]::Create($preWorker -join "`n"))
         $record = Get-Content -LiteralPath (Join-Path ($attempt + '-bundle') 'install-handoff.json') -Raw | ConvertFrom-Json
-        $expectedMode = if ($Mode -eq 'Repair') { '--offline-repair' } elseif ($isSilent) { '--offline-full-install' } else { '--full-install-ui' }
-        Assert-Layout ($arguments[0] -eq $expectedMode -and $arguments -contains $record.attemptId) 'Worker mode/attempt handoff mismatch.'
+        $expectedMode = if ($Mode -eq 'Repair') { '--offline-repair' } else { '--offline-full-install' }
+        Assert-Layout ($arguments[0] -eq $expectedMode -and $arguments -contains $record.attemptId) 'Coordinator must launch the Host directly with the original attempt identity.'
         Assert-Layout ($record.operation -eq $(if ($Mode -eq 'Repair') { 'repair' } else { 'full-install' }) -and $record.silent -eq $isSilent) 'Confirmation mode/operation mismatch.'
         Assert-Layout ($record.manifestSha256 -ieq $ExpectedManifestSha256 -and [IO.File]::Exists($updater)) 'Manifest/updater unavailable at handoff.'
       }

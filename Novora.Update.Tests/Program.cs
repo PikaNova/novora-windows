@@ -21,6 +21,12 @@ static async Task Reject(Func<Task> action, string name)
 }
 static Task Sync(Action action) { action(); return Task.CompletedTask; }
 
+if (args is ["--full-install-observer"])
+{
+    FullInstallObserverFixtures.Run();
+    return;
+}
+
 if (args is ["--client-layout"])
 {
     await ClientLayoutFixtures.RunAsync();

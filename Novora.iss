@@ -1,4 +1,4 @@
-#define AppName "Novora School Server"
+﻿#define AppName "Novora School Server"
 #define AppId "4B9F8E0C-7A58-4F2D-BF62-4E9E7F5E8C12"
 #ifndef AppVersion
   #error build.ps1 must pass /DAppVersion with the external Novora source package.json version
@@ -463,7 +463,8 @@ begin
       Result := 1;
     end;
   finally
-    if (Result = 0) or (Result = 10) then FinishSetupStep('succeeded')
+    if Result = 11 then FinishSetupStep('background')
+    else if (Result = 0) or (Result = 10) then FinishSetupStep('succeeded')
     else FinishSetupStep('failed');
     HideSetupProgress;
     if not WizardSilent then begin WizardForm.Show; WizardForm.BringToFront; end;
@@ -488,6 +489,13 @@ begin
     if RepairMode then
       WizardForm.StatusLabel.Caption := '正在修复受管程序文件与服务注册（保留数据）...';
     FullInstallExitCode := RunInstallation;
+    if FullInstallExitCode = 11 then begin
+      Log('Novora Setup wait timed out; continuation owns the Host and finalization; attempt retained.');
+      WizardForm.FinishedHeadingLabel.Caption := 'Novora 安装仍在后台进行';
+      WizardForm.FinishedLabel.Caption := '安装尚未确认完成。可关闭此安装器，后台事务会继续。请在 ' +
+        ExpandConstant('{commonappdata}\Novora\Updates') + ' 双击本次“安装进度”快捷方式查看；暂存和恢复材料已保留。';
+      exit;
+    end;
     if FullInstallExitCode = 10 then begin
       Log('Novora application files deployed; initialization and application commit are pending.');
       WizardForm.FinishedHeadingLabel.Caption := 'Novora 已部署，等待初始化';
