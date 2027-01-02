@@ -19,7 +19,7 @@
 
 用户已确认“VM 验收都已经通过，正常进入新版”，沿用该结论；下文按日期保留的“待 VM”属于当时记录，不再作为既有候选的发布阻断。本轮不要求重跑整套 VM 矩阵。
 
-- 完整安装改由独立后台交接进程启动并等待 Host，进度窗口用 `--observe-only true` 读取同一 attempt。窗口可关闭，`%ProgramData%\Novora\Updates\install-progress-<attemptId>.lnk` 可重连原事务；后台交接进程 PID 加启动时间防止误认复用 PID；观察持续到客户端启动回执提交完成，不在 Host 返回交接状态时停住。旧版不带观察参数的调用继续保留原先的 worker 启动及关闭前最小化合同。
+- 完整安装改由独立后台交接进程启动并等待 Host，进度窗口用 `--observe-only true` 读取同一 attempt。窗口可关闭，`%ProgramData%\Novora\Updates\安装进度-<attemptId>.lnk` 可重连原事务；后台交接进程 PID 加启动时间防止误认复用 PID；观察持续到客户端启动回执提交完成，不在 Host 返回交接状态时停住。旧版不带观察参数的调用继续保留原先的 worker 启动及关闭前最小化合同。
 - Setup 的总等待上限为两小时；超时返回 **11（后台进行中）**，Inno 显示明确状态且保留 attempt/bundle，不把超时当安装成功。独立交接进程继续等 Host、校验回执、在原桌面会话启动客户端并调用客户端回执 finalizer。该收尾不依赖窗口保持打开。
 - 10 项 C# 观察器检查通过；真实 PS5.1 交接／快捷方式集成验证覆盖窗口退出、同 attempt 重连且仅一个 Host、无窗口客户端收尾，以及实际退出 Setup/watchdog 后的继续收尾。总等待用缩短的测试期限验证，不空等两小时；原窗口就绪及无控制台检查、原静默／修复交接检查通过。证据在 `artifacts/windows-local-observer-timeout-20270102/`。
 - **本轮最终本地包（r2）**：`G:/Documents/Codex/Novora-Develop/Novora-windows-develop/releases/2.8.5-local-observer-timeout-20270102-r2/Novora-Setup-2.8.5.exe`，**634,048,921 bytes（604.68 MiB）**，buildId `b2abe69c2167`。标准 `build.ps1`、Inno 完整编译（241.031 秒）与完整载荷合同校验通过；Windows 基线为 `b9887c2` 加当前工作树修改，公开应用固定 `d516bbb29d38a15e25733a91faa96a18ca109775`。更新公钥配置与原候选一致且已入载荷；`fullInstallPayloadSignature=not-configured`、`setupAuthenticode=NotSigned`。未触发 Actions、未发布 Release/tag；本轮源码提交与推送记录见 main 历史及工作区更新记录。
