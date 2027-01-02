@@ -2,7 +2,10 @@
 # Real launcher/coordinator, fake updater and desktop adapter. No visible UI,
 # SCM, database, ARP, scheduled tasks or real installation paths are touched.
 [CmdletBinding()]
-param([switch]$CloseSetup)
+param(
+  [switch]$CloseSetup,
+  [ValidateRange(0, 25000)][int]$InitialObserverDelayMilliseconds = 0
+)
 $ErrorActionPreference = 'Stop'
 function Assert([bool]$Condition, [string]$Message) {
   if (-not $Condition) { throw $Message }
@@ -29,6 +32,7 @@ public static class FakeObservedInstaller {
       int ownerId; long ownerTicks;
       if(!Int32.TryParse(Arg(a,"--owner-pid"),out ownerId) || !Int64.TryParse(Arg(a,"--owner-start-ticks"),out ownerTicks)) return 10;
       using(var owner=System.Diagnostics.Process.GetProcessById(ownerId)) { if(owner.HasExited || owner.StartTime.ToUniversalTime().Ticks!=ownerTicks) return 12; }
+      if (Directory.GetFiles(root,"observer-*.fixture").Length==0) Thread.Sleep(__INITIAL_OBSERVER_DELAY__);
       File.WriteAllText(Path.Combine(root,"observer-"+Guid.NewGuid().ToString("N")+".fixture"),id);
       string name=Environment.GetEnvironmentVariable("NOVORA_SETUP_WINDOW_READY_EVENT");
       if (!String.IsNullOrEmpty(name)) { using(var ready=EventWaitHandle.OpenExisting(name)) ready.Set(); }
@@ -36,7 +40,8 @@ public static class FakeObservedInstaller {
     }
     if (a[0]=="--offline-full-install") {
       File.AppendAllText(Path.Combine(root,"worker-launches.fixture"), id+"\n");
-      for(int n=0;!File.Exists(Path.Combine(root,"release-worker.fixture"));n++) { if(n>300) return 8; Thread.Sleep(50); }
+      // Only the test releases the Host. A cold observer must not race a second timeout.
+      while(!File.Exists(Path.Combine(root,"release-worker.fixture"))) Thread.Sleep(50);
       File.Copy(Path.Combine(root+"-bundle","install-handoff.json"),Path.Combine(root,@"updater\client-launch-request.json"));
     } else if (a[0]!="--finalize-client-launch") return 7;
     bool final=a[0]=="--finalize-client-launch";
@@ -46,11 +51,15 @@ public static class FakeObservedInstaller {
   }
 }
 '@
+$code = $code.Replace('__INITIAL_OBSERVER_DELAY__', [string]$InitialObserverDelayMilliseconds)
 Add-Type -TypeDefinition $code -OutputAssembly $updater -OutputType WindowsApplication
 $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'launch-setup.ps1'))
 $ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$null, [ref]$null)
 $desktop = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-PostInstallClients' }, $true)
 $source = $source.Replace($desktop.Extent.Text, 'function Start-PostInstallClients { return [ordered]@{ clientLaunchStatus="succeeded"; clientLaunchTarget="control-center-and-tray"; centerWindowObserved=$true; trayProcessObserved=$true } }')
+# Failure paths must remain headless too; retain the real error in the trace/stderr.
+$showError = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Show-InstallError' }, $true)
+$source = $source.Replace($showError.Extent.Text, 'function Show-InstallError([string]$Message) { Write-InstallTrace ("event=fixture-install-error phase={0} error={1}" -f $script:InstallPhase,$Message); [Console]::Error.WriteLine($Message) }')
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   # Same established non-elevated owner adapter as smoke-install-handoff.ps1.
@@ -73,16 +82,19 @@ $start.Arguments = ($arguments | ForEach-Object { Quote-WindowsArgument $_ }) -j
 $start.UseShellExecute = $false; $start.CreateNoWindow = $true
 $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
 $launcherProcess = [Diagnostics.Process]::Start($start)
+$stdoutTask = $launcherProcess.StandardOutput.ReadToEndAsync()
+$stderrTask = $launcherProcess.StandardError.ReadToEndAsync()
 $reopened = $null
 try {
   $clock = [Diagnostics.Stopwatch]::StartNew()
   do {
     $links = @(Get-ChildItem (Join-Path $data 'Updates') -Filter '*.lnk')
     $firstObservers = @(Get-ChildItem $attempt -Filter 'observer-*.fixture')
-    if ($links.Count -and $firstObservers.Count) { break }
+    $workerStarted = Test-Path -LiteralPath (Join-Path $attempt 'worker-launches.fixture')
+    if ($links.Count -and $firstObservers.Count -and $workerStarted) { break }
     Start-Sleep -Milliseconds 50
-  } while (-not $launcherProcess.HasExited -and $clock.ElapsedMilliseconds -lt 15000)
-  Assert ($links.Count -eq 1 -and $firstObservers.Count -eq 1 -and -not $launcherProcess.HasExited) 'closing the first observer leaves the real launcher waiting on the live Host'
+  } while (-not $launcherProcess.HasExited -and $clock.ElapsedMilliseconds -lt 60000)
+  Assert ($links.Count -eq 1 -and $firstObservers.Count -eq 1 -and $workerStarted -and -not $launcherProcess.HasExited -and -not (Test-Path -LiteralPath (Join-Path $updaterDir 'result.json'))) 'closing the first observer leaves the real launcher waiting on the live Host'
   $shell = New-Object -ComObject WScript.Shell
   $link = $shell.CreateShortcut($links[0].FullName)
   Assert ($link.TargetPath -ieq $updater -and $link.Arguments.Contains('--observe-only') -and $link.Arguments.Contains('--attempt-id')) 'real reconnect shortcut targets the original updater and observer-only invocation'
@@ -102,8 +114,6 @@ try {
   }
   [IO.File]::WriteAllText((Join-Path $attempt 'release-worker.fixture'), '')
   Assert ($launcherProcess.WaitForExit(15000)) 'detached installation finishes without any observer window'
-  $stdout = $launcherProcess.StandardOutput.ReadToEnd(); $stderr = $launcherProcess.StandardError.ReadToEnd()
-  if ($stdout) { Write-Output $stdout }; if ($stderr) { Write-Output $stderr }
   if ($CloseSetup) {
     $clock.Restart()
     while (((-not (Test-Path (Join-Path $attempt 'finalized.fixture'))) -or (Test-Path -LiteralPath $links[0].FullName)) -and $clock.ElapsedMilliseconds -lt 15000) { Start-Sleep -Milliseconds 50 }
@@ -113,9 +123,19 @@ try {
   Assert ($result.ok -and $result.attemptId -eq $workers[0] -and $result.status -eq 'succeeded') 'final result identity belongs to the original attempt'
   Assert (-not (Test-Path -LiteralPath $links[0].FullName)) 'completed handoff removes the temporary reconnect shortcut'
   Write-Output 'SETUP OBSERVER HANDOFF SMOKE PASS (real launcher; isolated updater/desktop adapters)'
+} catch {
+  Write-Output ("Observer startup state: elapsedMs={0}; links={1}; observers={2}; workerStarted={3}; launcherExited={4}; initialObserverDelayMs={5}" -f $clock.ElapsedMilliseconds,$links.Count,$firstObservers.Count,$workerStarted,$launcherProcess.HasExited,$InitialObserverDelayMilliseconds)
+  if ($launcherProcess.HasExited) { Write-Output ("Launcher exit code: {0}" -f $launcherProcess.ExitCode) }
+  throw
 } finally {
   [IO.File]::WriteAllText((Join-Path $attempt 'release-worker.fixture'), '')
   if (-not $launcherProcess.HasExited) { [void]$launcherProcess.WaitForExit(20000) }
+  foreach ($task in @($stdoutTask, $stderrTask)) {
+    if ($task.Wait(5000)) { if ($task.Result) { Write-Output $task.Result } }
+    else { Write-Output 'Launcher output is still owned by a live continuation.' }
+  }
+  $trace = Join-Path $data 'logs\installer-handoff.log'
+  if (Test-Path -LiteralPath $trace) { Get-Content -LiteralPath $trace -Encoding UTF8 }
   $launcherProcess.Dispose(); if ($reopened) { $reopened.Dispose() }
   Write-Output "Retained isolated fixtures: $root"
 }

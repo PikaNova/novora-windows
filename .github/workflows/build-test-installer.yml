@@ -131,7 +131,7 @@ jobs:
           ./smoke-setup-window-ready.ps1
           & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./smoke-setup-continuation.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Setup continuation checks failed.' }
-          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./smoke-setup-observer-handoff.ps1
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./smoke-setup-observer-handoff.ps1 -InitialObserverDelayMilliseconds 16000
           if ($LASTEXITCODE -ne 0) { throw 'Setup observer handoff checks failed.' }
           & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./smoke-setup-observer-handoff.ps1 -CloseSetup
           if ($LASTEXITCODE -ne 0) { throw 'Detached Setup handoff checks failed.' }
