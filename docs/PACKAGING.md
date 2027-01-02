@@ -48,13 +48,16 @@ $env:NOVORA_SOURCE_ROOT = 'G:/Documents/Codex/Novora-Develop/Novora-development/
 
 ### GitHub 测试包
 
-在 [Windows 仓库 Actions](https://github.com/PikaNova/novora-windows/actions/workflows/build-test-installer.yml) 手动运行 **Build Windows test installer**。工作流分支选包含本轮 Windows 改动的远端分支；先在 `source_repository` 选择公开的 `PikaNova/Novora` 或私有的 `PikaNova/Novora-future`，再在 `source_ref` 填对应的业务源码分支、标签或提交。下载安装 artifact（仅含 EXE）；另行保留同次构建的 diagnostics artifact，其中 `build-info.json` 对应源码提交。选择私有 `Novora-future` 时需要隐藏的只读源码凭据 `NOVORA_SOURCE_TOKEN`。`windows-release` environment 中的在线更新签名密钥 `NOVORA_UPDATE_SIGNING_KEY_PEM` 可选；有密钥时 runner 仅派生公钥并注入 `updater/trust.json`，私钥不写入 payload 或 artifact。未配置密钥时继续生成禁用在线更新的 unsigned candidate；已配置但格式错误时构建失败。测试工作流不使用完整安装载荷签名私钥、不创建 Release；产物仅供隔离 VM 测试。
+在 [Windows 仓库 Actions](https://github.com/PikaNova/novora-windows/actions/workflows/build-test-installer.yml) 手动运行 **Build Windows test installer**。工作流分支选包含本轮 Windows 改动的远端分支；先在 `source_repository` 选择公开的 `PikaNova/Novora` 或私有的 `PikaNova/Novora-future`，再在 `source_ref` 填对应的业务源码分支、标签或提交。下载安装 artifact（仅含 EXE）；另行保留同次构建的 diagnostics artifact，其中 `build-info.json` 对应源码提交。选择私有 `Novora-future` 时需要隐藏的只读源码凭据 `NOVORA_SOURCE_TOKEN`。Actions Secret `NOVORA_UPDATE_SIGNING_KEY_PEM` 可选（仓库级或 `windows-release` 环境级）；有密钥时 runner 派生公钥并注入 `updater/trust.json`，私钥不写入 payload 或 artifact。未配置密钥时继续生成禁用在线更新的 unsigned candidate；已配置但格式错误时构建失败。测试工作流不使用完整安装载荷签名私钥、不创建 Release；产物仅供隔离 VM 测试。
 
 ### GitHub 正式安装包候选构建
 
 在 Windows 仓库 Actions 中手动运行 **Build Windows release installer**，`source_ref` 填公开仓库 `PikaNova/Novora` 的稳定分支、标签或提交。该流程只从公开仓库取业务源码，不使用本地 `Novora-future` checkout。默认 `include_update_assets=true`：同一次完整构建生成 Setup 和全部分发资产，分别上传完整分发、单独安装包、构建诊断三个 artifact，保留 30 天。安装 artifact 仍仅含 EXE，方便学校直接取包；完整分发 artifact 含下节列出的全部更新资产。诊断 artifact 含 build-info、清单/可选签名、公钥信任材料、release-status 和体积报告；不含私钥、stage 副本或第二份完整安装载荷 ZIP。
 
-完整分发需要 `windows-release` environment 中的 `NOVORA_UPDATE_SIGNING_KEY_PEM`。它用于更新包验签，不是正在申请的 Windows 代码签名证书；缺失时明确失败，不上传假签名或缺件套件。只需隔离 VM 安装候选时，显式选 `include_update_assets=false`，仍保留未配置更新密钥也能构建的原用法。`NOVORA_FULL_INSTALL_SIGNING_KEY_PEM` 继续可选；Setup Authenticode 未配置也不阻断构建。该流程不创建公开 Release 或启用作者端推荐。
+完整分发需要 Actions Secret `NOVORA_UPDATE_SIGNING_KEY_PEM`（仓库级或 `windows-release` 环境级；同名时环境级优先）。它用于更新包签名，不是正在申请的 Windows 代码签名证书；缺失时明确失败，不上传假签名或缺件套件。只需隔离 VM 安装候选时，显式选 `include_update_assets=false`，仍保留未配置更新密钥也能构建的原用法。`NOVORA_FULL_INSTALL_SIGNING_KEY_PEM` 继续可选；Setup Authenticode 未配置也不阻断构建。该流程不创建公开 Release 或启用作者端推荐。
+
+更新密钥预检在安装器编译前执行：支持 `PRIVATE KEY`（PKCS#8）、`RSA PRIVATE KEY`（PKCS#1）及字面量 `\n` 换行；同时提供公私钥时选择唯一私钥，不再截取第一个 PEM 块。多个私钥会被拒绝，完整分发仅有公钥也会明确失败。私钥通过临时数据签名和公钥验签后才写入 runner 临时文件，日志不输出密钥正文；仅安装候选仍允许公钥或不配置密钥。直接调用 `build-distribution.ps1` 也会在复制 Setup、压缩业务包前检查实际签名能力。
+
 正式签名构建只在可信发行环境进行。载荷签名覆盖产品、版本、应用 build ID 和完整文件清单；它不等于 Setup EXE 的 Authenticode 签名。状态文件分别记录更新公钥信任、完整安装载荷签名和 Setup Authenticode，不能把“全部更新资产已签名”当成 EXE 已有发布者证书；测试 workflow 当前不使用完整安装载荷签名私钥。
 
 ### 完整分发产物

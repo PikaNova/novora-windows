@@ -105,7 +105,7 @@ stage 的 `package.json` 必须已经是目标版本；目标必须高于最低�
 
 将前三项作为同一个 GitHub 稳定 Release 的资产，标签固定为 `v<version>`；有 `setup` 时一并发布对应完整包。构建命令不会上传或发布。客户端不接受跨仓库、HTTP、非默认端口或带用户信息/查询/片段的资产地址。GitHub 网络不可用时使用 `.nvu` 导入。
 
-`.github/workflows/windows-app-update.yml` 提供手动构建流水线，指定已有版本标签和最低源版本，经过独立 PostgreSQL 集成和源码全量验证后，复用正式安装包工作流生成同源的完整分发套件，不再只上传 server 包。完整资产和发布步骤见 [PACKAGING.md](docs/PACKAGING.md#完整分发产物)。它不创建或修改 GitHub Release。需在 `windows-release` 环境配置 `NOVORA_UPDATE_SIGNING_KEY_PEM`；发行方按自己的审批要求设置环境保护规则。生产公钥从该私钥派生并注入同次完整安装包，打包阶段再次检查匹配。没有 Authenticode 证书不阻断更新包签名。
+`.github/workflows/windows-app-update.yml` 提供手动构建流水线，指定已有版本标签和最低源版本，经过独立 PostgreSQL 集成和源码全量验证后，复用正式安装包工作流生成同源的完整分发套件，不再只上传 server 包。完整资产和发布步骤见 [PACKAGING.md](docs/PACKAGING.md#完整分发产物)。它不创建或修改 GitHub Release。需配置仓库级或 `windows-release` 环境级 Actions Secret `NOVORA_UPDATE_SIGNING_KEY_PEM`；发行方按自己的审批要求设置环境保护规则。生产公钥从该私钥派生并注入同次完整安装包，打包阶段再次检查匹配。没有 Authenticode 证书不阻断更新包签名。
 
 ## 作者端推荐与 GitHub 兜底
 

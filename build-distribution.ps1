@@ -79,6 +79,13 @@ try {
       -not [Linq.Enumerable]::SequenceEqual[byte]($rsa.ExportSubjectPublicKeyInfo(), $verifier.ExportSubjectPublicKeyInfo())) {
     throw 'Update signing key does not match the verification public key embedded in this installer.'
   }
+  # Fail before copying Setup or compressing payloads, including for direct script callers.
+  $probe = $utf8.GetBytes('Novora distribution signing preflight')
+  try { $probeSignature = $rsa.SignData($probe, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1) }
+  catch { throw 'Distribution signing requires a usable RSA private key, not only its public key.' }
+  if (-not $verifier.VerifyData($probe, $probeSignature, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)) {
+    throw 'Distribution signing preflight verification failed.'
+  }
   New-Item -ItemType Directory -Path $outputRoot, $work -Force | Out-Null
   Copy-Item -LiteralPath $setup -Destination $outputRoot
   Copy-Item -LiteralPath $notes -Destination (Join-Path $outputRoot 'release-notes.md')

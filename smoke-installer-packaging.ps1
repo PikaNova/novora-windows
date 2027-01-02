@@ -120,17 +120,34 @@ try {
 
   # Named parameter binding is executed, not inferred from matching workflow text.
   $stub = Join-Path $fixture 'build.ps1'
-  $stubCode = @('[CmdletBinding()]', 'param([string]$SourceRoot, [string]$OutputRoot, [string]$SourceRepository, [string]$UpdateTrustFile, [string]$FullInstallSigningKeyFile)', '$global:LASTEXITCODE = 0', '[pscustomobject]$PSBoundParameters') -join "`n"
+  $stubCode = @('[CmdletBinding()]', 'param([string]$SourceRoot, [string]$OutputRoot, [string]$SourceRepository, [string]$UpdateTrustFile, [string]$FullInstallSigningKeyFile)', '[IO.File]::WriteAllText((Join-Path $PSScriptRoot "build-invoked.txt"), "fixture")', '$global:LASTEXITCODE = 0', '[pscustomobject]$PSBoundParameters') -join "`n"
   [IO.File]::WriteAllText($stub, $stubCode)
+  Copy-Item -LiteralPath (Join-Path $repo 'prepare-update-signing.ps1') -Destination $fixture
+  $distributionStub = @'
+param($Stage, $SetupFile, $Output, $MinimumVersion, $NotesFile, $SigningKeyFile)
+$signer = [Security.Cryptography.RSA]::Create()
+$verifier = [Security.Cryptography.RSA]::Create()
+try {
+  $signer.ImportFromPem([IO.File]::ReadAllText($SigningKeyFile))
+  $trust = Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'novora-updater-trust.json') -Raw | ConvertFrom-Json
+  $verifier.ImportFromPem($trust.publicKeyPem)
+  $probe = [Text.Encoding]::UTF8.GetBytes('Workflow signing handoff fixture')
+  $signature = $signer.SignData($probe, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+  if (-not $verifier.VerifyData($probe, $signature, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1)) { throw 'Workflow passed mismatched signing and trust files.' }
+  [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'distribution-invoked.txt'), 'fixture')
+} finally { $signer.Dispose(); $verifier.Dispose() }
+'@
+  [IO.File]::WriteAllText((Join-Path $fixture 'build-distribution.ps1'), $distributionStub)
   $source = 'source path with spaces'
   $output = 'output path with spaces'
   $trustFile = 'trust path with spaces'
   $fullInstallKeyFile = 'key path with spaces'
   New-Item -ItemType Directory -Path (Join-Path $fixture 'novora-source') | Out-Null
   $savedEnvironment = @{}
-  foreach ($key in @('SOURCE_REPOSITORY', 'RUNNER_TEMP', 'UPDATE_SIGNING_KEY', 'FULL_INSTALL_SIGNING_KEY')) {
+  foreach ($key in @('SOURCE_REPOSITORY', 'SOURCE_VERSION', 'RUNNER_TEMP', 'UPDATE_SIGNING_KEY', 'FULL_INSTALL_SIGNING_KEY', 'INCLUDE_UPDATE_ASSETS')) {
     $savedEnvironment[$key] = [Environment]::GetEnvironmentVariable($key)
   }
+  $workflowKey = [Security.Cryptography.RSA]::Create(2048)
   try {
     foreach ($workflow in @('build-test-installer.yml', 'build-release-installer.yml')) {
       $text = [IO.File]::ReadAllText((Join-Path $repo ".github/workflows/$workflow"))
@@ -157,8 +174,31 @@ try {
         $env:RUNNER_TEMP = $fixture
         $env:UPDATE_SIGNING_KEY = ''
         $env:FULL_INSTALL_SIGNING_KEY = ''
+        $env:INCLUDE_UPDATE_ASSETS = 'false'
         $unsigned = & ([scriptblock]::Create($buildCode))
         Assert-Contract ($unsigned.SourceRoot -eq (Join-Path $fixture 'novora-source') -and $unsigned.SourceRepository -eq $env:SOURCE_REPOSITORY -and $null -eq $unsigned.UpdateTrustFile -and $null -eq $unsigned.FullInstallSigningKeyFile) "Unsigned candidate blocked: $workflow"
+        $isRelease = $workflow -eq 'build-release-installer.yml'
+        $env:INCLUDE_UPDATE_ASSETS = if ($isRelease) { 'true' } else { 'false' }
+        $env:SOURCE_VERSION = '9.8.7'
+        $env:UPDATE_SIGNING_KEY = $workflowKey.ExportSubjectPublicKeyInfoPem() + "`n" + $workflowKey.ExportPkcs8PrivateKeyPem()
+        $signed = & ([scriptblock]::Create($buildCode))
+        Assert-Contract ($null -ne $signed.UpdateTrustFile) "Workflow failed to consume paired PEM blocks: $workflow"
+        Assert-Contract ((Test-Path -LiteralPath (Join-Path $fixture 'distribution-invoked.txt')) -eq $isRelease) "Wrong distribution workflow branch: $workflow"
+        if ($isRelease) {
+          Remove-Item -LiteralPath (Join-Path $fixture 'build-invoked.txt')
+          $env:UPDATE_SIGNING_KEY = $workflowKey.ExportSubjectPublicKeyInfoPem()
+          $rejected = $false
+          try { & ([scriptblock]::Create($buildCode)) | Out-Null }
+          catch { $rejected = $_.Exception.Message -like '*must contain an unencrypted RSA private key*' }
+          Assert-Contract ($rejected -and -not (Test-Path -LiteralPath (Join-Path $fixture 'build-invoked.txt'))) 'Public-only complete distribution must fail before installer compilation.'
+        }
+        $env:INCLUDE_UPDATE_ASSETS = 'false'
+        $env:UPDATE_SIGNING_KEY = $workflowKey.ExportSubjectPublicKeyInfoPem()
+        $candidate = & ([scriptblock]::Create($buildCode))
+        Assert-Contract ($null -ne $candidate.UpdateTrustFile) "Public-only installer candidate blocked: $workflow"
+        foreach ($temporary in @('novora-update-signing.pem', 'novora-updater-trust.json')) {
+          Assert-Contract (-not (Test-Path -LiteralPath (Join-Path $fixture $temporary))) "Temporary signing material was not cleaned: $workflow"
+        }
       } finally { Pop-Location }
       Assert-Contract ($text.Contains('-StageRoot artifacts/windows/stage') -and -not $text.Contains('installer-payload.zip')) "Missing direct-stage validation or retired archive uploaded: $workflow"
       if ($workflow -eq 'build-test-installer.yml') {
@@ -168,9 +208,10 @@ try {
       }
     }
   } finally {
+    $workflowKey.Dispose()
     foreach ($key in $savedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($key, $savedEnvironment[$key]) }
   }
-  Write-Host "PASS: buildId $builtId matches deploy; stable root deployment and missing-handoff rejection; single-file publishers/sidecar rejection; both workflow ASTs, 8 named/signing parameter fixtures and both unsigned workflow shell branches."
+  Write-Host "PASS: buildId $builtId matches deploy; stable root deployment and missing-handoff rejection; single-file publishers/sidecar rejection; both workflow ASTs, named parameter binding, unsigned/public-only candidates, paired-key signing handoff and pre-build public-only rejection."
 } finally {
   $resolvedFixture = [IO.Path]::GetFullPath($fixture)
   $tempPrefix = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') + '\'

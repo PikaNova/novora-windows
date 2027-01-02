@@ -126,6 +126,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Desktop entry checks failed.' }
           & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./smoke-prepare-attempt-acl.ps1 -Live
           if ($LASTEXITCODE -ne 0) { throw 'Legacy config ACL migration checks failed.' }
+          ./smoke-update-signing.ps1
           ./smoke-installer-packaging.ps1
           ./smoke-inno-full-upgrade.ps1
           ./smoke-setup-window-ready.ps1
@@ -148,43 +149,10 @@ jobs:
           $fullInstallKeyFile = Join-Path $env:RUNNER_TEMP 'novora-full-install-signing.pem'
           $hasUpdateKey = -not [string]::IsNullOrWhiteSpace($env:UPDATE_SIGNING_KEY)
           $hasFullInstallKey = -not [string]::IsNullOrWhiteSpace($env:FULL_INSTALL_SIGNING_KEY)
-          $rsa = $null
 
           try {
             if ($hasUpdateKey) {
-              $rsa = [System.Security.Cryptography.RSA]::Create()
-              $signingKey = $env:UPDATE_SIGNING_KEY.Trim()
-              $signingKey = $signingKey.Replace('\r\n', "`n").Replace('\n', "`n").Replace('\r', "`n")
-              $pemMatch = [regex]::Match(
-                $signingKey,
-                '-----BEGIN (?<label>[A-Z0-9 ]+)-----\s*(?<body>.*?)\s*-----END \k<label>-----',
-                [System.Text.RegularExpressions.RegexOptions]::Singleline
-              )
-              if (-not $pemMatch.Success) {
-                throw 'NOVORA_UPDATE_SIGNING_KEY_PEM must contain one complete PEM block with matching BEGIN and END lines.'
-              }
-              $keyBody = $pemMatch.Groups['body'].Value -replace '\s', ''
-              if ($keyBody -notmatch '^[A-Za-z0-9+/]+={0,2}$') {
-                throw 'NOVORA_UPDATE_SIGNING_KEY_PEM has an invalid PEM key body.'
-              }
-              $pemLines = [System.Collections.Generic.List[string]]::new()
-              for ($offset = 0; $offset -lt $keyBody.Length; $offset += 64) {
-                $length = [Math]::Min(64, $keyBody.Length - $offset)
-                $pemLines.Add($keyBody.Substring($offset, $length))
-              }
-              $signingKey = "-----BEGIN $($pemMatch.Groups['label'].Value)-----`n$($pemLines -join "`n")`n-----END $($pemMatch.Groups['label'].Value)-----"
-              try {
-                $rsa.ImportFromPem($signingKey)
-              } catch {
-                throw 'NOVORA_UPDATE_SIGNING_KEY_PEM contains a PEM block that cannot be imported.'
-              }
-              $publicKey = $rsa.ExportSubjectPublicKeyInfoPem()
-              $trust = [ordered]@{
-                repository = 'PikaNova/Novora'
-                authorBaseUrl = 'https://update.novorahub.top/'
-                publicKeyPem = $publicKey
-              }
-              [IO.File]::WriteAllText($trustFile, ($trust | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+              ./prepare-update-signing.ps1 -TrustFile $trustFile
             } else {
               Write-Warning 'NOVORA_UPDATE_SIGNING_KEY_PEM is not configured; the installer will have online updates disabled.'
             }
@@ -205,7 +173,6 @@ jobs:
             & .\build.ps1 @buildArgs
             if ($LASTEXITCODE -ne 0) { throw "Windows installer build failed with exit code $LASTEXITCODE." }
           } finally {
-            if ($rsa) { $rsa.Dispose() }
             if (Test-Path -LiteralPath $trustFile) { Remove-Item -LiteralPath $trustFile -Force }
             if (Test-Path -LiteralPath $fullInstallKeyFile) { Remove-Item -LiteralPath $fullInstallKeyFile -Force }
             $env:UPDATE_SIGNING_KEY = ''

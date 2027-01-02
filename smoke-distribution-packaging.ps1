@@ -55,6 +55,13 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'Distribution assets were rejected by their real manifest consumers.' }
 
   # Actual failure boundaries: do not call a partial build a complete distribution.
+  [IO.File]::WriteAllText($keyFile, $rsa.ExportSubjectPublicKeyInfoPem())
+  $arguments.Output = Join-Path $root 'public-only-key'
+  $rejected = $false
+  try { & (Join-Path $PSScriptRoot 'build-distribution.ps1') @arguments }
+  catch { $rejected = $_.Exception.Message -like '*usable RSA private key*' }
+  Assert-Distribution $rejected 'A matching public key must not pass distribution signing preflight.'
+  Assert-Distribution (-not (Test-Path -LiteralPath $arguments.Output)) 'Public-only signing failure must happen before copying or building any distribution assets.'
   [IO.File]::WriteAllText($keyFile, $otherKey.ExportPkcs8PrivateKeyPem())
   $arguments.Output = Join-Path $root 'mismatched-key'
   $rejected = $false
