@@ -21,6 +21,12 @@ static async Task Reject(Func<Task> action, string name)
 }
 static Task Sync(Action action) { action(); return Task.CompletedTask; }
 
+if (args is ["--distribution-assets", var distribution, var distributionTrust, var minimumVersion])
+{
+    await DistributionAssetFixtures.RunAsync(distribution, distributionTrust, minimumVersion);
+    return;
+}
+
 if (args is ["--full-install-observer"])
 {
     FullInstallObserverFixtures.Run();

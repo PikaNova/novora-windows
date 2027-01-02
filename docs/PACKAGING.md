@@ -52,10 +52,48 @@ $env:NOVORA_SOURCE_ROOT = 'G:/Documents/Codex/Novora-Develop/Novora-development/
 
 ### GitHub 正式安装包候选构建
 
-在 Windows 仓库 Actions 中手动运行 **Build Windows release installer**，`source_ref` 填公开仓库 `PikaNova/Novora` 的稳定分支、标签或提交。该流程只从公开仓库取业务源码，不使用本地 `Novora-future` checkout；它会生成完整 `Novora-Setup-<version>.exe` 和 `release-status.json`，并分别上传保留 30 天的安装 artifact 和构建诊断 artifact。安装 artifact 仅含 EXE，诊断 artifact 含 build-info、清单/可选签名、公钥信任材料、release-status 和体积报告；不含私钥和第二份完整载荷 ZIP。
+在 Windows 仓库 Actions 中手动运行 **Build Windows release installer**，`source_ref` 填公开仓库 `PikaNova/Novora` 的稳定分支、标签或提交。该流程只从公开仓库取业务源码，不使用本地 `Novora-future` checkout。默认 `include_update_assets=true`：同一次完整构建生成 Setup 和全部分发资产，分别上传完整分发、单独安装包、构建诊断三个 artifact，保留 30 天。安装 artifact 仍仅含 EXE，方便学校直接取包；完整分发 artifact 含下节列出的全部更新资产。诊断 artifact 含 build-info、清单/可选签名、公钥信任材料、release-status 和体积报告；不含私钥、stage 副本或第二份完整安装载荷 ZIP。
 
-签名密钥尚未配置时流程不会失败：它会继续生成可供隔离 Windows 实机验收的 `unsigned-candidate`，同时明确记录在线更新信任、完整安装载荷签名和 Setup Authenticode 的状态。可选的 `windows-release` environment secrets 为 `NOVORA_UPDATE_SIGNING_KEY_PEM` 和 `NOVORA_FULL_INSTALL_SIGNING_KEY_PEM`；配置后重新运行同一 `source_ref` 即可生成对应的签名载荷候选。该流程暂不自动创建公开 Release，避免未完成发布者签名的安装包被误标为正式版。
-正式签名构建只在可信发行环境进行。载荷签名覆盖产品、版本、应用 build ID 和完整文件清单；它不等于 Setup EXE 的 Authenticode 签名。正式发行须单独验证 Setup 的签名与发布者证书，在线更新公钥信任配置与完整安装载荷签名分开配置；测试 workflow 当前不使用完整安装载荷签名私钥。
+完整分发需要 `windows-release` environment 中的 `NOVORA_UPDATE_SIGNING_KEY_PEM`。它用于更新包验签，不是正在申请的 Windows 代码签名证书；缺失时明确失败，不上传假签名或缺件套件。只需隔离 VM 安装候选时，显式选 `include_update_assets=false`，仍保留未配置更新密钥也能构建的原用法。`NOVORA_FULL_INSTALL_SIGNING_KEY_PEM` 继续可选；Setup Authenticode 未配置也不阻断构建。该流程不创建公开 Release 或启用作者端推荐。
+正式签名构建只在可信发行环境进行。载荷签名覆盖产品、版本、应用 build ID 和完整文件清单；它不等于 Setup EXE 的 Authenticode 签名。状态文件分别记录更新公钥信任、完整安装载荷签名和 Setup Authenticode，不能把“全部更新资产已签名”当成 EXE 已有发布者证书；测试 workflow 当前不使用完整安装载荷签名私钥。
+
+### 完整分发产物
+
+完整 artifact 名称为 `novora-windows-distribution-<version>-<sourceCommit>`；内部是可逐个上传到同一个 `PikaNova/Novora` Release `v<version>` 的平铺文件，不需要先合并不同 run 的产物。
+
+| 文件 | 用途 |
+| --- | --- |
+| `Novora-Setup-<version>.exe` | 完整离线新装、升级、修复；软件内下载并校验后由管理员手动运行 |
+| `Novora-App-<version>-win-x64.zip` / `.nvu` | 传统 server 安装的在线 payload / 离线导入容器 |
+| `release-manifest.json` / `.sig` | 传统应用推荐和 GitHub 兜底的标准签名清单，包含同次完整 EXE 的 URL、大小和摘要 |
+| `Novora-Client-<version>-win-x64.zip` / `.nvu` | 完整桌面客户端更新 |
+| `Novora-Web-<version>-win-x64.zip` / `.nvu` | Web 组件；只接受配套 API 恰好为本次版本 |
+| `Novora-Api-<version>-win-x64.zip` / `.nvu` | API 组件；只接受配套 Web 恰好为本次版本 |
+| `Novora-WebApi-<version>-win-x64.zip` / `.nvu` | 组合业务更新；旧独立组件版本优先选此包，不猜测跨版本兼容范围 |
+| `<type>-payload-manifest.json` / `.sig` | client、web、api、web-api 对应的原始业务签名清单；与 `.nvu` 内标准清单字节一致 |
+| `control-center-<version>-win-x64.zip`、`launcher-<version>-win-x64.zip` | Windows 桌面组件；前者不含 tray，后者包含完整桌面 |
+| `service-host-<version>-win-x64.zip` | 仅兼容旧平铺安装；已注册到版本目录的 ServiceHost 必须走完整 Setup |
+| `updater-<updaterVersion>-win-x64.zip` | Updater 和独立 helper；不包含 trust.json、事务状态或私钥 |
+| `Novora-NodeRuntime-<nodeVersion>-win-x64.nvu` | Node 24 运行时，不包含 PostgreSQL、配置或业务数据 |
+| `<component>-release-manifest.json` / `.sig` | 八种组件的作者端推荐清单；与上述 payload 清单使用不同名字，避免相互覆盖 |
+| `build-info.json`、`release-notes.md`、`PUBLISHING.md`、`distribution-index.json` | 同源构建身份、版本说明、发布操作和完整文件索引 |
+
+Updater 用暂存 EXE 的实际产品版本，Node 用构建记录中的运行时版本，不把它们伪装成应用版本。产物齐全不代表每个组件都有新版本，也不代表应该同时推荐所有组件。选择实际发生变化的组件；安装器、恢复、卸载或维护协议变更走完整 Setup。
+
+`minimum_version` 填本次实际验收过的最低源版本，必须低于目标版本；不要把表单预填值当成兼容性验收。各业务清单绑定同一完整 EXE；签名私钥必须匹配该 EXE 暂存目录中的更新公钥。输出索引只在全部包打完后生成；任何组件缺失或打包失败都会终止，不把半套文件上传成完整分发。
+
+发布时先上传同目录中的正式下载文件，再把原始清单字节和二进制签名导入对应作者端推荐服务。默认 URL 指向上述 GitHub Release；换签名内 URL 必须重新打包签名。业务组件的 `.nvu` 是组件入口消费的容器，不代表旧软件更新页已支持直接导入所有组件。作者端推荐、GitHub Release 和真实客户端在线升级验收仍是单独的发布动作。
+
+本地已有完整 stage 和同次 EXE 时，可以复用它们生成套件，不重建安装器：
+
+```powershell
+./build-distribution.ps1 -Stage artifacts/windows/stage `
+  -SetupFile artifacts/windows/installer/Novora-Setup-2.8.6.exe `
+  -Output artifacts/windows/distribution -MinimumVersion 2.8.5 `
+  -NotesFile <本版更新说明> -SigningKeyFile <发行私钥文件>
+```
+
+`./smoke-distribution-packaging.ps1` 用隔离小型输入和临时测试密钥，执行实际打包器、更新消费者验签、在线/离线一致性和全部组件资产校验；不会接触已安装服务、数据库或正式私钥。
 
 `build.ps1` 依次完成：
 

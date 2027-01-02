@@ -9,7 +9,7 @@ param(
   [string]$SetupFile,
   [string]$SetupUrl,
   [string]$PackageUrl,
-  [ValidateSet('server','web','api','client')][string]$PayloadType = 'server',
+  [ValidateSet('server','web','api','web-api','client')][string]$PayloadType = 'server',
   [string]$RequiresApiMinimum,
   [string]$RequiresApiMaximum,
   [string]$RequiresWebMinimum,

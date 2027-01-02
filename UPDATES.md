@@ -1,6 +1,6 @@
 # Windows 应用更新
 
-设置页优先读取作者端的 Windows 稳定版推荐，作者端不可达时使用可信 GitHub Releases 中的签名应用包兜底。首次安装、修复安装及原生组件/运行时升级使用完整安装包。更新包不覆盖学校配置、数据库、日志或备份。
+设置页优先读取作者端的 Windows 稳定版推荐，作者端不可达时使用可信 GitHub Releases 中的签名应用包兜底。首次安装、修复及安装/维护链路升级使用完整安装包；受支持的独立组件从组件更新窗口检查和安装。更新包不覆盖学校配置、数据库、日志或备份。
 
 ## 完整安装包部署
 
@@ -17,7 +17,7 @@ ARP 在程序提交后写入。登记失败保留待办，只有本次包、提�
 - 普通 Windows 设置页提供检查、下载、取消下载/检查、离线导入、安装、未完成更新恢复、最近 50 条结果、下载缓存清理及默认关闭的匿名统计开关。只有用户主动开启后才会发送统计。初始化向导不嵌入更新入口。
 - 下载/检查/导入均不停止业务服务。下载按字节显示真实进度、实际来源和速度，支持经 Content-Range 验证的续传；安装和未知耗时阶段显示项目与等待时间。
 - 独立提权 `updater/NovoraUpdater.exe` 为普通兼容服务端更新提供 application-fast：更新包在服务运行时完成签名、大小、SHA256 和 payload 校验及暂存；预检安装路径、服务归属、空间和文件占用后，仅短停 Novora，确认本安装目录 Node/ServiceHost 已退出，PostgreSQL 保持运行。它快照并逐文件替换受管应用文件（不含 updater、配置、运行时或 PostgreSQL），只执行清单声明的向后兼容迁移，再启动服务验证 `/api/health` 的实际版本。失败恢复旧文件和原服务状态；恢复失败保留 repair-required 快照；成功后的暂存清理失败只记录后台清理，不改变成功结果。
-- 现有 `--install` 完整 Maintenance 事务继续保留给 runtime/full setup、repair、recovery、破坏性迁移和需要人工修复的情况，继续执行数据库保护备份和完整恢复流程。带 `updater/components.json` 的独立 Web/API 版本安装会阻断 application-fast，须使用完整安装包统一发布新的应用版本目录。
+- 现有 `--install` 完整 Maintenance 事务继续保留给 runtime/full setup、repair、recovery、破坏性迁移和需要人工修复的情况，继续执行数据库保护备份和完整恢复流程。带 `updater/components.json` 的独立 Web/API 版本安装会阻断传统 application-fast，应使用组件入口的 Web/API 更新或完整安装包，不能把 legacy server 包直接覆盖到独立组件上。
 - 签名清单采用 RSA（至少 2048 位）/SHA256/PKCS#1，公钥来自安装目录内管理员维护的 `updater/trust.json`。信任配置缺失、仓库/作者端地址或公钥无效时禁用检查、下载和离线导入/安装；离线包同样必须验证签名。
 - 签名清单可包含 `setup:{url,size,sha256}`。设置页只下载并校验完整安装包，然后在资源管理器中定位，不执行安装程序。应用包不满足 Node、最低应用/更新器版本或数据库兼容要求时禁止安装，可展示完整包入口。
 - 生产签名密钥已生成并保存在发行环境的秘密存储（不提交仓库、不进入安装包）；公钥尚未配置到作者端，首个生产签名 Release 也尚未上传。在线通道在完成这两步前保持关闭。
@@ -36,9 +36,9 @@ Windows 更新器、维护宿主、服务宿主和恢复脚本属于独立的 Wi
 | `api` API/服务端 payload | 只含 `server-build/`、生产 `node_modules/`、`package.json`、lockfile 与签名清单列出的新增迁移。清单必须声明一个 `requires` 项，限制目标 `web` 的最低/最高兼容版本。 | 按服务端更新边界停/启 Novora 应用服务；不停止 PostgreSQL。 |
 | `full-setup` 完整安装 payload | 完整签名清单中的 `setup:{url,size,sha256}` 指向完整安装器；仅下载并核验供管理员审阅，更新页不静默执行。首次安装、修复安装或运行时/原生依赖变更使用它。 | 由管理员显式运行安装程序；它不属于 client/server 在线应用包。其服务及数据库行为遵循安装器自己的恢复协议。 |
 
-所有 manifest 必须使用稳定三段版号、`win-x64` 和有效 RSA/SHA256 签名，payload 下载后同时核对清单签名、精确字节数和 SHA256。`web`/`api` 的 `requires` 只能互相引用，且每个组件恰好一项；组合计划把两个目标版本代入双方范围后才允许进入维护事务。`minimumUpdater` 是运行更新器必须达到的最低版本；不满足时拒绝安装并要求完整安装包。当前更新器版本为 `1.0.0`。`databaseMode` 首期只接受 `backward-compatible` 服务端更新；客户端/Web UI 不执行数据库迁移，未知或破坏性模式不得走普通 API updater。`minimumVersion` 仍约束允许的最低源应用版本。
+所有 manifest 必须使用稳定三段版号、`win-x64` 和有效 RSA/SHA256 签名，payload 下载后同时核对清单签名、精确字节数和 SHA256。`web`/`api` 的 `requires` 只能互相引用，且每个组件恰好一项；组合计划把两个目标版本代入双方范围后才允许进入维护事务。`minimumUpdater` 是运行更新器必须达到的最低版本；不满足时拒绝安装并要求完整安装包。当前更新器运行协议版本为 `1.1.0`（组件 EXE 的产品版本单独读取）。`databaseMode` 首期只接受 `backward-compatible` 服务端更新；客户端/Web UI 不执行数据库迁移，未知或破坏性模式不得走普通 API updater。`minimumVersion` 仍约束允许的最低源应用版本。
 
-当前阶段 8 实现状态：`web/api` 签名契约、分类型打包、主系统静态根和组件版本报告、Windows 侧业务版本指针及 ServiceHost 读取已具备；更新发现、组件下载/执行/journal/回滚和控制中心展示尚未接入。现有在线/离线安装入口仍只执行 legacy `server` 或 `client` payload。不得把组件包可打出或版本指针可读取当作已支持组件更新。
+当前独立组件入口已接入控制中心：由 Updater 窗口查询签名组件推荐、下载并验证 artifact，分别进入业务组件或 Windows 组件事务及恢复流程。普通软件更新页仍处理 legacy `server` / `client` 和完整 Setup 下载；Web/API 组件从独立组件窗口操作。发布时还需上传对应容器和原始组件推荐签名，只有打包产物并不会自动启用作者端推荐。
 
 应用更新状态保存在 `updater/state.json`，以原子写入作为本次操作 journal；`updater/progress.json` 同样携带 attemptId，供独立更新窗口显示本次进度。application-fast 阶段为 `preparing -> verified -> stopping (仅原运行服务) -> switching -> migrating (仅清单声明时) -> verifying (仅原运行服务) -> succeeded`；失败进入 `rolling-back`，验证恢复成功后为 `rolled-back`，无法恢复为 `repair-required`；切换前失败为 `failed`。fast journal 保留受管文件快照路径及目标/旧文件清单，恢复流程据此还原旧版并保持原服务运行状态。完整 Maintenance 路径仍使用既有 `backing-up` 和完整程序快照事务。状态保存 attempt、目标与前一版本、服务原始状态、当前阶段、脱敏结果和时间。终态允许重试；`stopping`、`migrating`、`switching`、`verifying`、`rolling-back`、`repair-required` 未恢复前禁止新操作。客户端替换使用同目录临时文件及旧文件备份，只有全文件替换和启动验证成功才提交，journal 恢复时先还原旧客户端。
 
@@ -105,7 +105,7 @@ stage 的 `package.json` 必须已经是目标版本；目标必须高于最低�
 
 将前三项作为同一个 GitHub 稳定 Release 的资产，标签固定为 `v<version>`；有 `setup` 时一并发布对应完整包。构建命令不会上传或发布。客户端不接受跨仓库、HTTP、非默认端口或带用户信息/查询/片段的资产地址。GitHub 网络不可用时使用 `.nvu` 导入。
 
-`.github/workflows/windows-app-update.yml` 提供手动构建流水线，指定已有版本标签和最低源版本，经过独立 PostgreSQL 集成、全量验证和更新核心测试后生成签名资产，上传到 workflow artifact。它不创建或修改 GitHub Release。需在 `windows-release` 环境配置 `NOVORA_UPDATE_SIGNING_KEY_PEM`；发行方按自己的审批要求设置环境保护规则。生产公钥需与该私钥匹配，并通过完整安装包部署。该远端流水线本轮尚未运行。
+`.github/workflows/windows-app-update.yml` 提供手动构建流水线，指定已有版本标签和最低源版本，经过独立 PostgreSQL 集成和源码全量验证后，复用正式安装包工作流生成同源的完整分发套件，不再只上传 server 包。完整资产和发布步骤见 [PACKAGING.md](docs/PACKAGING.md#完整分发产物)。它不创建或修改 GitHub Release。需在 `windows-release` 环境配置 `NOVORA_UPDATE_SIGNING_KEY_PEM`；发行方按自己的审批要求设置环境保护规则。生产公钥从该私钥派生并注入同次完整安装包，打包阶段再次检查匹配。没有 Authenticode 证书不阻断更新包签名。
 
 ## 作者端推荐与 GitHub 兜底
 

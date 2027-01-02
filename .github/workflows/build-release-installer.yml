@@ -8,6 +8,27 @@ on:
         required: true
         default: main
         type: string
+      minimum_version:
+        description: Oldest tested application source version accepted by the signed updates
+        required: true
+        default: '2.8.1'
+        type: string
+      include_update_assets:
+        description: Build complete signed distribution (false builds an installer-only candidate)
+        required: true
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      source_ref:
+        required: true
+        type: string
+      minimum_version:
+        required: true
+        type: string
+      include_update_assets:
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -92,6 +113,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Desktop entry checks failed.' }
           & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ./smoke-prepare-attempt-acl.ps1 -Live
           if ($LASTEXITCODE -ne 0) { throw 'Legacy config ACL migration checks failed.' }
+          ./smoke-distribution-packaging.ps1
           ./smoke-installer-packaging.ps1
           ./smoke-inno-full-upgrade.ps1
           ./smoke-setup-window-ready.ps1
@@ -107,14 +129,21 @@ jobs:
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.NOVORA_UPDATE_SIGNING_KEY_PEM }}
           FULL_INSTALL_SIGNING_KEY: ${{ secrets.NOVORA_FULL_INSTALL_SIGNING_KEY_PEM }}
+          INCLUDE_UPDATE_ASSETS: ${{ inputs.include_update_assets }}
+          MINIMUM_VERSION: ${{ inputs.minimum_version }}
+          SOURCE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           $source = (Resolve-Path novora-source).Path
           $output = (Resolve-Path .).Path + '\artifacts\windows'
           $trustFile = Join-Path $env:RUNNER_TEMP 'novora-updater-trust.json'
           $fullInstallKeyFile = Join-Path $env:RUNNER_TEMP 'novora-full-install-signing.pem'
+          $updateKeyFile = Join-Path $env:RUNNER_TEMP 'novora-update-signing.pem'
           $hasUpdateKey = -not [string]::IsNullOrWhiteSpace($env:UPDATE_SIGNING_KEY)
           $hasFullInstallKey = -not [string]::IsNullOrWhiteSpace($env:FULL_INSTALL_SIGNING_KEY)
           $rsa = $null
+          if ($env:INCLUDE_UPDATE_ASSETS -eq 'true' -and -not $hasUpdateKey) {
+            throw 'Complete distribution requires NOVORA_UPDATE_SIGNING_KEY_PEM (not an Authenticode certificate). For an installer-only candidate, explicitly set include_update_assets=false.'
+          }
 
           try {
             if ($hasUpdateKey) {
@@ -144,6 +173,8 @@ jobs:
               } catch {
                 throw 'NOVORA_UPDATE_SIGNING_KEY_PEM contains a PEM block that cannot be imported.'
               }
+              [IO.File]::WriteAllText($updateKeyFile, $signingKey, [Text.UTF8Encoding]::new($false))
+              $env:UPDATE_SIGNING_KEY = ''
               $publicKey = $rsa.ExportSubjectPublicKeyInfoPem()
               $trust = [ordered]@{
                 repository = 'PikaNova/Novora'
@@ -170,8 +201,12 @@ jobs:
             if ($hasFullInstallKey) { $buildArgs.FullInstallSigningKeyFile = $fullInstallKeyFile }
             & .\build.ps1 @buildArgs
             if ($LASTEXITCODE -ne 0) { throw "Windows installer build failed with exit code $LASTEXITCODE." }
+            if ($env:INCLUDE_UPDATE_ASSETS -eq 'true') {
+              ./build-distribution.ps1 -Stage "$output/stage" -SetupFile "$output/installer/Novora-Setup-$env:SOURCE_VERSION.exe" -Output "$output/distribution" -MinimumVersion $env:MINIMUM_VERSION -NotesFile "$source/docs/CHANGELOG-$env:SOURCE_VERSION.md" -SigningKeyFile $updateKeyFile
+            }
           } finally {
             if ($rsa) { $rsa.Dispose() }
+            if (Test-Path -LiteralPath $updateKeyFile) { Remove-Item -LiteralPath $updateKeyFile -Force }
             if (Test-Path -LiteralPath $trustFile) { Remove-Item -LiteralPath $trustFile -Force }
             if (Test-Path -LiteralPath $fullInstallKeyFile) { Remove-Item -LiteralPath $fullInstallKeyFile -Force }
             $env:UPDATE_SIGNING_KEY = ''
@@ -205,6 +240,7 @@ jobs:
             fullInstallPayloadSignature = if ($payloadSignature) { 'configured' } else { 'not-configured' }
             setupAuthenticode = 'not-run'
             releaseUse = if ($payloadSignature -and $updateTrust) { 'signed-payload-candidate' } else { 'unsigned-candidate' }
+            distributionAssets = if (Test-Path -LiteralPath 'artifacts/windows/distribution/distribution-index.json') { 'complete-signed-assets' } else { 'installer-only-candidate' }
             generatedAtUtc = [DateTime]::UtcNow.ToString('o')
           }
           $statusPath = Join-Path (Get-Location) 'artifacts\windows\release-status.json'
@@ -221,7 +257,19 @@ jobs:
         run: |
           Get-Content artifacts/windows/stage/build-info.json
           Get-Content artifacts/windows/release-status.json
+          $index = 'artifacts/windows/distribution/distribution-index.json'
+          if (Test-Path -LiteralPath $index) { Get-Content -LiteralPath $index | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY }
           Get-Content artifacts/windows/installer-size-report.md | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload complete signed Windows distribution
+        if: inputs.include_update_assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: novora-windows-distribution-${{ steps.version.outputs.version }}-${{ steps.version.outputs.commit }}
+          path: artifacts/windows/distribution/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload Windows release installer
         uses: actions/upload-artifact@v4
