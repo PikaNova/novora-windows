@@ -95,6 +95,7 @@ try {
     Start-Sleep -Milliseconds 50
   } while (-not $launcherProcess.HasExited -and $clock.ElapsedMilliseconds -lt 60000)
   Assert ($links.Count -eq 1 -and $firstObservers.Count -eq 1 -and $workerStarted -and -not $launcherProcess.HasExited -and -not (Test-Path -LiteralPath (Join-Path $updaterDir 'result.json'))) 'closing the first observer leaves the real launcher waiting on the live Host'
+  Assert ($links[0].Name -cmatch '^install-progress-[a-f0-9-]{36}\.lnk$') 'reconnect shortcut file name is independent of the Windows system code page'
   $shell = New-Object -ComObject WScript.Shell
   $link = $shell.CreateShortcut($links[0].FullName)
   Assert ($link.TargetPath -ieq $updater -and $link.Arguments.Contains('--observe-only') -and $link.Arguments.Contains('--attempt-id')) 'real reconnect shortcut targets the original updater and observer-only invocation'

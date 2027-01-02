@@ -321,7 +321,9 @@ try {
         @('--observe-only', 'true', '--owner-pid', [string]$PID, '--owner-start-ticks', [string]$ownerTicks)
       $observerLine = ($observerArguments | ForEach-Object { Quote-WindowsArgument ([string]$_) }) -join ' '
       # Outside the payload inventory, and bound to this exact transaction.
-      $observerLink = Join-Path $attemptParent ('安装进度-' + $attemptId + '.lnk')
+      # WScript shortcut persistence uses the system code page for the file name.
+      # Keep this internal entry ASCII on non-Chinese Windows too.
+      $observerLink = Join-Path $attemptParent ('install-progress-' + $attemptId + '.lnk')
       try {
         $shell = New-Object -ComObject WScript.Shell
         $link = $shell.CreateShortcut($observerLink)
