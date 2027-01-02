@@ -15,8 +15,11 @@ VM 的 Inno 日志确认 `desktop/Web/index.html` 已释放；恢复日志确认
 - 区分安装根和正在运行的客户端目录：维护脚本、配置和服务入口继续使用原安装根；页面资源从当前控制中心 EXE 同级 `Web/` 加载，不跟随其他构建的活动指针或旧根目录资源。缺失错误包含实际查找的 `index.html` 路径。
 - 控制中心 35 项检查通过，包含新增的版本化布局、独立客户端目录、旧平铺布局和缺失资源不回退检查；Release 编译通过。隔离版本化目录中启动实际 WPF/WebView2，根目录无 `Web/`，可访问树确认 `https://appassets.novora/index.html` 和运行总览内容已加载；未启动或修改本机业务服务。用户按 Esc 停止桌面自动化后未继续操作桌面。
 - 本次本地完整包沿用公开应用 `PikaNova/Novora@d516bbb29d38a15e25733a91faa96a18ca109775`（2.8.5），Windows 源码包含当前 main 与本节修复。使用独立干净应用工作树，不混入较新主应用工作树的未发布改动。
-- 通过 `-UpdateTrustFile` 显式传入上一候选同一份更新信任公钥配置，私钥不进入载荷。完整包构建、最终体积、buildId 与载荷校验结果待本地构建完成后回填；VM 复测仍待新包交付。
-- 本地证据：`artifacts/client-webroot-tests.log`、`artifacts/client-webroot-build.log`、`artifacts/windows-local-webroot-20270102/build.log`。
+- 本地 `build.ps1` 完整执行及 Inno 编译成功，Windows 修复源码提交 `d101035`，buildId `f71f565874b6`。安装 EXE **634,036,925 bytes（604.66 MiB）**；产物：`G:/Documents/Codex/Novora-Develop/Novora-windows-develop/releases/2.8.5-local-webroot-20270102/Novora-Setup-2.8.5.exe`。无 GitHub Actions 构建或 Release/tag 发布。
+- `validate-installer-payload.ps1` 通过：稳定入口库存、完整应用载荷完整性及 buildId 与部署消费者一致。额外检查确认 `desktop/Web/index.html` 及其本地引用资源齐全，`updater/trust.json` 已入清单；该公钥、仓库和作者端地址与上一候选一致，公钥配置不含私钥。
+- `onlineUpdateTrust=configured`、`updateTrustMatchesPreviousCandidate=true`、`fullInstallPayloadSignature=not-configured`、`setupAuthenticode=NotSigned`。这是本地未签名 VM 候选；用户应关闭旧控制中心/托盘后在原 VM 覆盖升级，不需重装 WebView2 或重置数据库。原 VM 新包安装与页面复测仍待用户执行。
+- 保留固定公开 2.8.5 的依赖；构建期间生产依赖审计报告 4 项（1 moderate、3 high），本轮未改动主应用依赖。Inno 既有 per-user area 与 FileCopy 重命名提示仍在，均未阻止编译。
+- 本地证据：`artifacts/client-webroot-tests.log`、`artifacts/client-webroot-build.log`、`artifacts/windows-local-webroot-20270102/build.log`、`payload-validation.log`、`release-status.json` 与 JSON/Markdown 体积报告（均在同一输出目录）。
 
 ## 2027-01-01 VM 权限阻断修复（前一候选）
 
