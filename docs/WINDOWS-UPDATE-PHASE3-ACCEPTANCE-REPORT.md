@@ -6,9 +6,19 @@
 
 ## 当前结论
 
-阶段 3 的可信恢复、并发身份和统一卸载已实现并完成本地定向验证；Actions 打包工作流已补齐。此前完整候选包已由 Actions 构建并上传；本轮改为单一完整载荷释放，新的 Actions 构建和体积结果见下节。目标 Windows VM 已开始测试，并暴露下节旧 config 权限问题；修复候选待原 VM 复测，完整矩阵仍未验收，因此阶段 3 尚未全部验收。第三项为“统一卸载事务，完成保留数据／完整删除及失败恢复”。完整安装包只通过 GitHub Actions 构建。
+阶段 3 的可信恢复、并发身份和统一卸载已实现并完成本地定向验证；Actions 打包工作流已补齐。Windows VM 已完成本轮服务恢复、HTTP 健康检查和安装交接，但控制中心页面资源定位失败，修复见下节。完整 VM 矩阵仍未验收，因此阶段 3 尚未全部验收。第三项为“统一卸载事务，完成保留数据／完整删除及失败恢复”。2027-01-02 用户明确要求本次改为本地完整打包，不触发 GitHub Actions；此前构建证据保留原时间背景。
 
-## 2027-01-01 VM 权限阻断修复（当前候选）
+## 2027-01-02 控制中心页面资源定位修复（本地候选）
+
+VM 的 Inno 日志确认 `desktop/Web/index.html` 已释放；恢复日志确认 Novora 2.8.5 HTTP 健康检查通过，安装交接也已完成。控制中心将 `Runtime.Root` 改为安装根目录后，WebView 仍从 `Root/Web` 读取页面，与版本化桌面目录不一致，导致“WebView2 assets are missing”。
+
+- 区分安装根和正在运行的客户端目录：维护脚本、配置和服务入口继续使用原安装根；页面资源从当前控制中心 EXE 同级 `Web/` 加载，不跟随其他构建的活动指针或旧根目录资源。缺失错误包含实际查找的 `index.html` 路径。
+- 控制中心 35 项检查通过，包含新增的版本化布局、独立客户端目录、旧平铺布局和缺失资源不回退检查；Release 编译通过。隔离版本化目录中启动实际 WPF/WebView2，根目录无 `Web/`，可访问树确认 `https://appassets.novora/index.html` 和运行总览内容已加载；未启动或修改本机业务服务。用户按 Esc 停止桌面自动化后未继续操作桌面。
+- 本次本地完整包沿用公开应用 `PikaNova/Novora@d516bbb29d38a15e25733a91faa96a18ca109775`（2.8.5），Windows 源码包含当前 main 与本节修复。使用独立干净应用工作树，不混入较新主应用工作树的未发布改动。
+- 通过 `-UpdateTrustFile` 显式传入上一候选同一份更新信任公钥配置，私钥不进入载荷。完整包构建、最终体积、buildId 与载荷校验结果待本地构建完成后回填；VM 复测仍待新包交付。
+- 本地证据：`artifacts/client-webroot-tests.log`、`artifacts/client-webroot-build.log`、`artifacts/windows-local-webroot-20270102/build.log`。
+
+## 2027-01-01 VM 权限阻断修复（前一候选）
 
 VM 的 `config` ACL 包含继承的 Users `DCLCRPCR`（0x116，目录 Write）授权；它在 `MaintenanceRecoveryTask.Register` 验证 journal 父目录时被拒绝。attempt 和 bundle 权限正常。旧准备脚本仅收紧数据根，未迁移已存在的 config，隔离事务测试也未覆盖此真实继承组合。阻断发生在首个维护阶段之前，因此这次没有生成 `maintenance.log`。
 

@@ -29,7 +29,12 @@ internal static class Runtime
 
     static Runtime() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
-    public static string Root { get; } = FindInstallRoot(Path.GetFullPath(Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory));
+    private static string ClientDirectory { get; } = Path.GetFullPath(Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory);
+    public static string Root { get; } = FindInstallRoot(ClientDirectory);
+    public static string WebRoot { get; } = ResolveWebRoot(ClientDirectory);
+
+    // UI assets belong to the running client, not the install root or a newer active pointer.
+    internal static string ResolveWebRoot(string executableDirectory) => Path.Combine(Path.GetFullPath(executableDirectory), "Web");
     public static string Data { get; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Novora");
     private static string FindInstallRoot(string executableDirectory)
     {

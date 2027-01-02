@@ -110,6 +110,8 @@ artifacts/windows/
 
 制作传统 client 包仍向 Packager 传完整 stage；它会识别 `desktop/`。制作 control-center/launcher 组件包时，源目录使用 `stage/desktop/`（control-center 包不包含 `tray/`，launcher 包可包含）。
 
+控制中心的页面资源与实际运行的客户端一起部署：版本化安装使用 `versions/<build>/desktop/Web/`，独立客户端使用其自身 `Web/`，旧平铺安装使用安装根的 `Web/`。WebView 始终加载当前控制中心 EXE 同级资源；安装根仍供维护脚本、配置和服务操作使用，不从旧目录回退加载另一版页面。
+
 ## 安装与部署流程
 
 Inno 先做新装只读预检和运行库检查，再由 Inno 将唯一一份完整载荷释放到受保护的 `%ProgramData%\Novora\Updates\attempt-*`。新装、覆盖升级、修复和静默模式使用同一释放规则，确保交接前已有 `launch-setup.ps1`、Updater 和完整清单。释放时保持 Inno 进度可见，之后切换到原 Updater 事务进度；静默和修复不依赖可视窗口解包。旧 attempt 的 ZIP 消费逻辑仅保留兼容，新包不生成这种归档。client/server/component 在线更新 ZIP 格式不变。运行库报告需重启时，Setup 在释放载荷前退出，管理员重启后手动重跑同一个包；不注册自动续跑。正常情况下 Setup 在 `ssPostInstall` 校验交接文件后等待 Updater，通过子进程退出码和同 attempt、同版本的成功回执确认结果。交互窗口与 worker 复用 Setup 的提权，使用与载荷分开的本次专用 .NET 解包目录；静默模式不打开 WPF，事务失败时保留恢复材料。
@@ -120,7 +122,7 @@ Inno 先做新装只读预检和运行库检查，再由 Inno 将唯一一份完
 
 提交后登记失败不会回滚已提交程序；同一构建与载荷且活动指针仍匹配时，重跑完整包只补登记。ARP 的卸载命令指向安装根下稳定的 `NovoraUninstall.exe`；新包使用 `Uninstallable=no`，不再生成 Inno 卸载器。稳定入口持锁准备外部执行副本并发布 pending locator，再交给同一个 Coordinator 完成系统入口、受管程序和所选数据的清理。默认保留数据，完整删除须显式选择；中断后从保留的外部 attempt 重试，沿用原选择。旧版同步 Inno 入口只能兼容交接，启动器退出不代表卸载完成，最终结果以外部 `updater/result.json` 为准。具体阶段、待验收差异及复现命令见 [阶段进度](WINDOWS-UPDATE-PHASE-PROGRESS.md) 和 [测试报告](WINDOWS-UPDATE-PHASE2-TEST-REPORT.md)。
 
-阶段 3 的恢复任务在首次维护阶段之前准备；恢复失败会停止自动重试。当前候选的本地证据、外部卸载重试及 VM 待验矩阵见[阶段 3 验收记录](WINDOWS-UPDATE-PHASE3-ACCEPTANCE-REPORT.md)。完整包必须通过上述 Actions 生成，再执行 Windows VM 验收；本地隔离检查不代替覆盖升级和断电恢复验收。
+阶段 3 的恢复任务在首次维护阶段之前准备；恢复失败会停止自动重试。当前候选的本地证据、外部卸载重试及 VM 待验矩阵见[阶段 3 验收记录](WINDOWS-UPDATE-PHASE3-ACCEPTANCE-REPORT.md)。正式发布默认通过上述 Actions 生成完整包；用户明确授权的本地候选可使用相同 `build.ps1` 与载荷校验入口生成，并记录应用源码、Windows 源码和更新信任配置。两者均需 Windows VM 验收，本地隔离检查不代替覆盖升级和断电恢复验收。
 
 ## Windows 诊断包
 

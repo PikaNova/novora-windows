@@ -25,6 +25,21 @@ try
     File.WriteAllText(Path.Combine(activeRoot, "tray", "NovoraTray.exe"), "old root tray");
     Check(Runtime.ResolveClientExecutable(activeRoot, "NovoraLauncher.exe") == Path.Combine(activeDirectory, "NovoraLauncher.exe"), "Full build selects its versioned control center, not the old flat client");
     Check(Runtime.ResolveClientExecutable(activeRoot, Path.Combine("tray", "NovoraTray.exe")) == Path.Combine(activeDirectory, "tray", "NovoraTray.exe"), "Full build selects its versioned tray");
+    Directory.CreateDirectory(Path.Combine(activeDirectory, "Web"));
+    File.WriteAllText(Path.Combine(activeDirectory, "Web", "index.html"), "versioned ui");
+    Directory.CreateDirectory(Path.Combine(activeRoot, "Web"));
+    File.WriteAllText(Path.Combine(activeRoot, "Web", "index.html"), "obsolete root ui");
+    Check(File.ReadAllText(Path.Combine(Runtime.ResolveWebRoot(activeDirectory), "index.html")) == "versioned ui",
+        "Versioned control center loads its own Web assets instead of stale install-root assets");
+    var independentClient = Path.Combine(activeRoot, "versions", "client-2.8.5-222222222222");
+    Directory.CreateDirectory(Path.Combine(independentClient, "Web"));
+    File.WriteAllText(Path.Combine(independentClient, "Web", "index.html"), "independent ui");
+    Check(File.ReadAllText(Path.Combine(Runtime.ResolveWebRoot(independentClient), "index.html")) == "independent ui" &&
+          File.ReadAllText(Path.Combine(Runtime.ResolveWebRoot(activeDirectory), "index.html")) == "versioned ui",
+        "Independent client assets follow the running executable, not another active client");
+    File.Delete(Path.Combine(activeDirectory, "Web", "index.html"));
+    Check(!File.Exists(Path.Combine(Runtime.ResolveWebRoot(activeDirectory), "index.html")),
+        "Missing current UI assets do not silently fall back to obsolete install-root assets");
     File.Delete(Path.Combine(activeDirectory, "tray", "NovoraTray.exe"));
     try { Runtime.ResolveClientExecutable(activeRoot, Path.Combine("tray", "NovoraTray.exe")); throw new Exception("Missing versioned tray accepted"); }
     catch (FileNotFoundException) { Check(true, "Missing active tray cannot silently fall back to an old root client"); }
@@ -33,6 +48,10 @@ try
     File.WriteAllText(Path.Combine(flatRoot, "tray", "NovoraTray.exe"), "fixture");
     File.WriteAllText(Path.Combine(flatRoot, "active-version.json"), "{\"version\":\"2.8.3\",\"directory\":\".\"}");
     Check(Runtime.ResolveClientExecutable(flatRoot, Path.Combine("tray", "NovoraTray.exe")) == Path.Combine(flatRoot, "tray", "NovoraTray.exe"), "Legacy flat install resolves root tray");
+    Directory.CreateDirectory(Path.Combine(flatRoot, "Web"));
+    File.WriteAllText(Path.Combine(flatRoot, "Web", "index.html"), "legacy ui");
+    Check(File.ReadAllText(Path.Combine(Runtime.ResolveWebRoot(flatRoot), "index.html")) == "legacy ui",
+        "Legacy flat control center keeps its adjacent Web assets without a new pointer requirement");
     try { Runtime.ResolveClientExecutable(activeRoot, "../outside.exe"); throw new Exception("Traversal client accepted"); }
     catch (InvalidDataException) { Check(true, "Client path cannot escape install root"); }
     try { Runtime.ResolveClientExecutable(activeRoot, "tray/missing.exe"); throw new Exception("Missing executable accepted"); }

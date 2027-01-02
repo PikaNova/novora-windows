@@ -210,9 +210,9 @@ public partial class MainWindow : Window
     {
         if (webViewInitStarted) return;
         webViewInitStarted = true;
-        var webRoot = Path.Combine(Runtime.Root, "Web");
+        var webRoot = Runtime.WebRoot;
         var indexPath = Path.Combine(webRoot, "index.html");
-        if (!File.Exists(indexPath)) { ShowWebViewFallback("WebView2 assets are missing."); return; }
+        if (!File.Exists(indexPath)) { ShowWebViewFallback($"控制中心页面资源缺失：{indexPath}"); return; }
         try
         {
             var userData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Novora", "WebView2");
