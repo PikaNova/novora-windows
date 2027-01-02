@@ -1,12 +1,21 @@
 # Windows 更新阶段 3：实现与验收记录
 
-日期：2027-01-01
+日期：2027-01-01（更新：2027-01-02）
 工作树：`_scratch/windows-current-main-20261230-183806`（main；源码提交见 Git 历史）
 依据：`G:/Documents/Codex/Novora-windows-update-architecture.md` v1.1，§7、§8、§12、§13。
 
 ## 当前结论
 
 阶段 3 的可信恢复、并发身份和统一卸载已实现并完成本地定向验证；Actions 打包工作流已补齐。Windows VM 已完成本轮服务恢复、HTTP 健康检查和安装交接，但控制中心页面资源定位失败，修复见下节。完整 VM 矩阵仍未验收，因此阶段 3 尚未全部验收。第三项为“统一卸载事务，完成保留数据／完整删除及失败恢复”。2027-01-02 用户明确要求本次改为本地完整打包，不触发 GitHub Actions；此前构建证据保留原时间背景。
+
+## 2027-01-02 安装反馈、检查编码与初始化进度（本轮本地候选）
+
+- Inno 准备页显示运行库检测、解压、安装和受保护目录准备的真实步骤及滚动进度；小脚本前置，运行库与完整载荷分固实压缩块。Updater 首次渲染并回报本次事件后才隐藏 Inno；30 秒未就绪或提前退出则保持 Inno。安装、修复与回滚的后台 PowerShell 从创建时禁止控制台，保留正常 UAC、事务窗口、日志和退出码。
+- 修复检查脚本 stderr 未显式使用 UTF-8 的问题。通过真实 Windows PowerShell 5.1 子进程执行临时脚本，中文进度与 stdout JSON 同时正确解码，不执行真实系统检查或安装。
+- 在 Web 页面中显示连续任务进度，避开原生 WPF 浮层与 WebView2 的显示层冲突。有总量时显示真实比例（修复整数除法），无总量时滚动，切换阶段清除过期百分比；等待秒数持续更新。任务区在滚动时保持可见，覆盖确认初始化、授权等待、脚本步骤、健康验证／安装提交和最终状态刷新。失败不再误报初始化完成，保留错误并允许重试。
+- 本轮控制中心 **41 项检查通过**；Release 编译通过；生产 Web 资源的无头 Edge 页面检查覆盖中文环境检查、两类进度、忙碌时按钮禁用、最终刷新、失败重试和成功完成，1366×768 与 1000×680 已截图检查，未操作用户桌面。网页检查使用模拟宿主状态，不等同于 VM 中真实服务初始化。
+- Inno 小载荷编译、六路径载荷库存与 pre-worker 交接、原交接 smoke、就绪信号／超时／提前退出及无控制台子进程检查通过。证据目录：`artifacts/windows-local-setup-feedback-20270102/`，包括 `window-ready-smoke.log`、`payload-layout-smoke.log`、`install-handoff-smoke.log`、`controlcenter-tests.log`、`controlcenter-web-build.log`、`ui-check.log` 与 `ui-*.png`。
+- 标准 `build.ps1` 与 Inno 完整编译通过，最终包 **634,047,535 bytes（604.67 MiB）**，buildId `d15f6aa2e889`。产物：`G:/Documents/Codex/Novora-Develop/Novora-windows-develop/releases/2.8.5-local-setup-feedback-20270102/Novora-Setup-2.8.5.exe`。固定公开应用 `d516bbb29d38a15e25733a91faa96a18ca109775`；Windows 基线 `d7dfd8b` 加本轮工作树修复。完整载荷合同与清单验证通过；stage 页面资源与实际检查的生产资源一致，包含任务条及固定显示样式。更新公钥、仓库与作者端地址匹配原配置，公钥已入清单且不含私钥。`onlineUpdateTrust=configured`、`fullInstallPayloadSignature=not-configured`、`setupAuthenticode=NotSigned`。不触发 Actions，不创建 Release/tag。本轮新包的 VM 安装窗口连续性、中文检查和真实初始化仍待用户复测。
 
 ## 2027-01-02 控制中心页面资源定位修复（本地候选）
 
@@ -137,4 +146,4 @@ Tests 构建存在原有 `OperationProgressFixtures.cs:45` 的 CS8604 警告；�
 
 ## 当前运行边界
 
-执行通道不是提升管理员，未进行真实 Task Scheduler 注册、SCM/ARP/UAC 操作，也未操作本机 PostgreSQL 或真实安装。本地未运行完整 `build.ps1` 或 ISCC。完整包 Actions 已成功（见上述运行和 artifact）；未在本机下载或安装该完整包。VM 实测仍是发布验收依赖。
+执行通道不是提升管理员，未进行真实 Task Scheduler 注册、SCM/ARP/UAC 操作，也未操作本机 PostgreSQL 或真实安装。2027-01-01 的完整包证据来自 Actions；2027-01-02 已按用户授权执行本地完整 `build.ps1` 与 ISCC，包身份和校验见对应候选小节。未在本机安装完整包。VM 实测仍是发布验收依赖。

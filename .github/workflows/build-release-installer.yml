@@ -94,6 +94,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Legacy config ACL migration checks failed.' }
           ./smoke-installer-packaging.ps1
           ./smoke-inno-full-upgrade.ps1
+          ./smoke-setup-window-ready.ps1
 
       - name: Build complete Windows installer
         shell: pwsh

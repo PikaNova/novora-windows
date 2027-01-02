@@ -47,6 +47,7 @@ export interface ControlCenterState {
   dark: boolean;
   message?: string;
   operation?: { item?: string; detail?: string; progress?: number; failed?: boolean };
+  task?: { item: string; detail: string; progress: number | null; elapsedSeconds: number; timeoutSeconds?: number | null } | null;
   setup?: SetupState;
   settings?: SettingsState;
   updates?: UpdatesState;

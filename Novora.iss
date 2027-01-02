@@ -50,14 +50,15 @@ Name: "chinesesimp"; MessagesFile: "Languages\ChineseSimplified.isl"
 
 [Files]
 Source: "install-preflight.ps1"; Flags: dontcopy
-Source: "{#PayloadDir}\vc_redist.x64.exe"; Flags: dontcopy
-Source: "{#PayloadDir}\webview2-runtime-installer.exe"; Flags: dontcopy
 Source: "stop-running-clients.ps1"; Flags: dontcopy
 Source: "prepare-attempt-directory.ps1"; Flags: dontcopy
 Source: "require-runtime-restart.ps1"; Flags: dontcopy
+; Small preparation scripts must not require decompressing the offline runtimes.
+Source: "{#PayloadDir}\vc_redist.x64.exe"; Flags: dontcopy solidbreak
+Source: "{#PayloadDir}\webview2-runtime-installer.exe"; Flags: dontcopy solidbreak
 ; One compressed payload serves fresh install, upgrade, repair and silent setup.
 ; Inno shows extraction progress before the transactional updater takes over.
-Source: "{#PayloadDir}\*"; DestDir: "{code:GetAttemptRoot}"; Flags: recursesubdirs ignoreversion
+Source: "{#PayloadDir}\*"; DestDir: "{code:GetAttemptRoot}"; Flags: recursesubdirs ignoreversion solidbreak
 
 [Icons]
 Name: "{userdesktop}\Novora"; Filename: "{app}\NovoraLauncher.exe"; WorkingDir: "{app}"; IconFilename: "{app}\favicon.ico"; Check: IsFreshInstall
@@ -75,11 +76,56 @@ var
   ExistingInstall: Boolean;
   FullInstallExitCode: Integer;
   InstallKind: String;
+  SetupProgressPage: TOutputMarqueeProgressWizardPage;
+  SetupStep: String;
+  SetupStepStarted: Int64;
 
 function GetCurrentProcessId: LongWord;
   external 'GetCurrentProcessId@kernel32.dll stdcall';
 function GetTickCount: LongWord;
   external 'GetTickCount@kernel32.dll stdcall';
+
+function GetTickCount64: Int64;
+  external 'GetTickCount64@kernel32.dll stdcall';
+
+procedure InitializeWizard;
+begin
+  SetupProgressPage := CreateOutputMarqueeProgressPage('正在安装 Novora',
+    '安装程序正在准备运行环境和文件。');
+end;
+
+procedure FinishSetupStep(const Status: String);
+begin
+  if SetupStep = '' then exit;
+  Log('Novora setup: step=' + SetupStep + ' status=' + Status +
+    ' elapsedMs=' + IntToStr(GetTickCount64 - SetupStepStarted));
+  SetupStep := '';
+end;
+
+procedure StartSetupStep(const Name, Detail: String);
+begin
+  FinishSetupStep('succeeded');
+  SetupStep := Name;
+  SetupStepStarted := GetTickCount64;
+  Log('Novora setup: step=' + Name + ' status=started');
+  if not WizardSilent then begin
+    SetupProgressPage.SetText(Detail, '此步骤可能需要几分钟，请勿关闭安装程序。');
+    SetupProgressPage.Animate;
+  end;
+end;
+
+procedure ShowSetupProgress;
+begin
+  if not WizardSilent then begin
+    SetupProgressPage.Show;
+    SetupProgressPage.Animate;
+  end;
+end;
+
+procedure HideSetupProgress;
+begin
+  if not WizardSilent then SetupProgressPage.Hide;
+end;
 
 function HasCmdLineParam(const Param: String): Boolean;
 var
@@ -141,9 +187,12 @@ function EnsureWebView2Runtime(var ResultCode: Integer): Boolean;
 begin
   Result := True;
   ResultCode := 0;
+  StartSetupStep('webview2-detect', '正在检查 WebView2 浏览器运行库…');
   if HasWebView2Runtime then exit;
   ResultCode := -1;
+  StartSetupStep('webview2-extract', '正在解压离线 WebView2 运行库…');
   ExtractTemporaryFile('webview2-runtime-installer.exe');
+  StartSetupStep('webview2-install', '正在安装 WebView2 运行库，安装完成后将自动继续…');
   Result := Exec(ExpandConstant('{tmp}\webview2-runtime-installer.exe'), '/silent /install',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and
     ((ResultCode = 0) or (ResultCode = 3010) or (ResultCode = 1638));
@@ -275,101 +324,119 @@ var
   PreflightLines: TArrayOfString;
   RetryFresh: Boolean;
 begin
-  Result := RuntimeRestartMessage(NeedsRestart, False);
-  if Result <> '' then exit;
-  if CheckForMutexes('Global\Novora.DatabaseMaintenance') then begin
-    Result := '另一个 Novora 维护操作正在运行，请等待完成后重试。';
-    exit;
-  end;
-  InstallRoot := ExpandConstant('{app}');
-  if not CheckPendingInitialization(ResultCode) or ((ResultCode <> 0) and (ResultCode <> 10) and (ResultCode <> 11)) then begin
-    Result := '无法检查此前的安装恢复状态，未创建新的安装暂存目录。请查看安装日志。';
-    exit;
-  end;
-  if ResultCode = 10 then begin
-    Result := 'Novora 已部署但尚未提交。请从开始菜单打开 Novora，在现有安装中完成 Windows 初始化；无需重新安装。';
-    exit;
-  end;
-  RetryFresh := ResultCode = 11;
-  ExistingInstall := FileExists(InstallRoot + '\package.json') or
-    FileExists(InstallRoot + '\active-version.json') or
-    FileExists(InstallRoot + '\NovoraServiceHost.exe') or
-    FileExists(InstallRoot + '\NovoraLauncher.exe');
-  if RegQueryStringValue(HKLM64, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{' + '{#AppId}' + '}_is1', 'InstallLocation', RegisteredRoot) and (RegisteredRoot <> '') then begin
-    if CompareText(RemoveBackslashUnlessRoot(RegisteredRoot), RemoveBackslashUnlessRoot(InstallRoot)) <> 0 then begin
-      Result := '已有 Novora 安装位于 ' + RegisteredRoot + '。请使用原安装目录升级或修复。';
+  Result := '';
+  ShowSetupProgress;
+  try
+    StartSetupStep('recovery-check', '正在检查重启要求和此前的安装状态…');
+    Result := RuntimeRestartMessage(NeedsRestart, False);
+    if Result <> '' then exit;
+    if CheckForMutexes('Global\Novora.DatabaseMaintenance') then begin
+      Result := '另一个 Novora 维护操作正在运行，请等待完成后重试。';
       exit;
     end;
-    ExistingInstall := True;
-  end;
-  if RetryFresh then begin
-    if RepairMode then begin
-      Result := '上次全新安装尚未提交；请退出修复模式并运行原完整安装包。';
+    InstallRoot := ExpandConstant('{app}');
+    if not CheckPendingInitialization(ResultCode) or ((ResultCode <> 0) and (ResultCode <> 10) and (ResultCode <> 11)) then begin
+      Result := '无法检查此前的安装恢复状态，未创建新的安装暂存目录。请查看安装日志。';
       exit;
     end;
-    ExistingInstall := False;
-  end;
-  if RepairMode and not IsExistingInstall then begin
-    Result := '未找到可修复的 Novora 安装。请移除 /NOVORAREPAIR 后执行全新安装。';
-    exit;
-  end;
-  InstallKind := 'existing';
-  if IsFreshInstall then begin
-    InstallKind := 'fresh';
-    if not RetryFresh then begin
-      ExtractTemporaryFile('install-preflight.ps1');
-      PreflightLog := ExpandConstant('{tmp}\install-preflight.log');
-      if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\install-preflight.ps1') +
-      '" -InstallRoot "' + InstallRoot + '" -DataRoot "' + ExpandConstant('{commonappdata}\Novora') +
-      '" -LogPath "' + PreflightLog + '"',
-      '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then begin
-      if LoadStringsFromFile(PreflightLog, PreflightLines) then
-        for I := 0 to GetArrayLength(PreflightLines) - 1 do Log(PreflightLines[I]);
-      Result := '首次安装预检未通过，未复制程序文件。请查看安装日志：' + ExpandConstant('{log}');
+    if ResultCode = 10 then begin
+      Result := 'Novora 已部署但尚未提交。请从开始菜单打开 Novora，在现有安装中完成 Windows 初始化；无需重新安装。';
+      exit;
+    end;
+    RetryFresh := ResultCode = 11;
+    ExistingInstall := FileExists(InstallRoot + '\package.json') or
+      FileExists(InstallRoot + '\active-version.json') or
+      FileExists(InstallRoot + '\NovoraServiceHost.exe') or
+      FileExists(InstallRoot + '\NovoraLauncher.exe');
+    if RegQueryStringValue(HKLM64, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{' + '{#AppId}' + '}_is1', 'InstallLocation', RegisteredRoot) and (RegisteredRoot <> '') then begin
+      if CompareText(RemoveBackslashUnlessRoot(RegisteredRoot), RemoveBackslashUnlessRoot(InstallRoot)) <> 0 then begin
+        Result := '已有 Novora 安装位于 ' + RegisteredRoot + '。请使用原安装目录升级或修复。';
+        exit;
+      end;
+      ExistingInstall := True;
+    end;
+    if RetryFresh then begin
+      if RepairMode then begin
+        Result := '上次全新安装尚未提交；请退出修复模式并运行原完整安装包。';
+        exit;
+      end;
+      ExistingInstall := False;
+    end;
+    if RepairMode and not IsExistingInstall then begin
+      Result := '未找到可修复的 Novora 安装。请移除 /NOVORAREPAIR 后执行全新安装。';
+      exit;
+    end;
+    InstallKind := 'existing';
+    if IsFreshInstall then begin
+      InstallKind := 'fresh';
+      if not RetryFresh then begin
+        StartSetupStep('fresh-preflight', '正在检查首次安装环境…');
+        ExtractTemporaryFile('install-preflight.ps1');
+        PreflightLog := ExpandConstant('{tmp}\install-preflight.log');
+        if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+        '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ExpandConstant('{tmp}\install-preflight.ps1') +
+        '" -InstallRoot "' + InstallRoot + '" -DataRoot "' + ExpandConstant('{commonappdata}\Novora') +
+        '" -LogPath "' + PreflightLog + '"',
+        '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then begin
+        if LoadStringsFromFile(PreflightLog, PreflightLines) then
+          for I := 0 to GetArrayLength(PreflightLines) - 1 do Log(PreflightLines[I]);
+        Result := '首次安装预检未通过，未复制程序文件。请查看安装日志：' + ExpandConstant('{log}');
+          exit;
+        end;
+      end;
+    end else begin
+      StartSetupStep('client-check', '正在检查旧版控制中心和托盘…');
+      if not EnsureNovoraClientsClosed then begin
+        Result := '检测到 Novora 仍在运行，无法安全关闭旧版本。请先关闭控制中心和托盘后重新运行安装程序。';
         exit;
       end;
     end;
-  end else if not EnsureNovoraClientsClosed then begin
-    Result := '检测到 Novora 仍在运行，无法安全关闭旧版本。请先关闭控制中心和托盘后重新运行安装程序。';
-    exit;
-  end;
-  if not EnsureWebView2Runtime(ResultCode) then begin
-    Result := 'WebView2 x64 运行时安装未完成（代码 ' + IntToStr(ResultCode) + '）。请重新运行安装器并检查 Windows 安装日志。';
-    exit;
-  end;
-  if ResultCode = 3010 then begin
-    Result := RuntimeRestartMessage(NeedsRestart, True);
-    exit;
-  end;
-  if IsFreshInstall then begin
-    RuntimeInstalled := 0;
-    RuntimeVersion := '';
-    if not (RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', RuntimeInstalled) and
-      (RuntimeInstalled = 1) and
-      RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Version', RuntimeVersion) and
-      (CompareText(RuntimeVersion, 'v14.0.0.0') >= 0)) then begin
-      ExtractTemporaryFile('vc_redist.x64.exe');
-      RuntimeLog := ExpandConstant('{log}') + '.vc-runtime.log';
-      ResultCode := -1;
-      if not Exec(ExpandConstant('{tmp}\vc_redist.x64.exe'), '/install /quiet /norestart /log "' + RuntimeLog + '"',
-        '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or
-        ((ResultCode <> 0) and (ResultCode <> 1638) and (ResultCode <> 3010)) then begin
-        Result := 'Windows x64 运行库安装未完成（代码 ' + IntToStr(ResultCode) + '）。请查看 ' + RuntimeLog + '。';
-        exit;
-      end;
-      if ResultCode = 3010 then begin
-        Result := RuntimeRestartMessage(NeedsRestart, True);
-        exit;
+    if not EnsureWebView2Runtime(ResultCode) then begin
+      Result := 'WebView2 x64 运行时安装未完成（代码 ' + IntToStr(ResultCode) + '）。请重新运行安装器并检查 Windows 安装日志。';
+      exit;
+    end;
+    if ResultCode = 3010 then begin
+      Result := RuntimeRestartMessage(NeedsRestart, True);
+      exit;
+    end;
+    if IsFreshInstall then begin
+      StartSetupStep('vc-runtime-detect', '正在检查 Windows x64 运行库…');
+      RuntimeInstalled := 0;
+      RuntimeVersion := '';
+      if not (RegQueryDWordValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Installed', RuntimeInstalled) and
+        (RuntimeInstalled = 1) and
+        RegQueryStringValue(HKLM64, 'SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64', 'Version', RuntimeVersion) and
+        (CompareText(RuntimeVersion, 'v14.0.0.0') >= 0)) then begin
+        StartSetupStep('vc-runtime-extract', '正在解压离线 Windows x64 运行库…');
+        ExtractTemporaryFile('vc_redist.x64.exe');
+        StartSetupStep('vc-runtime-install', '正在安装 Windows x64 运行库，安装完成后将自动继续…');
+        RuntimeLog := ExpandConstant('{log}') + '.vc-runtime.log';
+        ResultCode := -1;
+        if not Exec(ExpandConstant('{tmp}\vc_redist.x64.exe'), '/install /quiet /norestart /log "' + RuntimeLog + '"',
+          '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or
+          ((ResultCode <> 0) and (ResultCode <> 1638) and (ResultCode <> 3010)) then begin
+          Result := 'Windows x64 运行库安装未完成（代码 ' + IntToStr(ResultCode) + '）。请查看 ' + RuntimeLog + '。';
+          exit;
+        end;
+        if ResultCode = 3010 then begin
+          Result := RuntimeRestartMessage(NeedsRestart, True);
+          exit;
+        end;
       end;
     end;
+    StartSetupStep('attempt-prepare', '正在创建受保护的安装暂存目录…');
+    AttemptRoot := GetAttemptRoot('');
+    if not PrepareAttemptDirectory then begin
+      Result := '无法建立受保护的安装暂存目录；未部署载荷，请检查 ProgramData Novora 目录权限。';
+      exit;
+    end;
+    AttemptPrepared := True;
+    FinishSetupStep('succeeded');
+  finally
+    if NeedsRestart then FinishSetupStep('restart-required')
+    else FinishSetupStep('failed');
+    HideSetupProgress;
   end;
-  AttemptRoot := GetAttemptRoot('');
-  if not PrepareAttemptDirectory then begin
-    Result := '无法建立受保护的安装暂存目录；未部署载荷，请检查 ProgramData Novora 目录权限。';
-    exit;
-  end;
-  AttemptPrepared := True;
 end;
 
 function RunInstallation: Integer;
@@ -382,14 +449,24 @@ begin
     '" -DataRoot "' + ExpandConstant('{commonappdata}\Novora') + '" -Version "{#AppVersion}" -InstallKind "' + InstallKind +
     '" -Mode "' + GetLaunchSetupMode('') + '" -ExpectedManifestSha256 "{#PayloadManifestHash}"';
   if WizardSilent then Parameters := Parameters + ' -Silent';
-  if not WizardSilent and not RepairMode then WizardForm.Hide;
+  if not WizardSilent and not RepairMode then
+    Parameters := Parameters + ' -SetupWindowHandle ' + IntToStr(WizardForm.Handle);
+  Result := 1;
+  ShowSetupProgress;
+  if RepairMode then
+    StartSetupStep('transaction-handoff', '正在修复受管程序文件与服务注册（保留数据）…')
+  else
+    StartSetupStep('transaction-handoff', '正在启动并执行安装事务，首次启动可能需要一些时间…');
   try
     if not Exec(PowerShellPath, Parameters, AttemptRoot, SW_HIDE, ewWaitUntilTerminated, Result) then begin
       Log('Novora handoff failed to start; result=' + IntToStr(Result) + '.');
       Result := 1;
     end;
   finally
-    if not WizardSilent and not RepairMode then begin WizardForm.Show; WizardForm.BringToFront; end;
+    if (Result = 0) or (Result = 10) then FinishSetupStep('succeeded')
+    else FinishSetupStep('failed');
+    HideSetupProgress;
+    if not WizardSilent then begin WizardForm.Show; WizardForm.BringToFront; end;
   end;
 end;
 

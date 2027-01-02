@@ -23,6 +23,15 @@ try {
   $inno = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Novora.iss'))
   $section = [regex]::Match($inno, '(?ms)^\[Files\]\s*$(.*?)^\[').Groups[1].Value
   Assert-Layout ($section.Length -gt 0) 'Inno [Files] section missing.'
+  $firstRuntime = $section.IndexOf('Source: "{#PayloadDir}\vc_redist.x64.exe"')
+  foreach ($script in @('install-preflight.ps1', 'stop-running-clients.ps1', 'prepare-attempt-directory.ps1', 'require-runtime-restart.ps1')) {
+    $index = $section.IndexOf('Source: "' + $script + '"')
+    Assert-Layout ($index -ge 0 -and $index -lt $firstRuntime) "Preparation script is behind a runtime: $script"
+  }
+  foreach ($runtime in @('vc_redist.x64.exe', 'webview2-runtime-installer.exe')) {
+    $line = @($section -split '\r?\n' | Where-Object { $_.Contains('Source: "{#PayloadDir}\' + $runtime + '"') })
+    Assert-Layout ($line.Count -eq 1 -and $line[0] -match 'Flags: dontcopy solidbreak') "Runtime must start a separate solid block: $runtime"
+  }
   $rules = foreach ($line in ($section -split '\r?\n')) {
     if ([string]::IsNullOrWhiteSpace($line) -or $line.TrimStart().StartsWith(';')) { continue }
     $fields = @{}

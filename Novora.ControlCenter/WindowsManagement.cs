@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -21,13 +21,7 @@ internal static class WindowsManagement
         var watch = Stopwatch.StartNew();
         var script = Path.Combine(Runtime.Root, "inspect.ps1");
         if (!File.Exists(script)) throw new FileNotFoundException("缺少系统检查脚本，请使用完整发布目录。", script);
-        using var process = new Process { StartInfo = new ProcessStartInfo("powershell.exe")
-        {
-            UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            ArgumentList = { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
-                $"[Console]::OutputEncoding = [Text.Encoding]::UTF8; & {Runtime.Quote(script)} -InstallRoot {Runtime.Quote(Runtime.Root)} -DataRoot {Runtime.Quote(Runtime.Data)}" }
-        }};
+        using var process = new Process { StartInfo = CreateInspectionStart(script, Runtime.Root, Runtime.Data) };
         progress?.Report(new OperationProgress("windows-inspection", "正在启动系统检查", "running", 0, totalStages,
             0, 45, "正在启动检查脚本…"));
         process.Start();
@@ -68,6 +62,14 @@ internal static class WindowsManagement
             throw;
         }
     }
+
+    internal static ProcessStartInfo CreateInspectionStart(string script, string installRoot, string dataRoot) => new("powershell.exe")
+    {
+        UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+        StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,
+        ArgumentList = { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+            $"[Console]::OutputEncoding = [Text.Encoding]::UTF8; & {Runtime.Quote(script)} -InstallRoot {Runtime.Quote(installRoot)} -DataRoot {Runtime.Quote(dataRoot)}" }
+    };
 
     private static async Task ReadInspectionProgressAsync(StreamReader reader, Action<string> onLine, CancellationToken token)
     {

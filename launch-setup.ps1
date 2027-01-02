@@ -7,7 +7,8 @@ param(
   [Parameter(Mandatory = $true)][ValidateSet('fresh', 'existing')][string]$InstallKind,
   [Parameter(Mandatory = $true)][ValidateSet('Setup', 'Resume', 'Repair')][string]$Mode,
   [Parameter(Mandatory = $true)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedManifestSha256,
-  [switch]$Silent
+  [switch]$Silent,
+  [long]$SetupWindowHandle = 0
 )
 $ErrorActionPreference = 'Stop'
 
@@ -55,6 +56,21 @@ function Show-InstallError([string]$Message) {
     Add-Type -AssemblyName PresentationFramework
     [System.Windows.MessageBox]::Show($Message, 'Novora 安装未完成', 'OK', 'Error') | Out-Null
   }
+}
+
+# A process start does not mean its WPF window has rendered. Keep Inno visible
+# until the current updater explicitly acknowledges ContentRendered.
+function Wait-InstallWindowReady([Diagnostics.Process]$Process, [Threading.EventWaitHandle]$Ready, [int]$TimeoutMilliseconds = 30000) {
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  while (-not $Process.HasExited -and $clock.ElapsedMilliseconds -lt $TimeoutMilliseconds) {
+    if ($Ready.WaitOne(100)) {
+      if ($Process.HasExited) { break }
+      Write-InstallTrace ('event=window-ready pid={0} elapsedMs={1}' -f $Process.Id,$clock.ElapsedMilliseconds)
+      return $true
+    }
+  }
+  Write-InstallTrace ('event=window-not-ready pid={0} exited={1} elapsedMs={2}; Inno remains visible' -f $Process.Id,$Process.HasExited,$clock.ElapsedMilliseconds)
+  return $false
 }
 
 function Write-ProtectedHandoffFile([string]$Path, [string]$Content, [switch]$Replace) {
@@ -248,12 +264,37 @@ try {
   $arguments += @('--attempt-id', $attemptId)
   if ($Silent) { $arguments += @('--silent', 'true') }
   $argumentLine = ($arguments | ForEach-Object { Quote-WindowsArgument ([string]$_) }) -join ' '
-  $process = Start-Process -FilePath $updater -ArgumentList $argumentLine -WorkingDirectory $attemptPath -PassThru
+  $windowReady = $null
+  $previousReadyEvent = $env:NOVORA_SETUP_WINDOW_READY_EVENT
+  $process = $null
   try {
+    if ($SetupWindowHandle -gt 0 -and -not $Silent -and $Mode -ne 'Repair') {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class NovoraSetupWindow {
+  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
+}
+'@
+      $eventName = 'Local\Novora.SetupWindowReady.' + $attemptId
+      $windowReady = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $eventName)
+      $env:NOVORA_SETUP_WINDOW_READY_EVENT = $eventName
+    }
+    Write-InstallTrace 'event=window-starting; Inno remains visible until the transaction window renders'
+    try {
+      $process = Start-Process -FilePath $updater -ArgumentList $argumentLine -WorkingDirectory $attemptPath -PassThru
+    } finally { $env:NOVORA_SETUP_WINDOW_READY_EVENT = $previousReadyEvent }
+    if ($windowReady -and (Wait-InstallWindowReady $process $windowReady)) {
+      [void][NovoraSetupWindow]::ShowWindowAsync([IntPtr]$SetupWindowHandle, 0)
+    }
     $process.WaitForExit()
     $code = $process.ExitCode
     Write-InstallTrace ('event=worker-exited pid={0} exitCode={1}' -f $process.Id,$code)
-  } finally { $process.Dispose() }
+  } finally {
+    $env:NOVORA_SETUP_WINDOW_READY_EVENT = $previousReadyEvent
+    if ($windowReady) { $windowReady.Dispose() }
+    if ($process) { $process.Dispose() }
+  }
   if ($code -ne 0 -and ($code -ne 10 -or $Mode -eq 'Repair')) {
     $resultPath = Join-Path $attemptPath 'updater\result.json'
     if (Test-Path -LiteralPath $resultPath -PathType Leaf) {

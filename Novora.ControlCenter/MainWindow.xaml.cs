@@ -35,7 +35,7 @@ public partial class MainWindow : Window
     private string retryMessage = "", retryItem = "", activeItem = "";
     private bool progressFailed;
     private int itemTimeout;
-    private bool longTaskActive;
+    private readonly ControlCenterTaskState taskState = new();
     private bool initializedAndReady;
     private bool inspectionPassed;
     private bool webViewReady;
@@ -64,10 +64,11 @@ public partial class MainWindow : Window
         itemTimeout = progress.TimeoutSeconds;
         operationState.Item = progress.Item;
         operationState.Indeterminate = progress.Total is null or <= 0;
-        operationState.Progress = progress.Total is > 0 ? Math.Clamp(progress.Current / progress.Total.Value, 0, 1) : 0;
+        operationState.Progress = ControlCenterTaskState.Fraction(progress) ?? 0;
         var detail = string.IsNullOrWhiteSpace(progress.Message) ? progress.Status : progress.Message;
         UpdateLongTask(progress.Item, detail, progress.TimeoutSeconds > 0 ? progress.TimeoutSeconds : null, operationState.Indeterminate ? null : operationState.Progress);
         UpdateProgressClock();
+        PublishOverviewState();
     }
 
     private void UpdateProgressClock()
@@ -79,19 +80,21 @@ public partial class MainWindow : Window
 
     private void BeginLongTask(string phase, string detail, int? timeoutSeconds = null)
     {
-        longTaskActive = true;
+        taskState.Begin(phase, detail, timeoutSeconds);
         longTaskWatch.Restart();
         LongTaskPhaseText.Text = phase;
         LongTaskDetailText.Text = detail;
         LongTaskProgressBar.IsIndeterminate = true;
-        UpdateLongTaskClock(timeoutSeconds);
-        LongTaskOverlay.Visibility = Visibility.Visible;
+        UpdateLongTaskClock();
+        LongTaskOverlay.Visibility = webViewReady ? Visibility.Collapsed : Visibility.Visible;
         longTaskTimer.Start();
     }
 
     private void UpdateLongTask(string phase, string detail, int? timeoutSeconds = null, double? progress = null)
     {
-        if (!longTaskActive) return;
+        if (!taskState.Active) return;
+        taskState.Update(phase, detail, timeoutSeconds, progress);
+        LongTaskProgressBar.IsIndeterminate = progress is null;
         LongTaskPhaseText.Text = phase;
         LongTaskDetailText.Text = detail;
         if (progress is { } value)
@@ -99,28 +102,30 @@ public partial class MainWindow : Window
             LongTaskProgressBar.IsIndeterminate = false;
             LongTaskProgressBar.Value = Math.Clamp(value * 100, 0, 100);
         }
-        UpdateLongTaskClock(timeoutSeconds);
+        UpdateLongTaskClock();
     }
 
-    private void UpdateLongTaskClock(int? timeoutSeconds = null)
+    private void UpdateLongTaskClock()
     {
-        if (!longTaskActive) return;
+        if (!taskState.Active) return;
         var text = $"已等待 {(int)longTaskWatch.Elapsed.TotalSeconds} 秒";
-        if (timeoutSeconds is > 0) text += $" · 检查上限 {timeoutSeconds} 秒";
+        if (taskState.TimeoutSeconds is > 0) text += $" · 检查上限 {taskState.TimeoutSeconds} 秒";
         LongTaskElapsedText.Text = text;
+        PublishOverviewState();
     }
 
     private void EndLongTask()
     {
-        longTaskActive = false;
+        taskState.End();
         longTaskTimer.Stop();
         LongTaskOverlay.Visibility = Visibility.Collapsed;
+        PublishOverviewState();
     }
 
     private void ReportLongTaskProgress(OperationProgress progress)
     {
         var detail = string.IsNullOrWhiteSpace(progress.Message) ? progress.Status : progress.Message;
-        var fraction = progress.Total is > 0 ? (double)progress.Current / progress.Total.Value : (double?)null;
+        var fraction = ControlCenterTaskState.Fraction(progress);
         UpdateLongTask(progress.Item, detail, progress.TimeoutSeconds > 0 ? progress.TimeoutSeconds : null, fraction);
         if (inspecting)
         {
@@ -159,7 +164,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         updates = new UpdateSessionController();
         operationProgress = new Progress<OperationProgress>(ReportProgress);
-        updates.CanStartOperation = () => !busy && !inspecting && !refreshing;
+        updates.CanStartOperation = () => !busy && !inspecting && !refreshing && !loadingAbout;
         updates.WebStateChanged += (_, _) => PublishOverviewState();
         updates.HostService = new UpdateHostService(CanInstallUpdateAsync);
         progressTimer.Tick += (_, _) => UpdateProgressClock();
@@ -254,6 +259,7 @@ public partial class MainWindow : Window
         if (!webViewNavigationSucceeded || !webPageReady || webViewFailed) return;
         webViewReady = true;
         ApplyWebLayout(true);
+        LongTaskOverlay.Visibility = Visibility.Collapsed;
         PublishOverviewState();
     }
 
@@ -438,6 +444,10 @@ public partial class MainWindow : Window
             dark = Theme.IsDark,
             message = operationState.Busy ? operationState.Message : overviewState.Message,
             operation = operationState.Busy ? new { item = operationState.Item, detail = operationState.Detail, progress = operationState.Progress, failed = operationState.Failed } : null,
+            task = taskState.Active ? new {
+                item = taskState.Item, detail = taskState.Detail, progress = taskState.Progress,
+                elapsedSeconds = (int)longTaskWatch.Elapsed.TotalSeconds, timeoutSeconds = taskState.TimeoutSeconds
+            } : null,
             setup = new
             {
                 step = wizardStep,
@@ -526,10 +536,10 @@ public partial class MainWindow : Window
         if (restart) timer.Start();
     }
 
-    private async Task RefreshAsync()
+    private async Task RefreshAsync(bool operationFinishing = false)
     {
         if (UpdateSessionController.OperationRunning) { SetMessage("软件更新正在执行，请等待更新结束。"); return; }
-        if (refreshing || busy || lifetime.IsCancellationRequested) return;
+        if (refreshing || (busy && !operationFinishing) || lifetime.IsCancellationRequested) return;
         refreshing = true;
         UpdatePassiveProgress();
         try
@@ -537,7 +547,7 @@ public partial class MainWindow : Window
             var pageTask = currentPage == "logs" ? RefreshLogsAsync() : currentPage == "backups" ? RefreshBackupsAsync() : Task.CompletedTask;
             var next = await Runtime.ReadAsync(lifetime.Token);
             await pageTask;
-            if (lifetime.IsCancellationRequested || busy || UpdateSessionController.OperationRunning) return;
+            if (lifetime.IsCancellationRequested || (busy && !operationFinishing) || UpdateSessionController.OperationRunning) return;
             snapshot = next;
             var installed = next.Service.State != "未安装" && next.Database.State != "未安装";
             overviewState.PortText = $"端口 {next.Port}";
@@ -581,7 +591,7 @@ public partial class MainWindow : Window
     private async Task ExecuteAsync(Func<Task> action, string message, string item = "执行操作", bool allowRetry = true)
     {
         if (UpdateSessionController.OperationRunning) { SetMessage("软件更新正在执行，请等待更新结束。"); return; }
-        if (busy || inspecting) { SetMessage("请等待当前操作或系统检查完成。"); return; }
+        if (busy || inspecting || loadingAbout) { SetMessage("请等待当前操作或系统检查完成。"); return; }
         busy = true;
         BeginLongTask(item, "正在执行操作…");
         operationState.Busy = true;
@@ -626,11 +636,15 @@ public partial class MainWindow : Window
         finally
         {
             progressTimer.Stop();
-            busy = false; operationState.Busy = false;
-            await RefreshAsync();
-            EndLongTask();
-            UpdatePassiveProgress();
-            PublishOverviewState();
+            UpdateLongTask("正在刷新最终状态", "正在读取服务、数据库与健康检查结果…");
+            try { await RefreshAsync(operationFinishing: true); }
+            finally
+            {
+                busy = false; operationState.Busy = false;
+                EndLongTask();
+                UpdatePassiveProgress();
+                PublishOverviewState();
+            }
         }
     }
 
@@ -670,7 +684,7 @@ public partial class MainWindow : Window
 
     private async Task LoadAboutAsync()
     {
-        if (loadingAbout) return;
+        if (loadingAbout || busy || inspecting) return;
         loadingAbout = true;
         BeginLongTask("正在读取版本与系统信息", "正在读取 Windows、运行库和安装版本…");
         aboutStatus = "正在读取版本与系统信息…";
@@ -690,7 +704,7 @@ public partial class MainWindow : Window
     {
         if (currentPage != "setup") return;
         if (UpdateSessionController.OperationRunning) { SetMessage("软件更新正在执行，请等待更新结束。"); return; }
-        if (inspecting || busy || lifetime.IsCancellationRequested) return;
+        if (inspecting || busy || loadingAbout || lifetime.IsCancellationRequested) return;
         inspecting = true;
         BeginLongTask("正在检查 Windows 环境", "正在启动系统检查脚本…", 45);
         inspectionPassed = false;
@@ -779,11 +793,11 @@ public partial class MainWindow : Window
     }
 
     private void WizardBack_Click(object sender, RoutedEventArgs e) => WizardBackCommand();
-    private void WizardBackCommand() { wizardStep = Math.Max(0, wizardStep - 1); PublishOverviewState(); }
+    private void WizardBackCommand() { if (busy) return; wizardStep = Math.Max(0, wizardStep - 1); PublishOverviewState(); }
     private void WizardNext_Click(object sender, RoutedEventArgs e) => WizardNextCommand();
     private void WizardNextCommand()
     {
-        if (inspecting) { SetMessage("请等待系统检查完成。"); return; }
+        if (busy || inspecting) { SetMessage("请等待当前操作或系统检查完成。"); return; }
         if (!inspectionPassed) { SetMessage("请先完成环境检查并处理阻断项目。"); return; }
         if (wizardStep == 1)
         {
@@ -798,7 +812,10 @@ public partial class MainWindow : Window
     {
         var options = ReadOptions();
         if (options is null) return;
+        if (busy || inspecting || loadingAbout) return;
         initialPassword = null;
+        settingsState.ApplyResult = "";
+        var initializing = currentPage == "setup";
         await ExecuteAsync(async () =>
         {
             try
@@ -809,8 +826,10 @@ public partial class MainWindow : Window
                 initialPassword = result.InitialPassword;
             }
             catch (Exception exception) { settingsState.ApplyResult = "设置未完成：\n" + exception.Message; throw; }
-            finally { if (currentPage == "setup") wizardStep = 3; PublishOverviewState(); }
+            finally { PublishOverviewState(); }
         }, "设置操作已结束，请查看逐项结果。", "等待管理员授权并应用 Windows 设置");
+        if (initializing && !progressFailed) wizardStep = 3;
+        PublishOverviewState();
     }
 
     private void CredentialCommand()

@@ -606,7 +606,7 @@ static async Task RunPowerShellAsync(UpdateInvocation invocation, string script,
 {
     if (!File.Exists(script)) throw new FileNotFoundException("修复脚本缺失，无法执行恢复。", script);
     var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    var start = new ProcessStartInfo(powershell) { UseShellExecute = false, WorkingDirectory = invocation.AttemptRoot! };
+    var start = new ProcessStartInfo(powershell) { UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = invocation.AttemptRoot! };
     foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-InstallRoot", invocation.InstallRoot!, "-DataRoot", invocation.DataRoot!, "-StagingRoot", invocation.AttemptRoot!, "-TargetVersion", invocation.Version!, "-LockAlreadyHeld" }) start.ArgumentList.Add(arg);
     if (rollback) start.ArgumentList.Add("-Rollback");
     using var process = Process.Start(start) ?? throw new InvalidOperationException("无法启动安装修复脚本。");
@@ -627,7 +627,7 @@ static async Task RollbackOfflineFullInstallAsync(UpdateInvocation invocation, b
     if (!File.Exists(script)) script = Path.Combine(invocation.AttemptRoot!, "restore-install-services.ps1");
     if (!File.Exists(script)) throw new FileNotFoundException("完整安装恢复脚本缺失。", script);
     var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    var start = new ProcessStartInfo(powershell) { UseShellExecute = false, WorkingDirectory = invocation.AttemptRoot! };
+    var start = new ProcessStartInfo(powershell) { UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = invocation.AttemptRoot! };
     foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-InstallRoot", invocation.InstallRoot!, "-DataRoot", invocation.DataRoot!, "-Rollback", "-LockAlreadyHeld" }) start.ArgumentList.Add(arg);
     if (preservePostgres) start.ArgumentList.Add("-PreservePostgres");
     if (currentAttemptOnly)
@@ -1030,7 +1030,7 @@ static async Task RunOfflineFullInstallStageAsync(UpdateInvocation invocation, s
     var runner = Path.Combine(attemptRoot, "install-runner.ps1");
     if (!File.Exists(runner)) throw new InvalidDataException("完整安装包缺少 install-runner.ps1。");
     var powershell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    var start = new ProcessStartInfo(powershell) { UseShellExecute = false, WorkingDirectory = attemptRoot };
+    var start = new ProcessStartInfo(powershell) { UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = attemptRoot };
     InstallStageProgress.AddEnvironment(start);
     start.Environment["NOVORA_PROGRESS_FILE"] = Path.Combine(attemptRoot, "updater", "progress.json");
     start.Environment["NOVORA_ATTEMPT_ID"] = invocation.AttemptId!;

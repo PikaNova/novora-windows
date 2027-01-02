@@ -161,3 +161,36 @@ Check(InspectFixture(true).CanContinue && InspectFixture(true).Items[0].Status =
 Check(!InspectFixture(false).CanContinue && InspectFixture(false).Items.Any(x => x.Blocking && x.Status == "需要处理"), "Missing core file blocks initialization");
 Check(!InspectFixture(true, "无法读取").CanContinue, "Unreadable service state requires retry");
 Check(InspectFixture(true, optionalPresent: false).CanContinue, "Optional tray and unreadable optional settings do not block initialization");
+
+
+// Exercise the production PS5.1 startup configuration using a disposable script, not real inspection.
+var inspectionDirectory = Path.Combine(Path.GetTempPath(), $"novora-inspection-encoding-{Guid.NewGuid():N}");
+Directory.CreateDirectory(inspectionDirectory);
+try
+{
+    var script = Path.Combine(inspectionDirectory, "inspect.ps1");
+    const string chinese = "正在读取 Windows 服务状态";
+    File.WriteAllText(script, "param($InstallRoot, $DataRoot)\n[Console]::Error.WriteLine('NOVORA_INSPECT_PROGRESS|1|7|" + chinese + "')\n[Console]::Out.WriteLine('{\"message\":\"检查完成\"}')", new UTF8Encoding(true));
+    using var process = new Process { StartInfo = WindowsManagement.CreateInspectionStart(script, inspectionDirectory, inspectionDirectory) };
+    process.Start();
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    var stdout = process.StandardOutput.ReadToEndAsync(timeout.Token);
+    var stderr = process.StandardError.ReadToEndAsync(timeout.Token);
+    await process.WaitForExitAsync(timeout.Token);
+    Check(process.ExitCode == 0 && (await stderr).Trim() == "NOVORA_INSPECT_PROGRESS|1|7|" + chinese,
+        "PS5.1 inspection progress preserves Chinese stderr as UTF-8");
+    using var json = System.Text.Json.JsonDocument.Parse(await stdout);
+    Check(json.RootElement.GetProperty("message").GetString() == "检查完成", "PS5.1 inspection JSON stdout remains valid UTF-8");
+}
+finally { Directory.Delete(inspectionDirectory, true); }
+var task = new ControlCenterTaskState();
+task.Begin("环境检查", "启动检查脚本", 45);
+var fraction = ControlCenterTaskState.Fraction(new("inspection", "读取服务", "running", 1, 7, 0, 45, "读取中"));
+task.Update("读取服务", "读取中", 45, fraction);
+Check(task.Active && Math.Abs(task.Progress!.Value - 1.0 / 7) < 0.00001, "Task progress uses a fractional ratio before the final step");
+task.Update("注册服务", "等待系统操作");
+Check(task.Active && task.Progress is null && task.TimeoutSeconds is null, "A stage with no total resets the previous percentage to indeterminate");
+task.Update("正在刷新最终状态", "读取健康结果");
+Check(task.Active && task.Progress is null, "Task stays active through the final status refresh");
+task.End();
+Check(!task.Active, "Task ends only after finalization");

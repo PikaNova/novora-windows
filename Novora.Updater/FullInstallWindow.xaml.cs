@@ -38,7 +38,22 @@ public partial class FullInstallWindow : Window
             timer.Start();
             await StartWorkerAsync();
         };
+        ContentRendered += (_, _) => NotifySetupWindowReady();
         timer.Tick += (_, _) => ReadProgress();
+    }
+
+    private static void NotifySetupWindowReady()
+    {
+        var eventName = Environment.GetEnvironmentVariable("NOVORA_SETUP_WINDOW_READY_EVENT");
+        if (string.IsNullOrEmpty(eventName)) return;
+        try
+        {
+            if (EventWaitHandle.TryOpenExisting(eventName, out var ready))
+            {
+                using (ready) ready.Set();
+            }
+        }
+        catch (UnauthorizedAccessException error) { Trace.TraceWarning($"Setup window acknowledgement failed: {error.Message}"); }
     }
 
     public static int Run(FullInstallWindowOptions options)
